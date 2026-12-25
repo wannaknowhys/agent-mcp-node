@@ -42,3 +42,4 @@
 - [x] Add best-effort disk rollback on partial commit failure in `applyPatch` and avoid swallowing inter-section blank lines into hunks (`src/tools/patch.mjs`)
 - [x] Sync `package.json` version with `SERVER_VERSION` (`0.3.0`)
 - [x] Auto-discover local `computer-use/controller.exe` when `computer_controller` is empty (parity with legacy Python launcher)
+- [x] Add size & daily UTC rotation with retention pruning to `data/logs/audit.jsonl` (`audit_max_bytes`, `audit_rotate_daily`, `audit_max_files`)

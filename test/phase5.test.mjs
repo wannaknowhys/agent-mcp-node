@@ -240,3 +240,66 @@ test("loadConfig auto-discovers local computer-use/controller.exe on Windows whe
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test("AuditLogger rotates by UTC date, by size with sequence suffix, and prunes old archives", () => {
+  const dir = makeTempDir("agent-mcp-p5-audit-");
+  const logPath = path.join(dir, "audit.jsonl");
+  try {
+    let fakeNow = new Date("2026-12-24T23:59:50.000Z");
+    const logger = new AuditLogger(logPath, {
+      maxBytes: 180,
+      rotateDaily: true,
+      maxFiles: 3,
+      now: () => fakeNow,
+    });
+
+    // Day 1: single entry stays in active audit.jsonl.
+    logger.log({ event: "day1_a", note: "first" });
+    assert.equal(fs.readdirSync(dir).sort().join(","), "audit.jsonl");
+
+    // Day 2: UTC date rollover archives day 1 into audit.2026-12-24.jsonl.
+    fakeNow = new Date("2026-12-25T00:00:05.000Z");
+    logger.log({ event: "day2_a", payload: "a".repeat(90) });
+    assert.ok(fs.existsSync(path.join(dir, "audit.2026-12-24.jsonl")));
+
+    // Same day size overflow creates audit.2026-12-25.jsonl, then .1, .2, .3 and prunes to maxFiles=3.
+    logger.log({ event: "day2_b", payload: "b".repeat(90) });
+    logger.log({ event: "day2_c", payload: "c".repeat(90) });
+    logger.log({ event: "day2_d", payload: "d".repeat(90) });
+    logger.log({ event: "day2_e", payload: "e".repeat(90) });
+
+    const files = fs.readdirSync(dir).sort();
+    const archives = files.filter((f) => f !== "audit.jsonl");
+    assert.equal(archives.length, 3, `Expected 3 retained archives, got: ${archives.join(", ")}`);
+    assert.ok(files.includes("audit.jsonl"));
+    // Oldest archive (2026-12-24) should have been pruned first.
+    assert.equal(archives.includes("audit.2026-12-24.jsonl"), false);
+    assert.match(fs.readFileSync(logPath, "utf8"), /day2_e/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AuditLogger rotates a pre-existing previous-day log on startup", () => {
+  const dir = makeTempDir("agent-mcp-p5-audit-boot-");
+  const logPath = path.join(dir, "audit.jsonl");
+  try {
+    fs.writeFileSync(logPath, '{"ts":"2026-12-23T12:00:00.000Z","event":"old"}\n', "utf8");
+    const oldTime = new Date("2026-12-23T12:00:00.000Z");
+    fs.utimesSync(logPath, oldTime, oldTime);
+
+    const logger = new AuditLogger(logPath, {
+      maxBytes: 1024 * 1024,
+      rotateDaily: true,
+      maxFiles: 7,
+      now: () => new Date("2026-12-25T10:00:00.000Z"),
+    });
+    logger.log({ event: "fresh" });
+
+    assert.ok(fs.existsSync(path.join(dir, "audit.2026-12-23.jsonl")));
+    assert.match(fs.readFileSync(path.join(dir, "audit.2026-12-23.jsonl"), "utf8"), /"old"/);
+    assert.match(fs.readFileSync(logPath, "utf8"), /"fresh"/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

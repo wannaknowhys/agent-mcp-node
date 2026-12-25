@@ -25,7 +25,11 @@ async function main() {
     oauthTokensFile: config.oauthTokensFile,
   });
 
-  const audit = new AuditLogger(config.audit_log_path);
+  const audit = new AuditLogger(config.audit_log_path, {
+    maxBytes: config.audit_max_bytes,
+    rotateDaily: config.audit_rotate_daily,
+    maxFiles: config.audit_max_files,
+  });
   const httpServer = createHttpServer({ config, authStore, audit });
 
   await new Promise((resolve, reject) => {
