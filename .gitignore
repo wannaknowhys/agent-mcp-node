@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Live non-sensitive local config (keep *.example.json tracked)
+config/server.json
+
+# Sensitive credentials directory (keep only templates and .gitkeep)
+secrets/*
+!secrets/.gitkeep
+!secrets/*.example.json
+
+# Runtime state (hashed tokens, logs, audit trail, transfer staging)
+data/*
+!data/.gitkeep
+
+# Scratch / experimental workspace ("temp" isolation)
+temp/*
+!temp/.gitkeep
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*

@@ -1,0 +1,23 @@
+{
+  "work_dir": ".",
+  "host": "127.0.0.1",
+  "port": 8766,
+  "public_url": "https://mcp.example.com",
+  "allowed_hosts": [],
+  "allowed_origins": [],
+  "stateless": true,
+  "json_response": true,
+  "audit_log": true,
+  "allow_outside_root": false,
+  "max_read_bytes": 10485760,
+  "transfer_max_file_bytes": 1073741824,
+  "transfer_max_bundle_bytes": 5368709120,
+  "transfer_max_files": 100,
+  "transfer_min_rate_bps": 2097152,
+  "transfer_idle_timeout_s": 120,
+  "transfer_ttl_base_s": 120,
+  "transfer_ttl_min_s": 300,
+  "transfer_ttl_max_s": 7200,
+  "transfer_ttl_margin": 1.5,
+  "computer_controller": ""
+}
