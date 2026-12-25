@@ -151,7 +151,7 @@ function summarize(command) {
  * Command summary travels via environment variable, never interpolated
  * into the script text.
  */
-export function showConfirmPopup({ summary, label, clientId }) {
+export function showConfirmPopup({ summary, label, clientId, onSpawn = null }) {
   if (!IS_WIN) return Promise.resolve(false);
   const script = [
     "Add-Type -AssemblyName System.Windows.Forms",
@@ -215,6 +215,27 @@ export function showConfirmPopup({ summary, label, clientId }) {
       finish(false);
       return;
     }
+    // Report the popup process so the guard can close exactly this dialog
+    // when the user approves via confirm code instead. cancel() only ever
+    // kills the child spawned here (identity-checked by pid), never by name.
+    const popupPid = child.pid;
+    const popupStartedAt = Date.now();
+    try {
+      onSpawn?.({
+        pid: popupPid,
+        startedAt: popupStartedAt,
+        cancel: () => {
+          if (done || child.pid !== popupPid || child.exitCode !== null) return false;
+          try {
+            child.kill();
+          } catch {
+            return false;
+          }
+          finish(false);
+          return true;
+        },
+      });
+    } catch {}
     const killer = setTimeout(() => {
       try {
         child.kill();
@@ -262,10 +283,27 @@ export class DangerousCommandGuard {
     } catch {}
   }
 
+  // Close the desktop popup belonging to this record, if still open.
+  // Only the exact process this guard spawned is terminated.
+  cancelPopup(rec) {
+    const cancel = rec?.popupCancel;
+    if (!cancel) return false;
+    rec.popupCancel = null;
+    rec.popupPid = null;
+    try {
+      return cancel() === true;
+    } catch {
+      return false;
+    }
+  }
+
   prune() {
     const t = this.now();
     for (const [key, rec] of this.pending) {
-      if (rec.expires <= t) this.pending.delete(key);
+      if (rec.expires <= t) {
+        this.cancelPopup(rec);
+        this.pending.delete(key);
+      }
     }
   }
 
@@ -296,6 +334,13 @@ export class DangerousCommandGuard {
     const rec = this.pending.get(key);
 
     if (rec) {
+      if (rec.approved) {
+        // Popup approval already voided the confirm code; execute once
+        // whether or not the (now meaningless) code is presented.
+        this.pending.delete(key);
+        this.log("dangerous_approved_popup_execute", rec.category, clientId);
+        return { allow: true };
+      }
       if (confirmCode) {
         const given = String(confirmCode).trim().toUpperCase();
         const ok =
@@ -303,12 +348,17 @@ export class DangerousCommandGuard {
           crypto.timingSafeEqual(Buffer.from(given), Buffer.from(rec.code));
         if (ok) {
           this.pending.delete(key);
+          // Verbal/code approval: close the desktop popup still on screen.
+          this.cancelPopup(rec);
           this.log("dangerous_approved_code", rec.category, clientId);
           return { allow: true };
         }
         rec.attempts += 1;
         this.log("dangerous_rejected_bad_code", rec.category, clientId);
-        if (rec.attempts >= 3) this.pending.delete(key);
+        if (rec.attempts >= 3) {
+          this.cancelPopup(rec);
+          this.pending.delete(key);
+        }
         return {
           allow: false,
           text:
@@ -317,11 +367,6 @@ export class DangerousCommandGuard {
               ? "错误次数过多，待确认记录已作废；如仍需执行，请重新调用命令获取新确认码，并先取得用户批准。"
               : "请向用户核对确认码后再试。"),
         };
-      }
-      if (rec.approved) {
-        this.pending.delete(key);
-        this.log("dangerous_approved_popup_execute", rec.category, clientId);
-        return { allow: true };
       }
       // Still pending (popup may be on screen): re-show the same code.
       return { allow: false, text: this.blockText(rec, command) };
@@ -344,19 +389,38 @@ export class DangerousCommandGuard {
       expires: this.now() + this.ttlMs,
       approved: false,
       attempts: 0,
+      popupPid: null,
+      popupStartedAt: null,
+      popupCancel: null,
     };
     this.pending.set(key, fresh);
     this.log("dangerous_blocked", hit.category, clientId);
 
     if (this.popupEnabled) {
       Promise.resolve(
-        this.popupFn({ summary: summarize(command), label: hit.label, clientId }),
+        this.popupFn({
+          summary: summarize(command),
+          label: hit.label,
+          clientId,
+          onSpawn: ({ pid, startedAt, cancel }) => {
+            if (this.pending.get(key) !== fresh) {
+              try { cancel(); } catch {}
+              return;
+            }
+            fresh.popupPid = pid;
+            fresh.popupStartedAt = startedAt;
+            fresh.popupCancel = cancel;
+          },
+        }),
       )
         .then((approved) => {
           const current = this.pending.get(key);
           if (!current || current !== fresh) return;
+          current.popupCancel = null;
+          current.popupPid = null;
           if (approved) {
             current.approved = true;
+            current.code = null; // popup approval voids the confirm code
             this.log("dangerous_approved_popup", hit.category, clientId);
           } else {
             this.pending.delete(key);

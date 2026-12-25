@@ -141,3 +141,61 @@ test("guard: pending record is bound to client and exact command", () => {
   // Original still works.
   assert.equal(guard.check({ clientId: "c1", command: cmd, confirmCode: code }).allow, true);
 });
+
+test("guard: code approval closes only its own popup", async () => {
+  const popups = [];
+  const guard = new DangerousCommandGuard({
+    popupEnabled: true,
+    popupFn: ({ onSpawn }) => {
+      const rec = { pid: 1000 + popups.length, cancelled: 0 };
+      popups.push(rec);
+      onSpawn({ pid: rec.pid, startedAt: Date.now(), cancel: () => { rec.cancelled += 1; return true; } });
+      return new Promise(() => {}); // popup stays open
+    },
+  });
+  const cmdA = "Remove-Item C:\\temp\\a.txt";
+  const cmdB = "Remove-Item C:\\temp\\b.txt";
+  const firstA = guard.check({ clientId: "c1", command: cmdA });
+  guard.check({ clientId: "c1", command: cmdB });
+  assert.equal(popups.length, 2);
+  const codeA = firstA.text.match(/确认码：([A-Z2-9]{8})/)[1];
+  // Verbal approval via code: executes and closes popup A only.
+  assert.equal(guard.check({ clientId: "c1", command: cmdA, confirmCode: codeA }).allow, true);
+  assert.equal(popups[0].cancelled, 1);
+  assert.equal(popups[1].cancelled, 0);
+});
+
+test("guard: popup approval voids the confirm code", async () => {
+  const guard = new DangerousCommandGuard({
+    popupEnabled: true,
+    popupFn: async () => true,
+  });
+  const cmd = "shutdown /r /t 60";
+  const first = guard.check({ clientId: "c1", command: cmd });
+  const code = first.text.match(/确认码：([A-Z2-9]{8})/)[1];
+  await tick(); // popup approved, code voided
+  // Re-call executes once via popup approval, with or without the old code.
+  assert.equal(guard.check({ clientId: "c1", command: cmd, confirmCode: code }).allow, true);
+  // Code cannot be spent again afterwards.
+  assert.equal(guard.check({ clientId: "c1", command: cmd, confirmCode: code }).allow, false);
+});
+
+test("guard: expiry closes the popup", async () => {
+  let t = 2_000_000;
+  let cancelled = 0;
+  const guard = new DangerousCommandGuard({
+    popupEnabled: true,
+    ttlMs: 60_000,
+    now: () => t,
+    popupFn: ({ onSpawn }) => {
+      onSpawn({ pid: 4242, startedAt: t, cancel: () => { cancelled += 1; return true; } });
+      return new Promise(() => {});
+    },
+  });
+  const cmd = "del C:\\temp\\z.txt";
+  guard.check({ clientId: "c1", command: cmd });
+  t += 61_000;
+  guard.check({ clientId: "c1", command: "echo hi" }); // safe cmd does not prune
+  guard.prune();
+  assert.equal(cancelled, 1);
+});
