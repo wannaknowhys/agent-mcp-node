@@ -1,412 +1,270 @@
-// Static OAuth 2.0 endpoints for MCP (DCR intentionally disabled).
-// Supports RFC 9728 protected-resource metadata, RFC 8414 authorization-server
-// metadata, /authorize (with password + CSRF + PKCE S256), and /token.
+import { randomToken } from "./crypto.mjs";
+import { CALLBACK, digest, MUSE } from "./owner.mjs";
 
-import { verifyPkceS256 } from "./crypto.mjs";
+const COOKIE = "__Host-agent-mcp-node";
+const COOKIE_FLAGS = "; Path=/; HttpOnly; Secure; SameSite=Lax";
+const TTL = 300_000;
+const REVIEW = "/oauth/review";
+const CONTINUE = "/oauth/continue";
+const META = "/.well-known/oauth-authorization-server";
+const PROTECTED = "/.well-known/oauth-protected-resource";
+const ROUTES = new Set([META, "/.well-known/openid-configuration", PROTECTED, PROTECTED + "/mcp",
+  "/register", "/authorize", CALLBACK, REVIEW, "/oauth/consent", CONTINUE, "/token"]);
 
-const MAX_FORM_BYTES = 16 * 1024;
-
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+// Count attempts at the socket boundary. Never trust arbitrary forwarding headers.
+// A reverse proxy may share a bucket, so only throttle registration and login starts.
+const buckets = new WeakMap();
+function limited(store, req, path) {
+  const window = Math.floor(Date.now() / 60000);
+  let bucket = buckets.get(store);
+  if (bucket?.window !== window) {
+    bucket = { window, counts: new Map() };
+    buckets.set(store, bucket);
+  }
+  const key = path + "|" + req.socket.remoteAddress;
+  const attempts = (bucket.counts.get(key) ?? 0) + 1;
+  if (attempts === 1 && bucket.counts.size >= 1024) return true;
+  bucket.counts.set(key, attempts);
+  return attempts > (path === "/register" ? 20 : 60);
 }
 
-function sendJson(res, status, body, extraHeaders = {}) {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    Pragma: "no-cache",
-    "Content-Length": Buffer.byteLength(payload),
-    ...extraHeaders,
-  });
-  res.end(payload);
+function escapeHtml(s) {
+  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
-function sendHtml(res, status, html, { formActionOrigin = "" } = {}) {
-  const formAction = formActionOrigin ? `'self' ${formActionOrigin}` : "'self'";
-  res.writeHead(status, {
-    "Content-Type": "text/html; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Frame-Options": "DENY",
-    "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`,
-    "Content-Length": Buffer.byteLength(html),
-  });
-  res.end(html);
-}
-
-async function readFormBody(req) {
+async function body(req, json = false) {
+  const type = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+  if (type !== (json ? "application/json" : "application/x-www-form-urlencoded")) return null;
+  let size = 0;
   const chunks = [];
-  let total = 0;
-  for await (const chunk of req) {
-    total += chunk.length;
-    if (total > MAX_FORM_BYTES) {
-      throw new Error("Form body too large");
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    if ((size += chunk.length) > 16384) {
+      req.resume();
+      return null;
     }
     chunks.push(chunk);
   }
   const raw = Buffer.concat(chunks).toString("utf8");
-  const contentType = String(req.headers["content-type"] || "").toLowerCase();
-  if (contentType.includes("application/json")) {
-    const obj = JSON.parse(raw || "{}");
-    const params = new URLSearchParams();
-    for (const [k, v] of Object.entries(obj)) {
-      if (v !== undefined && v !== null) params.set(k, String(v));
-    }
-    return params;
+  if (json) {
+    try { return JSON.parse(raw); } catch { return null; }
   }
-  return new URLSearchParams(raw);
+  const params = new URLSearchParams(raw);
+  return new Set(params.keys()).size === params.size ? params : null;
 }
 
-function parseBasicAuth(req) {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith("Basic ")) return null;
-  try {
-    const decoded = Buffer.from(header.slice(6).trim(), "base64").toString("utf8");
-    const idx = decoded.indexOf(":");
-    if (idx === -1) return null;
-    return {
-      clientId: decodeURIComponent(decoded.slice(0, idx)),
-      clientSecret: decodeURIComponent(decoded.slice(idx + 1)),
-    };
-  } catch {
-    return null;
-  }
+function take(store, key, req) {
+  const item = store.pending.get(key);
+  const cookies = (req.headers.cookie ?? "").split(";").map(c => c.trim());
+  if (!item || item.expires <= Date.now() || !cookies.includes(COOKIE + "=" + item.browser)) return null;
+  store.pending.delete(key);
+  return item;
 }
 
-function normalizeIp(ip) {
-  if (typeof ip !== "string") return "";
-  const trimmed = ip.trim().toLowerCase();
-  if (trimmed.startsWith("::ffff:")) return trimmed.slice(7);
-  return trimmed;
+// A clean review URL prevents the Google code and state from becoming a same-origin Referer.
+function browserKey(stage, req) {
+  const part = (req.headers.cookie ?? "").split(";").map(c => c.trim()).find(c => c.startsWith(COOKIE + "="));
+  return part ? stage + ":" + digest(part.slice(COOKIE.length + 1)) : "";
 }
 
-function isTrustedProxy(remoteAddr, trustedProxies) {
-  if (!Array.isArray(trustedProxies) || trustedProxies.length === 0) return false;
-  const norm = normalizeIp(remoteAddr);
-  const isLoopback = norm === "127.0.0.1" || norm === "::1";
-  for (const entry of trustedProxies) {
-    const t = normalizeIp(entry);
-    if (t === "*" || (t === "loopback" && isLoopback) || t === norm) {
-      return true;
-    }
-  }
-  return false;
+function museReturnPage(res, approved) {
+  res.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Security-Policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+  });
+  res.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="0;url=${CONTINUE}">
+<title>返回 Muse</title><h1>${approved ? "已确认授权，正在返回 Muse" : "已拒绝授权，正在返回 Muse"}</h1>
+<p>若没有自动跳转，请点击 <a href="${CONTINUE}">返回 Muse</a>。请勿重复提交上一页的表单。</p></html>`);
+  return true;
 }
 
-function getClientIp(req, config) {
-  const remoteRaw = req.socket?.remoteAddress || "unknown";
-  const remote = normalizeIp(remoteRaw) || "unknown";
-  const trusted = config?.trusted_proxies;
-  if (isTrustedProxy(remote, trusted)) {
-    const fwd = req.headers["x-forwarded-for"];
-    if (typeof fwd === "string" && fwd.trim()) {
-      const chain = fwd.split(",").map((s) => normalizeIp(s)).filter(Boolean);
-      for (let i = chain.length - 1; i >= 0; i -= 1) {
-        if (!isTrustedProxy(chain[i], trusted)) {
-          return chain[i];
-        }
-      }
-      if (chain.length > 0) return chain[0];
-    }
-  }
-  return remote;
+function consent(res, redirect, csrf) {
+  const destination = MUSE.has(redirect) ? "" : " " + new URL(redirect).origin;
+  res.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Security-Policy": `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'${destination}`,
+  });
+  res.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Personal Agent MCP</title><h1>允许此连接控制电脑？</h1>
+<p>请确认你刚刚主动发起了连接，并核对以下回调地址。</p><p><code>${escapeHtml(redirect)}</code></p>
+<p>此授权允许查看屏幕、操作键鼠、读写文件和运行系统命令，有效期最长 30 天。</p>
+<form method="post" action="/oauth/consent"><input type="hidden" name="csrf" value="${csrf}">
+<button name="decision" value="deny">拒绝</button>
+<button name="decision" value="allow">确认授权</button></form></html>`);
+  return true;
 }
 
-function getIssuer(config, req) {
-  if (config.public_url) return config.public_url;
-  const host = req.headers.host || `${config.host}:${config.port}`;
-  return `http://${host}`;
-}
-
-function renderLoginPage({ clientName, redirectHost, csrfToken, errorMessage = "" }) {
-  const errBlock = errorMessage
-    ? `<div class="err">${escapeHtml(errorMessage)}</div>`
-    : "";
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Authorize MCP Access</title>
-<style>
-  body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
-  .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 28px; width: 100%; max-width: 380px; box-shadow: 0 20px 40px rgba(0,0,0,0.4); }
-  h1 { font-size: 18px; margin: 0 0 8px; }
-  p { font-size: 13px; color: #94a3b8; margin: 0 0 18px; line-height: 1.5; }
-  .meta { background: #0f172a; border-radius: 8px; padding: 10px 12px; font-size: 12px; margin-bottom: 18px; word-break: break-all; }
-  label { display: block; font-size: 13px; margin-bottom: 6px; }
-  input[type=password] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 14px; }
-  button { width: 100%; margin-top: 16px; padding: 10px 14px; border: 0; border-radius: 8px; background: #3b82f6; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
-  button:hover { background: #2563eb; }
-  .err { background: #450a0a; border: 1px solid #dc2626; color: #fecaca; padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 14px; }
-</style>
-</head>
-<body>
-  <div class="card">
-    <h1>Authorize MCP Client</h1>
-    <p>Enter your admin password to grant host MCP access.</p>
-    <div class="meta">
-      <div><strong>Client:</strong> ${escapeHtml(clientName)}</div>
-      <div><strong>Callback:</strong> ${escapeHtml(redirectHost)}</div>
-    </div>
-    ${errBlock}
-    <form method="POST" action="/authorize">
-      <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
-      <label for="password">Admin Password</label>
-      <input id="password" name="password" type="password" required autofocus autocomplete="current-password">
-      <button type="submit">Approve &amp; Connect</button>
-    </form>
-  </div>
-</body>
-</html>`;
-}
-
-/**
- * Handle OAuth 2.0 metadata, /authorize, and /token routes.
- * Returns true if the request was handled, false otherwise.
- */
-export async function handleOAuthRequest(req, res, url, { config, authStore, audit }) {
-  const pathname = url.pathname;
-  const issuer = getIssuer(config, req);
-
-  // RFC 9728 Protected Resource Metadata
-  if (
-    req.method === "GET" &&
-    (pathname === "/.well-known/oauth-protected-resource" ||
-      pathname === "/.well-known/oauth-protected-resource/mcp")
-  ) {
-    sendJson(res, 200, {
-      resource: `${issuer}/mcp`,
-      authorization_servers: [issuer],
-      bearer_methods_supported: ["header"],
-      scopes_supported: ["mcp"],
-    });
+export async function handleOAuthRequest(req, res, url, { authStore: store, audit }) {
+  const path = url.pathname;
+  if (!ROUTES.has(path)) return false;
+  const { issuer, resource } = store;
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
+  const browserFlow = path === "/authorize" || path.startsWith("/oauth/");
+  res.setHeader("Referrer-Policy", browserFlow ? "same-origin" : "no-referrer");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  // Only constant outcome codes are logged. Do not expose them to unauthenticated callers.
+  let outcome;
+  res.once("finish", () => audit.log({ event: "oauth", path, status: res.statusCode,
+    ...(outcome ? { outcome } : {}) }));
+  function json(value, status = 200) {
+    res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify(value));
     return true;
   }
-
-  // RFC 8414 Authorization Server Metadata (DCR intentionally omitted)
-  if (
-    req.method === "GET" &&
-    (pathname === "/.well-known/oauth-authorization-server" ||
-      pathname === "/.well-known/openid-configuration")
-  ) {
-    sendJson(res, 200, {
-      issuer,
-      authorization_endpoint: `${issuer}/authorize`,
-      token_endpoint: `${issuer}/token`,
-      response_types_supported: ["code"],
-      grant_types_supported: ["authorization_code", "refresh_token"],
-      token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
-      code_challenge_methods_supported: ["S256"],
-      scopes_supported: ["mcp"],
-    });
-    return true;
-  }
-
-  // GET /authorize
-  if (req.method === "GET" && pathname === "/authorize") {
-    if (!authStore.hasOAuthEnabled()) {
-      sendJson(res, 503, { error: "server_error", error_description: "OAuth is not configured on this server." });
-      return true;
-    }
-
-    const responseType = url.searchParams.get("response_type");
-    const clientId = url.searchParams.get("client_id") || "";
-    const redirectUri = url.searchParams.get("redirect_uri") || "";
-    const state = url.searchParams.get("state") || "";
-    const codeChallenge = url.searchParams.get("code_challenge") || "";
-    const codeChallengeMethod = url.searchParams.get("code_challenge_method") || "";
-    const scope = url.searchParams.get("scope") || "mcp";
-
-    const client = authStore.getClient(clientId);
-    if (!client) {
-      sendJson(res, 400, { error: "invalid_client", error_description: "Unknown client_id." });
-      return true;
-    }
-    if (!authStore.isAllowedRedirectUri(client, redirectUri)) {
-      sendJson(res, 400, { error: "invalid_request", error_description: "redirect_uri is not in allowlist." });
-      return true;
-    }
-    if (responseType !== "code") {
-      sendJson(res, 400, { error: "unsupported_response_type", error_description: "Only response_type=code is supported." });
-      return true;
-    }
-    if (codeChallengeMethod !== "S256" || !codeChallenge) {
-      sendJson(res, 400, { error: "invalid_request", error_description: "PKCE S256 code_challenge is required." });
-      return true;
-    }
-
-    const csrfToken = authStore.createPendingAuthorization({
-      clientId: client.client_id,
-      clientName: client.name,
-      redirectUri,
-      state,
-      codeChallenge,
-      scope,
-    });
-
-    const redirectHost = new URL(redirectUri).origin;
-    sendHtml(
-      res,
-      200,
-      renderLoginPage({ clientName: client.name, redirectHost, csrfToken }),
-      { formActionOrigin: redirectHost },
-    );
-    return true;
-  }
-
-  // POST /authorize
-  if (req.method === "POST" && pathname === "/authorize") {
-    const ip = getClientIp(req, config);
-    const limit = authStore.checkRateLimit(ip);
-    if (!limit.allowed) {
-      audit.log({ event: "oauth_authorize_rate_limited", ip });
-      sendJson(
-        res,
-        429,
-        { error: "temporarily_unavailable", error_description: "Too many failed login attempts. Try again later." },
-        { "Retry-After": String(Math.max(1, limit.retryAfterS)) },
-      );
-      return true;
-    }
-
-    let form;
-    try {
-      form = await readFormBody(req);
-    } catch {
-      sendJson(res, 400, { error: "invalid_request", error_description: "Invalid form payload." });
-      return true;
-    }
-
-    const csrfToken = form.get("csrf_token") || "";
-    const password = form.get("password") || "";
-    const pending = authStore.consumePendingAuthorization(csrfToken);
-    if (!pending) {
-      sendHtml(res, 400, renderLoginPage({
-        clientName: "Unknown",
-        redirectHost: "-",
-        csrfToken: "",
-        errorMessage: "Authorization session expired. Please restart login from your MCP client.",
-      }));
-      return true;
-    }
-
-    const ok = await authStore.verifyAdminPassword(password);
-    if (!ok) {
-      authStore.recordLoginFailure(ip);
-      audit.log({ event: "oauth_authorize_failed", clientId: pending.clientId, ip });
-      // Re-issue a fresh CSRF token so the user can retry without restarting the flow
-      const nextCsrf = authStore.createPendingAuthorization(pending);
-      const redirectHost = new URL(pending.redirectUri).origin;
-      sendHtml(
-        res,
-        401,
-        renderLoginPage({
-          clientName: pending.clientName,
-          redirectHost,
-          csrfToken: nextCsrf,
-          errorMessage: "Invalid password.",
-        }),
-        { formActionOrigin: redirectHost },
-      );
-      return true;
-    }
-
-    const code = authStore.issueAuthCode({
-      clientId: pending.clientId,
-      redirectUri: pending.redirectUri,
-      codeChallenge: pending.codeChallenge,
-      scope: pending.scope,
-    });
-    audit.log({ event: "oauth_authorize_approved", clientId: pending.clientId, ip });
-
-    const target = new URL(pending.redirectUri);
-    target.searchParams.set("code", code);
-    if (pending.state) target.searchParams.set("state", pending.state);
-
-    res.writeHead(302, {
-      Location: target.toString(),
-      "Cache-Control": "no-store",
-    });
+  const fail = (error, status = 400) => json({ error }, status);
+  function redirect(location, status) {
+    res.writeHead(status, { Location: location });
     res.end();
     return true;
   }
+  const post = ["/register", "/oauth/consent", "/token"].includes(path);
+  if (req.method !== (post ? "POST" : "GET")) return fail("invalid_request", 405);
 
-  // POST /token
-  if (req.method === "POST" && pathname === "/token") {
-    let form;
+  if (path.startsWith(PROTECTED)) return json({
+    resource, authorization_servers: [issuer], bearer_methods_supported: ["header"], scopes_supported: ["mcp"],
+  });
+  if (path.startsWith("/.well-known/")) return json({
+    issuer, authorization_response_iss_parameter_supported: true, authorization_endpoint: issuer + "/authorize",
+    registration_endpoint: issuer + "/register", token_endpoint: issuer + "/token",
+    response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"],
+    code_challenge_methods_supported: ["S256"], scopes_supported: ["mcp"],
+    token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic", "none"],
+  });
+
+  if ((path === "/register" || path === "/authorize") && limited(store, req, path)) {
+    res.setHeader("Retry-After", "60");
+    return fail("temporarily_unavailable", 429);
+  }
+  if (path === "/register") {
+    const result = store.register(await body(req, true));
+    if (result.error) return fail(result.error, result.error === "temporarily_unavailable" ? 429 : 400);
+    return json(result, 201);
+  }
+
+  if (path !== "/oauth/consent") store.prune();
+  const q = url.searchParams;
+  if (new Set(q.keys()).size !== q.size) return fail("invalid_request");
+  if (path === "/authorize" || path === "/token") {
+    const p = post ? await body(req) : q;
+    if (!p) return fail("invalid_request");
+    if (p.has("resource") && p.get("resource") !== resource) return fail("invalid_target");
+    if (p.get("scope") && p.get("scope") !== "mcp") return fail("invalid_scope");
+    if (post) {
+      const clientId = store.authenticate(p, req.headers.authorization);
+      if (!clientId) return fail("invalid_client", 401);
+      if (!["authorization_code", "refresh_token"].includes(p.get("grant_type"))) return fail("unsupported_grant_type");
+      const pair = store.exchange(clientId, p);
+      return pair ? json(pair) : fail("invalid_grant");
+    }
+    const clientId = q.get("client_id");
+    const client = store.client(clientId);
+    if (!client) return fail("invalid_client");
+    const target = q.get("redirect_uri");
+    const challenge = q.get("code_challenge");
+    const state = q.get("state") || "";
+    if (!client.redirects.includes(target) || state.length > 2048 || q.get("response_type") !== "code" ||
+        q.get("code_challenge_method") !== "S256" || !/^[\w-]{43}$/.test(challenge)) return fail("invalid_request");
+    if (store.pending.size >= 256) return fail("temporarily_unavailable", 429);
+    const login = { state: randomToken(), nonce: randomToken(), verifier: randomToken(), browser: randomToken(),
+      clientId, redirect: target, challenge, clientState: state, expires: Date.now() + TTL };
+    store.pending.set("login:" + login.state, login);
+    res.setHeader("Set-Cookie", COOKIE + "=" + login.browser + "; Max-Age=300" + COOKIE_FLAGS);
+    return redirect(store.google.url(login), 302);
+  }
+
+  if (path === CALLBACK) {
+    const login = take(store, "login:" + q.get("state"), req);
+    if (!login || !q.get("code") || q.has("error")) return fail("access_denied", 403);
+    let subject;
     try {
-      form = await readFormBody(req);
+      subject = await store.google.exchange(q.get("code"), login);
     } catch {
-      sendJson(res, 400, { error: "invalid_request", error_description: "Malformed token request body." });
-      return true;
+      // Never log Google tokens, codes, remote error bodies or identity claims.
+      return fail("access_denied", 403);
     }
-
-    const basic = parseBasicAuth(req);
-    const clientId = basic?.clientId || form.get("client_id") || "";
-    const clientSecret = basic?.clientSecret || form.get("client_secret") || "";
-
-    if (!authStore.verifyClientSecret(clientId, clientSecret)) {
-      audit.log({ event: "oauth_token_invalid_client", clientId });
-      sendJson(res, 401, { error: "invalid_client", error_description: "Invalid client credentials." });
-      return true;
-    }
-
-    const grantType = form.get("grant_type") || "";
-    if (grantType === "authorization_code") {
-      const code = form.get("code") || "";
-      const redirectUri = form.get("redirect_uri") || "";
-      const codeVerifier = form.get("code_verifier") || "";
-
-      const rec = authStore.consumeAuthCode(code);
-      if (!rec || rec.clientId !== clientId || rec.redirectUri !== redirectUri) {
-        audit.log({ event: "oauth_token_invalid_grant", clientId, grantType });
-        sendJson(res, 400, { error: "invalid_grant", error_description: "Invalid or expired authorization code." });
-        return true;
-      }
-      if (!verifyPkceS256(codeVerifier, rec.codeChallenge)) {
-        audit.log({ event: "oauth_token_pkce_failed", clientId });
-        sendJson(res, 400, { error: "invalid_grant", error_description: "PKCE verification failed." });
-        return true;
-      }
-
-      const tokenResponse = authStore.issueTokenPair({ clientId, scope: rec.scope });
-      audit.log({ event: "oauth_token_issued", clientId, grantType });
-      sendJson(res, 200, tokenResponse);
-      return true;
-    }
-
-    if (grantType === "refresh_token") {
-      const refreshToken = form.get("refresh_token") || "";
-      const tokenResponse = authStore.refreshAccessToken({ clientId, refreshToken });
-      if (!tokenResponse) {
-        audit.log({ event: "oauth_refresh_invalid", clientId });
-        sendJson(res, 400, { error: "invalid_grant", error_description: "Invalid or expired refresh_token." });
-        return true;
-      }
-      audit.log({ event: "oauth_token_refreshed", clientId });
-      sendJson(res, 200, tokenResponse);
-      return true;
-    }
-
-    sendJson(res, 400, { error: "unsupported_grant_type", error_description: `Unsupported grant_type: ${grantType}` });
-    return true;
+    if (Date.now() >= login.expires || !store.pin(subject)) return fail("access_denied", 403);
+    store.pending.set("review:" + digest(login.browser), login);
+    return redirect(REVIEW, 303);
   }
 
-  // Explicitly reject Dynamic Client Registration (DCR is disabled by design).
-  if (pathname === "/register") {
-    audit.log({ event: "oauth_dcr_rejected", method: req.method });
-    sendJson(res, 403, {
-      error: "access_denied",
-      error_description: "Dynamic Client Registration is disabled. Configure static clients in secrets/oauth-clients.json.",
+  if (path === REVIEW) {
+    const login = take(store, browserKey("review", req), req);
+    if (!login) return fail("access_denied", 403);
+    const csrf = randomToken();
+    store.pending.set("consent:" + csrf, login);
+    return consent(res, login.redirect, csrf);
+  }
+
+  if (path === CONTINUE) {
+    // Only a previously verified POST can create this short-lived, one-use handoff.
+    // No code, state or callback address is accepted from this request.
+    if (q.size || req.headers["sec-fetch-site"] === "cross-site") return fail("access_denied", 403);
+    const ticket = take(store, browserKey("return", req), req);
+    if (!ticket || !MUSE.has(ticket.redirect) ||
+        !store.client(ticket.clientId)?.redirects.includes(ticket.redirect)) return fail("access_denied", 403);
+    outcome = ticket.approved ? "approved_return" : "declined_return";
+    return finish(ticket, ticket.approved);
+  }
+
+  function deny(reason) {
+    outcome = reason;
+    return fail("access_denied", 403);
+  }
+  if (req.headers.origin !== issuer) return deny(req.headers.origin ? "origin_mismatch" : "missing_origin");
+  const form = await body(req);
+  if (!form) return deny("invalid_form");
+  if (!form.get("csrf")) return deny("missing_csrf");
+  const key = "consent:" + form.get("csrf");
+  const pending = store.pending.get(key);
+  if (!pending) {
+    // A double click can only redisplay a still-pending return page in the same
+    // browser. Never approve again, change a decision, issue a code or extend expiry.
+    const ticket = store.pending.get(browserKey("return", req));
+    if (ticket && ticket.expires > Date.now() && ticket.formHash === digest(form.get("csrf")) &&
+        form.get("decision") === (ticket.approved ? "allow" : "deny")) {
+      outcome = "duplicate_return_page";
+      return museReturnPage(res, ticket.approved);
+    }
+    return deny("unknown_or_spent");
+  }
+  if (pending.expires <= Date.now()) {
+    store.pending.delete(key);
+    return deny("expired");
+  }
+  const login = take(store, key, req);
+  if (!login) return deny("browser_mismatch");
+  if (!store.client(login.clientId)?.redirects.includes(login.redirect)) return deny("invalid_client_redirect");
+  const approved = form.get("decision") === "allow";
+  outcome = approved ? "approved" : "declined";
+  if (MUSE.has(login.redirect)) {
+    // Complete the POST on our own origin. A new top-level GET returns to the
+    // registered client without a cross-origin form submission or raw codes in HTML.
+    const { browser, clientId, redirect: target, clientState, challenge } = login;
+    store.pending.set("return:" + digest(browser), {
+      browser, clientId, redirect: target, clientState, challenge, approved, formHash: digest(form.get("csrf")),
+      expires: Math.min(Date.now() + 60000, login.expires),
     });
-    return true;
+    return museReturnPage(res, approved);
   }
+  return finish(login, approved);
 
-  return false;
+  function finish(login, approved) {
+    const target = new URL(login.redirect);
+    target.searchParams.set("iss", issuer);
+    if (login.clientState) target.searchParams.set("state", login.clientState);
+    if (approved) {
+      const code = "amcp-code-" + randomToken();
+      store.codes.set(digest(code), { clientId: login.clientId, redirect: login.redirect,
+        challenge: login.challenge, expires: Date.now() + TTL });
+      target.searchParams.set("code", code);
+    } else {
+      target.searchParams.set("error", "access_denied");
+    }
+    res.setHeader("Set-Cookie", COOKIE + "=; Max-Age=0" + COOKIE_FLAGS);
+    return redirect(target.href, path === CONTINUE ? 302 : 303);
+  }
 }
