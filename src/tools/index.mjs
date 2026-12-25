@@ -139,7 +139,7 @@ export function registerAllTools(
       if (!transferStore) {
         throw new Error("Transfer store is not initialized.");
       }
-      const grant = await transferStore.issue(args.op, args.files);
+      const grant = await transferStore.issue(args.op, args.files, authContext.family);
       return { content: [{ type: "text", text: JSON.stringify(grant) }] };
     },
   });

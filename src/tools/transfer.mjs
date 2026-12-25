@@ -206,7 +206,7 @@ export class TransferStore {
     }
   }
 
-  async issue(op, files) {
+  async issue(op, files, family = null) {
     if (op !== "download" && op !== "upload") {
       throw new ToolError("op must be 'download' or 'upload'");
     }
@@ -317,6 +317,7 @@ export class TransferStore {
 
     const fileMap = new Map(grants.map((g) => [g.fileId, g]));
     const session = {
+      family,
       sessionId,
       tokenHash,
       op,
@@ -351,7 +352,7 @@ export class TransferStore {
   /**
    * Authenticate a transfer request:
    * 1. Primary path: temporary transfer-scoped bearer token (matches host.py & transfer_test.py).
-   * 2. Fallback path: valid OAuth 2.0 or static MCP bearer token (dual-pass compatibility).
+   * 2. Fallback path: OAuth access token belonging to the same grant family.
    */
   _authenticate(req, transferId, authStore) {
     const header = req.headers.authorization;
@@ -365,6 +366,7 @@ export class TransferStore {
     const tokenHash = sha256Hex(token);
     const byToken = this._byToken.get(tokenHash);
     if (byToken) {
+      if (byToken.family && !authStore?.activeFamily(byToken.family)) return null;
       if (Date.now() >= byToken.expiresAtMs) {
         this._failSession(byToken, "expired");
         return null;
@@ -372,12 +374,12 @@ export class TransferStore {
       return byToken;
     }
 
-    // 2. Fallback: allow verified MCP OAuth/static bearer for an active transfer session.
+    // 2. Fallback: allow a current access token from this grant family.
     if (authStore && transferId) {
       const verified = authStore.verifyBearer(token);
       if (verified) {
         const session = this._byId.get(transferId);
-        if (!session) return null;
+        if (!session || session.family !== verified.family) return null;
         if (Date.now() >= session.expiresAtMs) {
           this._failSession(session, "expired");
           return null;
