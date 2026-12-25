@@ -1,6 +1,6 @@
 {
   "name": "agent-mcp-node",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Lightweight Node.js Streamable HTTP MCP server with dual Bearer/OAuth 2.0 auth, audit logging, binary transfer, and desktop control",
   "type": "module",
   "license": "MIT",
@@ -15,8 +15,8 @@
   "dependencies": {
     "@modelcontextprotocol/node": "latest",
     "@modelcontextprotocol/server": "latest",
-    "defuddle": "^0.19.13",
-    "linkedom": "^0.18.15",
-    "zod": "^4.0.0"
+    "defuddle": "latest",
+    "linkedom": "latest",
+    "zod": "latest"
   }
 }

@@ -1,0 +1,58 @@
+name: Release Source Bundle
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Install dependencies (no lockfile)
+        run: npm install --no-package-lock
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Package clean source zip and checksums
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          OUT_DIR="$(pwd)/release-assets"
+          mkdir -p "$STAGE_DIR/agent-mcp-node" "$OUT_DIR"
+
+          tar -cf - \
+            --exclude=".git" \
+            --exclude=".github" \
+            --exclude="node_modules" \
+            --exclude="package-lock.json" \
+            --exclude="secrets" \
+            --exclude="data" \
+            --exclude="temp" \
+            . | tar -xf - -C "$STAGE_DIR/agent-mcp-node"
+
+          ZIP_NAME="agent-mcp-node-${TAG_NAME}.zip"
+          (cd "$STAGE_DIR" && zip -qr "$OUT_DIR/$ZIP_NAME" agent-mcp-node)
+          (cd "$OUT_DIR" && sha256sum "$ZIP_NAME" > SHA256SUMS.txt)
+          ls -lh "$OUT_DIR"
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
