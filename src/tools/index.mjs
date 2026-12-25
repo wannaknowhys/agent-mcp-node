@@ -5,6 +5,7 @@ import { Workspace } from "./workspace.mjs";
 import { editTool, patchTool, readTool, writeTool } from "./files.mjs";
 import { globTool, grepTool } from "./search.mjs";
 import { ShellRunner } from "./shell.mjs";
+import { getSharedGuard } from "./confirm.mjs";
 import { COMPUTER_OPS, runComputerOp } from "./computer.mjs";
 import { webfetchTool, websearchTool } from "./web.mjs";
 
@@ -21,6 +22,11 @@ export function registerAllTools(
 ) {
   const workspace = new Workspace(config.work_dir, config.allow_outside_root);
   const shellRunner = new ShellRunner(workspace);
+  const dangerGuard = getSharedGuard({
+    enabled: config.dangerous_confirm !== false,
+    popupEnabled: config.dangerous_confirm_popup !== false,
+    audit,
+  });
 
   // --- Phase 2: Core Development Tools ---
 
@@ -104,7 +110,10 @@ export function registerAllTools(
   registerAuditedTool(server, audit, {
     name: "shell",
     description:
-      "Execute a shell command in the workspace with timeout process-tree termination or detached background log mode.",
+      "Execute a shell command in the workspace with timeout process-tree termination or detached background log mode. " +
+      "Dangerous commands (delete, format, shutdown, kill, registry, scheduled tasks, encoded/download execution, etc.) " +
+      "are blocked on first call and return a one-time confirm_code plus a desktop popup; show the summary to the user, " +
+      "get explicit approval, then re-call with confirm_code (or after popup approval) to execute exactly once.",
     inputSchema: {
       command: z.string().describe("Shell command to execute."),
       workdir: z.string().optional().describe("Optional working directory inside workspace."),
@@ -119,9 +128,26 @@ export function registerAllTools(
         .boolean()
         .optional()
         .describe("Run detached and redirect output to a workspace log file (default false)."),
+      confirm_code: z
+        .string()
+        .optional()
+        .describe(
+          "One-time confirmation code returned when a dangerous command was blocked. Only pass after the user explicitly approved the exact command.",
+        ),
     },
     authContext,
-    handler: async (args) => shellRunner.run(args),
+    handler: async (args, extra) => {
+      const clientId = extra?.authInfo?.clientId ?? authContext?.clientId ?? "unknown";
+      const decision = dangerGuard.check({
+        clientId,
+        command: args.command,
+        confirmCode: args.confirm_code ?? null,
+      });
+      if (!decision.allow) {
+        return { isError: true, content: [{ type: "text", text: decision.text }] };
+      }
+      return shellRunner.run(args);
+    },
   });
 
   // --- Phase 3: Transfer, Desktop Control & Web Tools ---

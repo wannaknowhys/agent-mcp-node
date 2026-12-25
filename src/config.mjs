@@ -30,6 +30,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   transfer_ttl_max_s: 7200,
   transfer_ttl_margin: 1.5,
   computer_controller: "",
+  dangerous_confirm: true,
+  dangerous_confirm_popup: true,
 });
 
 function parseBool(value, fallback) {
@@ -194,5 +196,10 @@ export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
     transfer_ttl_max_s: Number(pick("transfer_ttl_max_s")),
     transfer_ttl_margin: Number(pick("transfer_ttl_margin")),
     computer_controller: computerController,
+    dangerous_confirm: parseBool(pick("dangerous_confirm", "DANGEROUS_CONFIRM"), true),
+    dangerous_confirm_popup: parseBool(
+      pick("dangerous_confirm_popup", "DANGEROUS_CONFIRM_POPUP"),
+      true,
+    ),
   };
 }

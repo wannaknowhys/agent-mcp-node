@@ -130,7 +130,7 @@ npm test
 - [ ] 用户在 Gemini 端实测 OAuth 接入、工具列表、health、截图可见性和坐标点击；之后再实测 ChatGPT 端。
 - [ ] 按授权范围实测中文输入、拖拽、剪贴板和窗口操作。控制器 ping 与截图已实测。
 - [ ] 实际调用后检查工具日志是否只保留参数数量，避免命令、文本、路径或剪贴板内容落盘。工作目录独立，限制文件路径不能代替对 shell 的操作系统权限控制；当前 Node 整体管理员运行，权限范围需在后续权限分级时收紧。
-- [ ] 权限与操作确认层尚未实现：目前所有获准客户端共享管理员 shell、文件和桌面能力，没有按 Muse/Gemini/ChatGPT 分 scope，也没有危险操作二次确认。
+- [ ] 权限分级尚未实现：目前所有获准客户端共享管理员 shell、文件和桌面能力，没有按 Muse/Gemini/ChatGPT 分 scope。危险操作二次确认已实现（见下）。
 - [ ] UI Automation、Playwright 浏览器和专用系统状态监控工具尚未实现；当前桌面控制以截图/键鼠/窗口操作为主，系统状态只有 health。
 
 - 2026-12-25 Gemini 端实测通过：OAuth 授权（中转页）、health、截图（1280x720 JPEG、坐标缩放 2 倍、画面清晰）、screen-info、foreground、shell echo、文件路径隔离均正常。ChatGPT/Claude 待测。
@@ -138,3 +138,5 @@ npm test
 
 - 2026-12-25 用户决定打开 allow_outside_root：config/server.json 已设 true，verify/trial/preflight 校验不再要求其为 false；文件工具全盘可达，与 shell 管理员权限一致，不再做工作区路径隔离。
 
+
+- 2026-12-25 危险操作二次确认已实现（用户选「两种都要」）：shell 工具新增 `src/tools/confirm.mjs` 守卫。危险命令（删除、格式化/磁盘、关机重启、注册表、杀进程、计划任务、用户/权限、git 破坏性、编码/下载执行、服务、防火墙等类别，按命令位置匹配并剥离引号内容降低误报）第一次调用不执行，返回一次性确认码（绑定 client_id+命令哈希，5 分钟过期，AI 须先向用户展示摘要取得批准再带 `confirm_code` 重调，批准只执行一次）；同时桌面弹 WinForms 置顶确认框（是/否，120 秒超时自动否），弹窗批准后重调同一命令（可不带码）执行，否/超时作废记录。任一渠道批准即可。审计只记类别与 client_id，不记命令原文。配置开关 `dangerous_confirm` / `dangerous_confirm_popup`（默认开，见 server.example.json）。注意：守卫在进程内存中，服务重启后待确认记录失效。
