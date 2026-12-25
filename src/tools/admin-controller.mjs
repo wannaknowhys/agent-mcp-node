@@ -1,4 +1,4 @@
-// Only the local startup path can request UAC. No TCP fallback or remote restart.
+// Only the local startup path can start the controller (directly when Node is elevated, else via UAC). No TCP fallback or remote restart.
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
@@ -41,13 +41,16 @@ export class AdminController {
     const command = String.raw`
       $ErrorActionPreference = 'Stop'
       $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-      if (([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 41 }
+      $elevated = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
       $exe = Join-Path $PWD 'controller-admin.exe'
       $file = [IO.File]::OpenRead($exe)
       try {
         $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($file)).Replace('-', '')
         if ($hash -ne [IO.File]::ReadAllText($exe + '.sha256').Trim()) { exit 42 }
-        $p = Start-Process -FilePath $exe -ArgumentList @('${process.pid}','${instance}') -WorkingDirectory $PWD.Path -Verb RunAs -WindowStyle Hidden -PassThru
+        # Already elevated (autostart task runs Node as administrator): start directly, no UAC.
+        # Otherwise fall back to RunAs so a normal double-click still works with one prompt.
+        if ($elevated) { $p = Start-Process -FilePath $exe -ArgumentList @('${process.pid}','${instance}') -WorkingDirectory $PWD.Path -WindowStyle Hidden -PassThru }
+        else { $p = Start-Process -FilePath $exe -ArgumentList @('${process.pid}','${instance}') -WorkingDirectory $PWD.Path -Verb RunAs -WindowStyle Hidden -PassThru }
         Write-Output $p.Id
       } finally { $file.Dispose() }
     `;
@@ -60,7 +63,6 @@ export class AdminController {
       );
       pid = Number(stdout.trim());
     } catch (e) {
-      if (e.code === 41) throw new ControllerError("Launch Node normally, without administrator rights.");
       if (e.code === 42) throw new ControllerError("Controller checksum mismatch.");
       throw new ControllerError("Controller could not start or UAC was cancelled.");
     }
