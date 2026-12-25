@@ -151,6 +151,12 @@ export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
     cli.data_dir ?? env.MCP_DATA_DIR ?? "data",
   );
 
+  const configuredController = String(pick("computer_controller", "COMPUTER_CONTROLLER") ?? "").trim();
+  const defaultController = path.join(baseDir, "computer-use", "controller.exe");
+  const computerController =
+    configuredController ||
+    (process.platform === "win32" && fs.existsSync(defaultController) ? defaultController : "");
+
   return {
     rootDir: baseDir,
     configPath,
@@ -181,6 +187,6 @@ export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
     transfer_ttl_min_s: Number(pick("transfer_ttl_min_s")),
     transfer_ttl_max_s: Number(pick("transfer_ttl_max_s")),
     transfer_ttl_margin: Number(pick("transfer_ttl_margin")),
-    computer_controller: String(pick("computer_controller", "COMPUTER_CONTROLLER") ?? "").trim(),
+    computer_controller: computerController,
   };
 }

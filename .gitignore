@@ -17,6 +17,9 @@ data/*
 temp/*
 !temp/.gitkeep
 
+# Optional local desktop controller binary
+computer-use/*.exe
+
 # OS & editor artifacts
 .DS_Store
 Thumbs.db

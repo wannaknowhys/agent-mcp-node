@@ -221,3 +221,22 @@ test("HTTP hardening: CORS, CSP form-action, XFF spoofing protection, and non-AS
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("loadConfig auto-discovers local computer-use/controller.exe on Windows when unset", () => {
+  if (process.platform !== "win32") return;
+  const rootDir = makeTempDir("agent-mcp-p5-ctrl-");
+  try {
+    const emptyCfg = loadConfig({ rootDir, argv: [], env: {} });
+    assert.equal(emptyCfg.computer_controller, "");
+
+    const ctrlDir = path.join(rootDir, "computer-use");
+    fs.mkdirSync(ctrlDir, { recursive: true });
+    const ctrlExe = path.join(ctrlDir, "controller.exe");
+    fs.writeFileSync(ctrlExe, Buffer.from("MZ"));
+
+    const autoCfg = loadConfig({ rootDir, argv: [], env: {} });
+    assert.equal(autoCfg.computer_controller, ctrlExe);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});

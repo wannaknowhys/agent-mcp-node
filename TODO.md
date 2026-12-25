@@ -26,7 +26,7 @@
 - [x] Full 11-tool regression pass across both static Bearer and OAuth 2.0 PKCE clients (`test/phase4.test.mjs`)
 - [x] Windows launch scripts (`run.bat`, `run.ps1`, `run_uac.bat`)
 - [x] Live `host.py` client compatibility verification on isolated test port
-- [ ] User-controlled cutover from legacy server port (when ready)
+- [x] User-controlled cutover from legacy server port (when ready)
 
 ## Phase 5: Audit Findings & Hardening
 - [x] Fix `run.bat` / `run.ps1` trailing-backslash quoting bug (`%~dp0` -> `-InstallDir "path\"` parsed as escaped quote) and align Node.js >= 22 check message
@@ -41,3 +41,4 @@
 - [x] Skip `IGNORED_DIRS` in `globTool` (`src/tools/search.mjs`) to match `grepTool` and prevent timeouts on large multi-project workspaces
 - [x] Add best-effort disk rollback on partial commit failure in `applyPatch` and avoid swallowing inter-section blank lines into hunks (`src/tools/patch.mjs`)
 - [x] Sync `package.json` version with `SERVER_VERSION` (`0.3.0`)
+- [x] Auto-discover local `computer-use/controller.exe` when `computer_controller` is empty (parity with legacy Python launcher)
