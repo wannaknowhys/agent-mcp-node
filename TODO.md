@@ -1,3 +1,5 @@
+> Historical upstream notes. The Google owner branch supersedes the authentication and setup sections. See [HANDOFF.md](HANDOFF.md).
+
 # TODO — agent-mcp-node
 
 ## Phase 1: Foundation, Config Generator & Dual-Track Auth

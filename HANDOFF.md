@@ -1,0 +1,113 @@
+# Personal Agent MCP 交接记录
+
+更新于 2026-12-25。**当前状态：第一阶段已写入本地分支工作区，独立授权库已初始化，完整测试 31/31 通过。Muse 已于 22:06 UTC 真正完成 OAuth 和工具调用，管理员控制器已在本机编译，待用户从桌面启动并批准 UAC。用户要求保留原 FRP。** 接手前先运行 `git status -sb` 和 `git diff --stat`。未跟踪文件也属于本次工作，不要用 reset 或 clean 清掉。当前记录以「最新状态」为准，历史问题仅供排障参考。
+
+## 范围和现场
+
+- Windows 开发目录 `D:\Coding\agent-mcp\src\agent-mcp-node`，分支 `feature/google-owner-oauth`，起点 `245e0858f7748090b6b95b983bfe6b7100a50b19`。用户要求改代码前先开分支，已完成。不要推送、合并或替换现有服务。
+- 最初授权第一阶段 Google 单账号、OAuth 动态注册、刷新令牌轮换、禁用远程固定令牌。后续用户明确要求更新控制器并给控制器管理员权限，其他服务权限不变。用户要求在本文件持续记录方案、进度、决策依据及待办。
+- 当前服务由外层 `D:\Coding\agent-mcp\run.bat` 和 `run.ps1` 启动 Python，端口 8765，FRP 转发到朋友的 Nginx。Python 源码在相邻的 `..\agent-mcp\src\agent_mcp`，有未提交的本地修改，尤其要看 owner.py、oauth.py 和 server.py 的实际文件。保留原启动任务和原文件。
+- 外层 `..\..\config\owner.json` 是带 CurrentUser DPAPI 的 Google Web 凭据，`..\..\data\oauth.json` 存有绑定和注册。严禁打印、提交或上传其内容。核对时已确认指定邮箱、Google 回调、已有 sub 和绑定摘要相符，注册有 Google 和 Muse 各一条，访问和刷新令牌各零条。注册成功不代表发放过令牌。
+- Node v24.12.0，npm 11.6.2。当前环境终端不能解析 GitHub / npm 域名，使用 GitHub 连接器取回原始对象构建了完整仓库，8 次提交，git fsck 已通过。npm 离线缓存缺 23/34 个依赖。改动前 Python 80 项通过，Node 23 个模块语法通过，完整套件因缺 @modelcontextprotocol/node 无法加载。不要把这当成改动后的测试结果。
+
+## 方案与取舍
+
+1. 只使用配置的 HTTPS 源，Google Web 客户端回调固定为 `/oauth/google/callback`。用已有 DPAPI 凭据，验证签名、签发者、受众、时间、nonce、已验证邮箱和 Google sub。首次关联与后续登录分开。浏览器会话绑定，显式同意后才签发一次性授权码。账号锁限制授权人，无法证明每条命令来自哪个第三方平台账号。
+2. 沿用 Python 回调白名单。Muse 当前注册使用 none，仍须 S256 PKCE。支持 client_secret_post 和 client_secret_basic。旧版 Node 明确把 `POST /register` 拒绝为 403，不能只补回调。此前 `/oauth/consent` 的 403 是另一阶段，未经公网复测，不能认定迁移已解决。
+3. HTTP 包括经代理的回环连接都拒绝永久固定 Token，移除密码授权入口。单次文件传输凭证范围受限，不作为 MCP 登录凭证。访问令牌 15 分钟，刷新轮换，授权最长 30 天，旧令牌重用撤销对应授权链。
+4. 新建独立 Node SQLite 库，事务串行化刷新，避免并发交换时重复发放。仅从绑定匹配的 Python 库一次性导入身份和注册，不导入旧授权、密码、访问令牌或刷新令牌。只在忽略的目录放本机配置和数据库。
+5. 参考 [Google OIDC](https://developers.google.com/identity/openid-connect/openid-connect)、[OAuth 安全实践](https://www.rfc-editor.org/rfc/rfc9700)、[MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)。
+
+## 接手顺序和进度
+
+- [x] 创建分支，核对 Python 工作树和已有配置。新增 `src/auth/owner.mjs`，实现配置读取、Google 登录和验签，已接入启动入口。
+- [x] 实现存储、动态注册、授权端点、登录确认、轮换与重放处理。
+- [x] 接入 HTTP、启动和配置。检查文件传输认证、错误日志、CORS 与固定令牌入口。
+- [x] 替换旧双模式测试，使用离线 Google 模拟和独立临时目录。验证错误账号、PKCE、Origin、重放、重启和注册兼容。更新文档和测试结果。
+
+## 最新检查点与下一步
+
+当前改动未提交、未推送。`main` 仍在原提交。分支切换前保留所有未跟踪的新文件。未授权自动部署或更改代理。不要重新执行首次导入。
+
+- 本机已执行一次 `node scripts/init-config.mjs --from-python ../../data/oauth.json`。随后 `node scripts/init-config.mjs --check` 返回 Pinned=true 和 clients=2。数据库 `data/owner.sqlite` 通过 integrity_check，2 个注册、0 个授权链、0 个令牌。原 Python 授权库导入前后哈希相同。Node 库与 Python 库不自动同步。初始化后若 Python 注册有变化，应重新评估切换时需要保留的注册。
+- `config/server.json` 和 `data/owner.sqlite` 均在 .gitignore 范围内，当前 Windows 账户可解密原配置。新机器仅靠拉取代码不能复现本地凭据。`require_pin=true` 防止缺失绑定时重新自动认领。旧版 secrets 中的静态模板只是上游历史文件，服务端不加载它们。不要切换回旧版双模式认证。
+- `scripts/init-config.mjs` 负责独立库初始化与预检。`src/auth/owner.mjs` 读取账号、调用 Google 并验证令牌。`src/auth/oauth.mjs` 处理发现、DCR、PKCE、Cookie 和确认。`src/auth/store.mjs` 处理 SQLite 事务、令牌摘要、轮换与授权链撤销。`src/auth/crypto.mjs` 只保留随机值、定时安全比较和 PKCE。数据库内不保存 Google 密钥。登录中间态和授权码只存进程内存，重启会使未完成的登录失效，初期保持单进程。
+- `src/config.mjs`、`src/index.mjs`、`run.ps1`、`run.bat`、`config/server.example.json` 及包元数据已适配新入口。`src/http/server.mjs` 只接受 owner 的 OAuth 访问令牌。`src/mcp/server.mjs` 不记录命令、剪贴板文本或原始参数。`src/tools/index.mjs` 和 `src/tools/transfer.mjs` 让临时文件凭证跟随授权链撤销。`src/version.mjs` 使认证测试可独立加载。两份 README 已更新。上游历史设计和 TODO 中冲突的认证段落不再适用。
+- 最新 `npm run test:auth` 使用 `test/owner-fixture.mjs` 和 `test/phase1.test.mjs`。10 项均通过，含签名和声明、Google 密钥获取模拟、绑定、白名单和客户端认证、登录确认、PKCE、并发重放、持久化、文件凭证撤销、旧登录拒绝、限流。模拟场景使用随机回环端口和临时库，未访问真实 Google。26 个 Node 模块的 node --check 通过，PowerShell 脚本解析通过，git diff --check 通过。
+- 早期未安装依赖时的 `npm test` 结果为 10 项通过，phase2 至 phase5 四个文件加载失败，缺少 @modelcontextprotocol/server 和 linkedom 等依赖。`npm ping` 报 ENOTFOUND registry.npmjs.org。现已安装依赖，复测通过，见下方记录。若配置问题导致预检失败，先核对当前 Windows 用户、Google 回调、已绑定的 SQLite 文件和配置路径，不要输出任何密钥或删除已有库。
+- `POST /register` 与 `GET /authorize` 按直接来源地址每分钟分别限 20 和 60 次，无条件忽略 X-Forwarded-For。代理可能共享配额。未完成注册最多 128 条，超过一天的未使用记录会清理。登录请求及确认合计 5 分钟。回调页 403 可核对本地日志固定路径和状态、来源、Cookie 和超时，代理层另查。避免记录查询参数或请求体。
+
+### 接手后先运行
+
+在 Node 仓库的 PowerShell 中逐条运行。依赖已安装，无需重装。不要重复启动已经在运行的服务。
+
+```powershell
+git status --short --branch
+git diff --check
+node scripts/init-config.mjs --check
+npm run test:auth
+npm test
+```
+
+## 最新状态：管理员桌面入口已准备，尚未在用户桌面启用
+
+- 保留现有工作分支，用户明确授权更新控制器并给管理员权限，FRP 不动。原 8765 进程没有被停止，原 Python、普通启动脚本、OAuth 数据库、旧控制器仓库、Nginx 与计划任务均未修改。本次不需要重绑 Muse。
+- 由用户在原 8765 终端按 Ctrl+C，普通双击 `Start-Muse-Desktop.bat`。只确认本项目 `computer-use\controller-admin.exe` 的 UAC，发布者可能显示未知。不要以管理员启动整个 Node。需同一 Windows 账户的普通会话和管理员令牌，不能换账户。每次启动都要本机批准。取消 UAC 后 Node 继续运行，桌面功能关闭。回退时停止新窗口，普通双击 `Start-Muse-8765.bat`。
+- 等待 `ADMIN CONTROLLER READY` 后让 Muse 只调用 `computer {"op":"ping"}`，检查 `result=pong`、`controller.elevated=true` 和版本 0.1.0。随后可由用户决定是否验证截图和输入。所有获准访问此 MCP 的客户端共享同一桌面能力，没有按 Muse、Gemini、ChatGPT 单独隔离。管理员桌面操作可影响高权限应用。不要批准非预期的 UAC，勿把管理员程序放在不可信的目录中。Google 授权限制的是授权者，并不能证明每条指令都由本人输入。
+- 从 https://github.com/wannaknowhys/win-computer-use/releases/tag/v0.1.0 获取 13 个原始操作与协议源文件，已逐项核对 Git blob。`computer-use/sources.json` 固定来源和校验值。重新构建须从该标签的 controller 目录取清单列出的原始字节到 `computer-use/upstream-v0.1.0`，在 x64 MSVC 环境运行 `computer-use/build-private.bat`。源文件副本、exe、校验文件和测试二进制均在本机，Git 忽略。这里的专用版本不是上游发行二进制。本次本机生成的 controller-admin.exe SHA-256 为 `af04244d34faf5f9c337421bb71686459c2e6c89fcf9562e354cd21c1087d091`。同目录校验值可发现损坏，不能防止具备目录写权限的人同时替换两份文件。
+- `computer-use/private-main.c` 取代上游 TCP 入口，不启动 31002。单实例随机命名管道拒绝远端，生产版要求提权、用户 SID、相同会话、指定且仍存活的 node.exe 进程。断开或 Node 退出即终止。`src/tools/admin-controller.mjs` 由 `src/index.mjs` 的显式本机启动参数注入，在本机路由检查后仅一次请求 UAC，校验版本、PID、提权标志和 ping，拒绝回退 TCP。不要把此 exe 设置成普通 computer_controller 的 TCP 路径。
+- `npm test` 31/31 通过，包括模拟管道身份、拒绝非提权响应、错误帧及序列化调用。原生测试仅运行 asInvoker 且仅支持 ping 的构建，确认 ping、错误客户端 PID、断开、父进程退出。低完整性环境无法创建中完整性标签，测试构建仅用当前令牌默认安全描述符。正式版要求 requireAdministrator、uiAccess=false，已核对清单和校验值，已做 5 项临时本地 HTTP 预检。未在用户桌面提权、截图、模拟输入或实测正式版管道 ACL。待验证 UAC、Muse ping 和令牌刷新。
+
+## 之前状态：Muse V3 已连接
+
+2026-12-25 22:06 UTC 的 Node 审计记录依次为 /register 201、/authorize 302、/oauth/google/callback 303、/oauth/review 200、/oauth/consent 200 approved、/oauth/continue 302 approved_return、/token 200、health 成功、computer 失败、shell 成功。后两项成功调用的认证方式为 oauth。SQLite 中有 1 条有效授权链。用户提供的 Muse 界面显示 12 个工具，computer controller is not configured。无需重新注册，无需再改 Nginx 或 FRP。15 分钟后的真实刷新暂未确认。
+
+本机找到了 D:\Coding\win-computer-use 仓库（f680c5f），旧 controller.exe 未签名，清单要求管理员，回环 TCP 默认 127.0.0.2:31002，旧版缺少 window_info、window_find、window_move、window_minimize、window_maximize、window_restore、window_close 七个方法。GitHub 上 v0.1.0 版本新增了部分窗口操作。不要为此把整个 MCP 提权。现有 C:\BuildTools 有 MSVC 工具链。尚未运行控制器、截图或操作键鼠。
+
+## 历史问题及修复：Muse 确认后未跳转
+
+- 原始尝试 21:51 UTC 进入 Nginx 403。用户转述代理管理员已补充 /oauth/.+ 路径、重载并设置 Referrer-Policy 为 same-origin。FRP 没动，后续也不要动。21:57 为空表单等诊断，勿与真实登录混淆。
+- 后一次真实流程于 21:58:40 UTC 注册 201，21:58:41 authorize 302，21:58:44 Google callback 200，21:58:45.557 consent 303，21:58:48.253 consent 403。用户确认第一次页面未动再次点击。旧代码第一次使用后消耗表单，第二次会拒绝。303 不能区分允许或拒绝，也不能保证浏览器已到回调。没见 /token，检查时授权链数量为零。没有证据断言浏览器具体拦截原因。
+- src/auth/oauth.mjs 对授权浏览器路由统一 same-origin 策略，Google 回调先跳转不含查询串的 /oauth/review，再显示表单，避免把 Google 参数带进同源 Referer。Muse 的同源提交返回 200 中转页，自动导航和手动链接均指向 /oauth/continue。只有提交被验证的同浏览器一次性表单后才会有短期返回凭据，最多 60 秒。用过或过期后不能重用。重复点击相同决策仅在凭据有效时重新显示中转页，不延长有效期，不额外签发授权码。客户端目标来自已注册白名单，授权码仅在最终 302 时签发。OAuth 发现和 token 等端点不变。保留 Google 身份、PKCE、浏览器 Cookie、Origin、CSRF 和一次性码验证。
+- 重新加载方法：用户在桌面关闭原先的 8765 前台窗口，重新双击 Start-Muse-8765.bat，识别启动标志 `Muse return  : same-origin review + one-time handoff`。不要误停 8766 或复用旧页面。用户需从 Muse 新建授权流程，在同一浏览器确认，若没自动跳转，点新页面的「返回 Muse」。没有远程重启用户窗口。
+- 成功路径应当出现 GET /authorize 302，GET /oauth/google/callback 303，GET /oauth/review 200，POST /oauth/consent 200 outcome=approved，GET /oauth/continue 302 outcome=approved_return，POST /token 200，最后由 Muse 调用 health 得到正确的 echo 和 auth_mode=oauth。只有完成后才能确认连接。若 /continue 已 302 而没有 /token，排查客户端返回及会话状态，不能凭 302 断言已获授权。
+- 新版 src/http/server.mjs 与 src/auth/oauth.mjs 为入口、同源和表单失败记录固定原因。Check-Muse-Consent.bat 是不带 Cookie 和 CSRF 的拒绝对照测试，预期 403，不应用来判定登录成功。不要记录或分享回调地址参数、Cookie、令牌或密钥。
+- 更新 test/owner-fixture.mjs 和 test/phase1.test.mjs。npm test 26/26 通过，覆盖同源中转、返回绑定、重复提交、超时、拒绝、换码、刷新和三个客户端模拟流程，未验证真实浏览器自动跳转。原有运行记录以本节为准。
+
+## 保留原转发，试用原端口
+
+新增原端口试用配置和来源限制测试后，npm test 22/22 通过。五项临时回环 HTTP 预检成功。此为较早的试用准备记录，实际进度见「最新状态」。
+
+用户明确要求跳过 FRP。不要修改或重启 frpc、frps、Nginx，不需要重复确认配置路径。既有目标为 `192.168.1.2:8765`。日志已出现后台服务 `127.0.0.1:8766` 成功启动后的独立复查记录。该端口仅用于本机试验，公网域名没有指向它。
+
+1. 在用户 Windows 桌面普通双击 `Start-Muse-8765.bat`。预检读取原账号锁并在随机回环端口测试。`src/index.mjs` 仅在 `--verify-muse --trial-host=192.168.1.2` 模式临时覆盖监听地址，`src/http/trial.mjs` 验证地址已分配、本机来源和配置前提。`src/http/server.mjs` 在此模式仅接受本机 IP 和回环来源，仍需 OAuth。原 8766 配置和启动任务不变。
+2. 若看到 PORT 8765 IN USE，占用者未被终止。仅在确认原 Python MCP 窗口身份后，用户可用 Ctrl+C 停止原服务并回到试用窗口按 R。按 N 取消。切换影响共用入口的全部客户端，不能只切 Muse。若找不到原窗口，先核实原进程身份，不能按端口杀进程。
+3. 看到 NODE READY ON 192.168.1.2:8765 后保持窗口开启。自动公网检查或 `Check-Muse-Public.bat` 显示 PUBLIC ROUTES OK 后，在原连接发起新 OAuth 并验证 health。真实授权须通过确认和换令牌，不能用旧的 403 页面。不要启动第二个 8765 实例。
+4. 回退时 Ctrl+C 停掉试用 Node，等释放端口后，若此前停了 Python，运行外层 `D:\Coding\agent-mcp\run.bat` 恢复。原定时任务和旧授权库未更改。此为前台试用，不会开机自动接管 8765，手动切换尚未执行。
+
+## 本机检查与授权参考（早期记录，以上方要求为准）
+
+本机有两个双击脚本。此次只加入验证和前台启动功能，没有改 FRP、朋友的 Nginx、Google、计划任务或正在使用的 Python。切换前确认 frpc 所在机器和配置。先检查 `git status` 中所有新文件是否仍在，尤其是 `scripts/muse-check.mjs`。
+
+1. 在此仓库运行 `Start-Muse-Local.bat`，执行 `node scripts/muse-check.mjs --preflight`、认证测试、首次依赖安装和完整测试。只有通过后才执行 `node src/index.mjs --verify-muse`，固定读取本地 config/server.json，要求 127.0.0.1:8766、require_pin、工作区限制。看到 `NODE READY ON 127.0.0.1:8766` 再接隧道。前台窗口需保持打开，Ctrl+C 停止。若仅有残缺的 node_modules，先确认这是本项目生成的依赖，再在可联网的环境按锁文件执行 `npm ci --ignore-scripts --no-audit --no-fund`。
+2. 当前验证环境已跑通临时回环端口的 5 项 HTTP 自检与 10 项离线认证测试。真实配置的身份绑定由预检单独验证。临时端口使用内存空库，不签发真实令牌。当前环境无法解析 npm 仓库和公网 MCP 域名，`--public` 返回 ENOTFOUND，不能据此判定代理故障。新的本机启动和完整测试结果见下方，线上代理和 Muse 连接仍需验证。
+3. 沿用已有公网域名和 8765 入口，按上面的试用方式操作。\n4. 全部注册、发现、登录、确认、换令牌、MCP 路径需要进入同一 Node 实例。GET /healthz 用于识别版本，GET /.well-known/oauth-authorization-server、/.well-known/oauth-protected-resource 和 /.well-known/oauth-protected-resource/mcp 用于发现。POST /register、GET /authorize、GET /oauth/google/callback、GET /oauth/review、POST /oauth/consent、GET /oauth/continue、POST /token、POST /mcp 必须正确转发。保持 Host、Origin、Cookie、Authorization、Set-Cookie、重定向、查询参数和请求体。禁止记录敏感请求内容。后续如果需要文件传输，再验证 /transfer 路由。
+5. `Check-Muse-Public.bat` 仅用无凭据请求检查公网 5 项，期待 `PUBLIC ROUTES OK`。这不测试真实授权或隧道以外的连接。Muse 在原 Mcp Lin 中重新连接，选择 OAuth 模式，地址 https://mcp-lin.wannaknow.win/mcp。使用已绑定 Google 用户登录，核对 Muse 回调地址后 5 分钟内确认。旧 403 页面不可复用。若 invalid_client 可新建 OAuth 连接，保留旧连接供回退。
+6. 在 Muse 明确要求它只调用 health 工具，传入本次随机 echo 字符串。检查回显、status=ok、server=agent-mcp-node、auth_mode=oauth。15 分钟后再检查一次以覆盖刷新。若出错，只核对本机 data/logs/audit.jsonl 的路径和状态。最新状态码顺序见「最新状态」。不要分享 Cookie、验证码、令牌、密钥或带参数回调链接。
+
+### 历史记录：用户曾在 Windows 上启动本机测试节点
+
+用户截图和本机审计日志均显示 Node v0.3.0 已在 127.0.0.1:8766 启动，5 条路由通过，依赖已就绪。再次执行 `npm test` 完整套件 21/21 通过，包括真实 SDK 与模拟 OAuth、桌面控制器。当前执行环境单独访问 127.0.0.1:8766 得到 ECONNREFUSED，同时不能读取 Windows 进程命令行，不能据此断定宿主机上仍在运行或已经退出。新增 `Check-Muse-Local.bat`，在用户终端检查现有实例和实际 frpc 配置路径，只读，不安装、不重启、不修改隧道。下一步先确认 `LOCAL NODE OK` 和激活的 FRP 配置，再安排切换。尚未改动 FRP、Nginx 或 Python，未完成真实授权。
+
+### 2026-12-25 本机端口历史记录
+
+- 最新管理员检查截图确认 frpc PID 当时为 12268，实际配置 `C:\Program Files\frp\frpc.toml`，remotePort 8765 仍指向 192.168.1.2:8765。用户目录的同名副本不是当前配置，不能改错。检查时 127.0.0.1:8766 的所有请求都返回 ECONNREFUSED。只有启动日志，无法确定原前台进程停止的具体原因。
+- 现在优先让用户普通双击 `Start-Muse-Background.bat`，无需再次安装。`scripts/Muse-Background.ps1` 启动独立隐藏进程，等就绪后另起进程核对 5 条路由，重复运行会检查既有实例。看到 `LOCAL NODE OK` 和 `BACKGROUND READY` 可关启动窗口。若显示 `ALREADY RUNNING`，保持原服务窗口开启。`Stop-Muse-Background.bat` 用每次启动独立的本机标记通知 Node 退出，不杀其他 PID。未安装开机自启任务。启动和诊断日志在 Node 的 data/logs/muse-*.log 内，勿发送敏感值。
+- 在同一隔离测试会话内验证了启动器退出、独立路由复测、重复运行保持同一 PID、停止脚本正常退出。测试进程已停止。不同终端隔离会话之间不能用回环结果代替桌面复测。后台验证进度见顶部。尚未改任何代理或原服务。
+
+## 第一阶段之后再安排
+
+- Gemini 截图兼容。参考 Python 的 Google User-Agent 分支，实现 JPEG 缩放、EmbeddedResource 和坐标提示，保留 computer_screenshot 与 computer_use 旧接口。核对 shell 超时差异。
+- 用户确认控制器已启用后，再按授权范围实测中文、拖拽、剪贴板、窗口和截图。
+- 实际调用后检查工具日志是否只保留参数数量，避免命令、文本、路径或剪贴板内容落盘。工作目录独立，限制文件路径不能代替对 shell 的操作系统权限控制。
+- 本机 127.0.0.1:8766 隔离联调。核对代理的发现、注册、Google 回调、授权确认、令牌和 /transfer 路由。分别用 Muse、Gemini、ChatGPT 完成真实授权和刷新验证，再制定切换和回退方案。未经用户后续授权不要动 8765、Nginx、FRP 或计划任务。

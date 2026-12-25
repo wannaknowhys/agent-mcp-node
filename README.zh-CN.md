@@ -2,37 +2,19 @@
 
 # agent-mcp-node
 
-基于官方 MCP v2 SDK（`@modelcontextprotocol/server`、`@modelcontextprotocol/node`）与 Node.js（>= 22）原生标准库构建的轻量级纯 ESM Streamable HTTP MCP 服务端。
+本分支使用 Node.js 22.13+ 和 MCP v2 SDK，提供 Streamable HTTP 接口。当前工作和本机状态见 [HANDOFF.md](HANDOFF.md)。
 
-## 特性
+## 授权方式
 
-- **双轨鉴权**：同一个 `/mcp` 端点同时兼容**固定 Bearer Token**（面向 CLI/脚本客户端）与 **静态 OAuth 2.0 + PKCE `S256`**（面向 Gemini 网页端自定义连接器等 OAuth 客户端）。
-- **关闭动态客户端注册（DCR）**：仅放行 `secrets/oauth-clients.json` 中显式配置的静态客户端与回调 URI 白名单，降低公网暴露面。
-- **零第三方加密依赖**：使用 Node.js 内置 `node:crypto`（管理员登录密码使用随机盐 `scrypt` 哈希，令牌使用 SHA-256 与 `timingSafeEqual` 校验）。
-- **目录严格隔离**：`config/`（非敏感配置）、`secrets/`（敏感凭证，已 `.gitignore`）、`data/`（运行时令牌哈希与审计日志，已 `.gitignore`）、`temp/`（临时实验目录，已 `.gitignore`）。
+只接受指定 Google 账号确认后签发的 OAuth 访问令牌。`/register` 按回调白名单动态注册客户端，授权码要求 S256 PKCE。访问令牌最多 15 分钟，刷新令牌每次轮换，授权最长 30 天。旧版管理员密码、固定 Bearer、静态客户端示例和旧令牌文件均不生效。
 
-## 快速开始
+## 初始化
 
-1. 安装依赖：
-   ```bash
-   npm install
-   ```
-2. 运行交互式配置与密钥生成器：
-   ```bash
-   npm run init-config
-   ```
-   如需从已有 Bearer Token 文件导入（仅计算并保存其 SHA-256 哈希，不落明文）：
-   ```bash
-   node scripts/init-config.mjs --import-bearer-file /path/to/.token
-   ```
-3. 启动服务：
-   ```bash
-   npm start
-   ```
-4. 运行自动化测试：
-   ```bash
-   npm test
-   ```
+已有初始化记录的安装只需 `node scripts/init-config.mjs --check`。新环境按下面的顺序准备。
+
+1. 按 `config/server.example.json` 创建 `config/server.json`，设置 HTTPS 源 `public_url` 和独立工作目录。`owner_file` 指向 Git 忽略的账号配置，沿用 Python 的 `owner_email` 和 `web` 结构。Google Web 客户端须登记相同源下的 `/oauth/google/callback`。Windows DPAPI 凭据必须使用原 Windows 用户。
+2. 从 Python 迁移时设置 `require_pin` 为 true，首次执行 `node scripts/init-config.mjs --from-python <原授权库路径>`。仅导入账号绑定和客户端注册。新安装没有原库时可用 `npm run init-config`，首次验证指定邮箱后固定账号标识。初始化完成后保护好 `data/owner.sqlite`，不要重复导入。
+3. 使用 `npm run test:auth` 运行无需第三方依赖的测试。运行 `npm ci --ignore-scripts` 安装依赖，再用 `npm test` 验证完整套件。`npm start` 会启动服务，切换前先隔离测试。
 
 ## 桌面控制（可选，仅 Windows）
 

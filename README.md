@@ -2,37 +2,19 @@
 
 # agent-mcp-node
 
-A lightweight, pure-ESM Node.js (>= 22) Streamable HTTP MCP server built on the official `@modelcontextprotocol/server` and `@modelcontextprotocol/node` v2 SDK.
+This branch uses Node.js 22.13+ and the v2 MCP SDK with Streamable HTTP. See [HANDOFF.md](HANDOFF.md) for migration status.
 
-## Highlights
+## Google owner authorization
 
-- **Dual-track authentication**: Supports both static Bearer tokens (for CLI/script clients) and static OAuth 2.0 with PKCE `S256` (for web clients such as Gemini custom MCP connectors) on the same `/mcp` endpoint.
-- **No Dynamic Client Registration (DCR)**: Explicit client allowlist (`secrets/oauth-clients.json`) to keep public-facing host tools locked down.
-- **Zero-dependency crypto**: Uses built-in `node:crypto` (`scrypt` with random salt for admin login password, SHA-256 + `timingSafeEqual` for tokens).
-- **Clean directory isolation**: `config/` (non-sensitive settings), `secrets/` (gitignored credentials), `data/` (gitignored runtime tokens and audit logs), and `temp/` (gitignored scratch space).
+Only the configured Google user can approve a connection. Dynamic registration at `/register` checks an allowlist of redirect URIs. Authorization requires S256 PKCE. Access tokens last up to 15 minutes. Refresh tokens rotate on each use and expire within 30 days of the original grant. Legacy passwords, static bearer credentials and static client templates are ignored.
 
-## Quick Start
+## Setup
 
-1. Install dependencies:
-   ```bash
-   npm install
-   ```
-2. Generate local config and secrets:
-   ```bash
-   npm run init-config
-   ```
-   To import an existing Bearer token file (storing only its SHA-256 hash):
-   ```bash
-   node scripts/init-config.mjs --import-bearer-file /path/to/.token
-   ```
-3. Start the server:
-   ```bash
-   npm start
-   ```
-4. Run automated tests:
-   ```bash
-   npm test
-   ```
+For an initialized installation run `node scripts/init-config.mjs --check`. For a new installation follow these steps.
+
+1. Create `config/server.json` from the example. Set an exact HTTPS origin, a separate work directory and an ignored `owner_file` in Python owner format (`owner_email` and `web`). Register `/oauth/google/callback` on that origin in the Google Web client. Use the original Windows account for CurrentUser DPAPI credentials.
+2. For migration set `require_pin` to true and run `node scripts/init-config.mjs --from-python <path-to-oauth.json>` once. Only the owner pin and client registrations are imported. A fresh installation without an existing pin can use `npm run init-config` and pin the account after the first verified login. Protect `data/owner.sqlite`.
+3. Use `npm run test:auth` for dependency-free tests. Run `npm ci --ignore-scripts` and `npm test` before starting the service with `npm start` in an isolated environment.
 
 ## Desktop Control (Optional, Windows)
 

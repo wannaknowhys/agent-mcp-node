@@ -1,3 +1,5 @@
+> Historical upstream notes. The Google owner branch supersedes the authentication and setup sections. See [HANDOFF.md](../HANDOFF.md).
+
 # agent-mcp-node — Architecture & Security Design
 
 ## 1. Goals & Non-Goals
