@@ -3,7 +3,7 @@
   Windows launcher for agent-mcp-node with optional UAC elevation.
 .DESCRIPTION
   Reads configuration from config\server.json (overrideable via CLI flags or env vars).
-  Fails closed if node, node_modules, or secrets\auth.json is missing.
+  Fails closed if node, node_modules, or the owner configuration is missing.
 #>
 param(
   [string]$InstallDir = '',
@@ -63,7 +63,7 @@ Set-Location $InstallDir
 # Preflight checks (fail-closed).
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if (-not $nodeCmd) {
-  throw "Node.js not found on PATH. Install Node.js >= 22 and retry."
+  throw "Node.js not found on PATH. Install Node.js >= 22.13 and retry."
 }
 
 $entry = Join-Path $InstallDir 'src\index.mjs'
@@ -74,11 +74,6 @@ if (-not (Test-Path $entry)) {
 $nodeModules = Join-Path $InstallDir 'node_modules'
 if (-not (Test-Path $nodeModules)) {
   throw "Dependencies not installed. Run 'npm install' in '$InstallDir' first."
-}
-
-$authFile = Join-Path $InstallDir 'secrets\auth.json'
-if (-not (Test-Path $authFile)) {
-  throw "Missing '$authFile'. Run 'npm run init-config' first to initialize credentials."
 }
 
 # Build CLI arguments forwarded to src/index.mjs.
