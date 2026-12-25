@@ -1,5 +1,5 @@
 import { randomToken } from "./crypto.mjs";
-import { CALLBACK, digest, MUSE } from "./owner.mjs";
+import { CALLBACK, digest } from "./owner.mjs";
 
 const COOKIE = "__Host-agent-mcp-node";
 const COOKIE_FLAGS = "; Path=/; HttpOnly; Secure; SameSite=Lax";
@@ -66,7 +66,17 @@ function browserKey(stage, req) {
   return part ? stage + ":" + digest(part.slice(COOKIE.length + 1)) : "";
 }
 
-function museReturnPage(res, approved) {
+function clientName(redirect) {
+  let host = "";
+  try { host = new URL(redirect).hostname; } catch { /* registered redirects are valid URLs */ }
+  if (host === "agent.meta.ai" || host.endsWith(".meta.ai")) return "Muse";
+  if (/^oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com$/.test(host)) return "Gemini";
+  if (host === "chatgpt.com") return "ChatGPT";
+  return "客户端";
+}
+
+function returnPage(res, approved, redirect) {
+  const name = clientName(redirect);
   res.writeHead(200, {
     "Content-Type": "text/html; charset=utf-8",
     "Content-Security-Policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
@@ -74,16 +84,15 @@ function museReturnPage(res, approved) {
   res.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="0;url=${CONTINUE}">
-<title>返回 Muse</title><h1>${approved ? "已确认授权，正在返回 Muse" : "已拒绝授权，正在返回 Muse"}</h1>
-<p>若没有自动跳转，请点击 <a href="${CONTINUE}">返回 Muse</a>。请勿重复提交上一页的表单。</p></html>`);
+<title>返回 ${name}</title><h1>${approved ? `已确认授权，正在返回 ${name}` : `已拒绝授权，正在返回 ${name}`}</h1>
+<p>若没有自动跳转，请点击 <a href="${CONTINUE}">返回 ${name}</a>。请勿重复提交上一页的表单。</p></html>`);
   return true;
 }
 
 function consent(res, redirect, csrf) {
-  const destination = MUSE.has(redirect) ? "" : " " + new URL(redirect).origin;
   res.writeHead(200, {
     "Content-Type": "text/html; charset=utf-8",
-    "Content-Security-Policy": `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'${destination}`,
+    "Content-Security-Policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   });
   res.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -204,8 +213,7 @@ export async function handleOAuthRequest(req, res, url, { authStore: store, audi
     // No code, state or callback address is accepted from this request.
     if (q.size || req.headers["sec-fetch-site"] === "cross-site") return fail("access_denied", 403);
     const ticket = take(store, browserKey("return", req), req);
-    if (!ticket || !MUSE.has(ticket.redirect) ||
-        !store.client(ticket.clientId)?.redirects.includes(ticket.redirect)) return fail("access_denied", 403);
+    if (!ticket || !store.client(ticket.clientId)?.redirects.includes(ticket.redirect)) return fail("access_denied", 403);
     outcome = ticket.approved ? "approved_return" : "declined_return";
     return finish(ticket, ticket.approved);
   }
@@ -227,7 +235,7 @@ export async function handleOAuthRequest(req, res, url, { authStore: store, audi
     if (ticket && ticket.expires > Date.now() && ticket.formHash === digest(form.get("csrf")) &&
         form.get("decision") === (ticket.approved ? "allow" : "deny")) {
       outcome = "duplicate_return_page";
-      return museReturnPage(res, ticket.approved);
+      return returnPage(res, ticket.approved, ticket.redirect);
     }
     return deny("unknown_or_spent");
   }
@@ -240,17 +248,17 @@ export async function handleOAuthRequest(req, res, url, { authStore: store, audi
   if (!store.client(login.clientId)?.redirects.includes(login.redirect)) return deny("invalid_client_redirect");
   const approved = form.get("decision") === "allow";
   outcome = approved ? "approved" : "declined";
-  if (MUSE.has(login.redirect)) {
-    // Complete the POST on our own origin. A new top-level GET returns to the
-    // registered client without a cross-origin form submission or raw codes in HTML.
-    const { browser, clientId, redirect: target, clientState, challenge } = login;
-    store.pending.set("return:" + digest(browser), {
-      browser, clientId, redirect: target, clientState, challenge, approved, formHash: digest(form.get("csrf")),
-      expires: Math.min(Date.now() + 60000, login.expires),
-    });
-    return museReturnPage(res, approved);
-  }
-  return finish(login, approved);
+  // Complete the POST on our own origin for every registered client. A direct
+  // cross-origin 303 from the form POST is not reliably followed by client
+  // popups (observed with both Muse and Gemini); a new top-level GET via
+  // /oauth/continue returns to the registered client instead, without a
+  // cross-origin form submission or raw codes in HTML.
+  const { browser, clientId, redirect: target, clientState, challenge } = login;
+  store.pending.set("return:" + digest(browser), {
+    browser, clientId, redirect: target, clientState, challenge, approved, formHash: digest(form.get("csrf")),
+    expires: Math.min(Date.now() + 60000, login.expires),
+  });
+  return returnPage(res, approved, target);
 
   function finish(login, approved) {
     const target = new URL(login.redirect);
@@ -265,6 +273,6 @@ export async function handleOAuthRequest(req, res, url, { authStore: store, audi
       target.searchParams.set("error", "access_denied");
     }
     res.setHeader("Set-Cookie", COOKIE + "=; Max-Age=0" + COOKIE_FLAGS);
-    return redirect(target.href, path === CONTINUE ? 302 : 303);
+    return redirect(target.href, 302);
   }
 }

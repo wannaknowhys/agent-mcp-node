@@ -353,3 +353,60 @@ test("expired Muse handoff cannot issue a code or be renewed by a second click",
   assert.equal(back.status, 403);
   assert.equal(store.codes.size, 0);
 });
+
+test("Gemini returns through the same-origin handoff after consent, duplicate click redisplays it", async t => {
+  const { base, events, store } = await start(t);
+  const login = await begin(base, gemini, "client_secret_post");
+  const headers = { ...login.headers, Origin: issuer };
+  const get = (route, h = login.headers) => fetch(base + route, { headers: h, redirect: "manual" });
+  const submit = data => post(base + "/oauth/consent", data, headers);
+  const form = await consentPage(login);
+  const first = await submit(form);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.has("location"), false);
+  const html = await first.text();
+  assert.match(html, /content="0;url=\/oauth\/continue"/);
+  assert.match(html, /返回 Gemini/);
+  for (const secret of [form.csrf, "caller-state", "amcp-code-", "googleusercontent.com", login.headers.Cookie]) {
+    assert.equal(html.includes(secret), false);
+  }
+  // The reported failure: a second click used to hit a spent form with 403.
+  const duplicate = await submit(form);
+  assert.equal(duplicate.status, 200);
+  assert.match(await duplicate.text(), /href="\/oauth\/continue"/);
+  assert.equal((await submit({ ...form, decision: "deny" })).status, 403);
+  assert.equal(store.codes.size, 0);
+  const back = await get("/oauth/continue");
+  assert.equal(back.status, 302);
+  const location = new URL(back.headers.get("location"));
+  assert.equal(location.origin + location.pathname, gemini);
+  assert.equal(location.searchParams.get("iss"), issuer);
+  assert.equal(location.searchParams.get("state"), "caller-state");
+  assert.ok(location.searchParams.get("code"));
+  assert.equal((await get("/oauth/continue")).status, 403);
+  const answer = await post(base + "/token", {
+    client_id: login.client.client_id, client_secret: login.client.client_secret,
+    code: location.searchParams.get("code"), redirect_uri: gemini,
+    grant_type: "authorization_code", code_verifier: login.verifier,
+  });
+  assert.equal(answer.status, 200);
+  const pair = await answer.json();
+  assert.equal(store.verifyBearer(pair.access_token).clientId, login.client.client_id);
+  assert.ok(events.some(e => e.outcome === "duplicate_return_page"));
+  assert.ok(events.some(e => e.outcome === "approved_return"));
+
+  // Deny path uses the same handoff and issues no code.
+  const denied = await begin(base, gemini, "client_secret_post");
+  const denyForm = await consentPage(denied);
+  const denyHeaders = { ...denied.headers, Origin: issuer };
+  const denyAnswer = await post(base + "/oauth/consent", { ...denyForm, decision: "deny" }, denyHeaders);
+  assert.equal(denyAnswer.status, 200);
+  assert.match(await denyAnswer.text(), /已拒绝授权，正在返回 Gemini/);
+  const denyBack = await fetch(base + "/oauth/continue", { headers: denied.headers, redirect: "manual" });
+  assert.equal(denyBack.status, 302);
+  const denyLocation = new URL(denyBack.headers.get("location"));
+  assert.equal(denyLocation.origin + denyLocation.pathname, gemini);
+  assert.equal(denyLocation.searchParams.get("error"), "access_denied");
+  assert.equal(denyLocation.searchParams.get("iss"), issuer);
+  assert.equal(denyLocation.searchParams.has("code"), false);
+});

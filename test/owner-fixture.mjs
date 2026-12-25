@@ -84,14 +84,10 @@ export async function codeGrant(base, target, method) {
   const form = await consentPage(login);
   let answer = await post(base + "/oauth/consent", form, { ...login.headers, Origin: issuer });
   assert.equal(answer.headers.get("referrer-policy"), "same-origin");
-  if (login.client.redirect_uris[0] === muse) {
-    assert.equal(answer.status, 200);
-    assert.match(await answer.text(), /href="\/oauth\/continue"/);
-    answer = await fetch(base + "/oauth/continue", { headers: login.headers, redirect: "manual" });
-    assert.equal(answer.status, 302);
-  } else {
-    assert.equal(answer.status, 303);
-  }
+  assert.equal(answer.status, 200);
+  assert.match(await answer.text(), /href="\/oauth\/continue"/);
+  answer = await fetch(base + "/oauth/continue", { headers: login.headers, redirect: "manual" });
+  assert.equal(answer.status, 302);
   const url = new URL(answer.headers.get("location"));
   const client = login.client;
   assert.equal(url.origin + url.pathname, client.redirect_uris[0]);

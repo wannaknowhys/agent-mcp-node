@@ -1,8 +1,15 @@
 # Personal Agent MCP 交接记录
 
-更新于 2026-12-25。**当前状态：Node 版已接管 8765 并经原 FRP 对外提供服务；`McpLin Node Autostart` 在登录后延迟 30 秒以最高权限启动 Node，桌面控制器随之以管理员权限启动，不再弹 UAC。Muse 已完成 OAuth、工具调用、令牌刷新、控制器 ping 与截图验证。Gemini 截图兼容已实现并部署，等待用户在 Gemini 端实测接入。完整测试 37/37 通过。** 接手前先运行 `git status -sb` 和 `git diff --stat`。当前记录以「最新状态」为准，历史问题仅供排障参考。
+更新于 2026-12-25。**当前状态：Node 版已接管 8765 并经原 FRP 对外提供服务；`McpLin Node Autostart` 在登录后延迟 30 秒以最高权限启动 Node，桌面控制器随之以管理员权限启动，不再弹 UAC。Muse 已完成 OAuth、工具调用、令牌刷新、控制器 ping 与截图验证。Gemini 截图兼容已实现并部署；用户首次在 Gemini 端实测授权时发现 consent 后跨源 303 不被跟随（第一次点击无反应、第二次 403），已把同源中转 handoff 推广到所有已注册客户端并重新部署，等待用户在 Gemini 端重新发起授权实测（旧页面不可复用）。** 接手前先运行 `git status -sb` 和 `git diff --stat`。当前记录以「最新状态」为准，历史问题仅供排障参考。
 
 > **固定规矩：今后每次修改本 MCP（代码、配置、启动方式、部署状态或待办变化），都必须同步更新本 `HANDOFF.md`，并与该次改动一起 commit。不得只改代码不更新交接记录。**
+
+## 最新状态：Gemini 授权回调修复，同源中转推广到所有客户端
+
+- 2026-12-25 用户首次在 Gemini 端接入实测：Google 登录成功后点击第一次确认授权无反应，第二次直接 access denied。审计日志（22:44Z）为 `/authorize` 302 → `/oauth/google/callback` 303 → `/oauth/review` 200 → POST `/oauth/consent` 303 outcome=approved → 6 秒后第二次 POST 403 outcome=unknown_or_spent，无 `/token`。原因与此前 Muse 遇到的问题相同：同源中转页（return ticket + `/oauth/continue` 一次性 handoff + 重复点击重显）此前只对 Muse 的 redirect 生效，Gemini 的 `oauth-redirect.googleusercontent.com` 回调走 consent POST 直接 303 跨源跳转，弹窗没有跟过去，表单已被消耗，第二次点击即 403。
+- 修复（`src/auth/oauth.mjs`）：所有已注册 redirect 一律走同源中转。consent POST 验证后存 60 秒一次性 return ticket 并返回 200 中转页（meta refresh 到 `/oauth/continue` + 手动链接）；`/oauth/continue` 接受任何仍在客户端注册表中的 redirect；重复点击同一决策在 ticket 有效期内重显中转页，不重复签发、不延长有效期；拒绝路径同样走中转。安全校验不变：同浏览器 cookie、CSRF、Origin、一次性、code 只在最终 302 时签发，中转页 HTML 不含 code/state/回调地址。中转页文案按 redirect 显示客户端名（Muse / Gemini / ChatGPT / 通用「客户端」）。consent 页 CSP `form-action` 收紧为仅 `'self'`。
+- 测试：`test/owner-fixture.mjs` 的 codeGrant 改为所有客户端都经 200 中转页 + `/oauth/continue` 302；`test/phase1.test.mjs` 新增 Gemini 风格 redirect 完整流程测试（consent 200 中转、重复 POST 重显、continue 302 带 code+state+iss、/token 换令牌成功、拒绝路径同样中转且不签发 code）。`npm test` 38/38 通过。
+- 部署：分离脚本停 8765 Node 并运行 `McpLin Node Autostart` 重启，无 UAC。用户需在 Gemini 端重新发起授权（旧授权页面和已消耗表单不可复用），再验证工具列表、health 与截图。Gemini 真实客户端仍待这次实测确认；ChatGPT 端也尚未实测。
 
 ## 最新状态：Gemini 截图兼容已部署，等待 Gemini 端实测
 
