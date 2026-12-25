@@ -135,3 +135,6 @@ npm test
 
 - 2026-12-25 Gemini 端实测通过：OAuth 授权（中转页）、health、截图（1280x720 JPEG、坐标缩放 2 倍、画面清晰）、screen-info、foreground、shell echo、文件路径隔离均正常。ChatGPT/Claude 待测。
 
+
+- 2026-12-25 用户决定打开 allow_outside_root：config/server.json 已设 true，verify/trial/preflight 校验不再要求其为 false；文件工具全盘可达，与 shell 管理员权限一致，不再做工作区路径隔离。
+

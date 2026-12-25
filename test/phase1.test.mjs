@@ -245,7 +245,8 @@ test("existing endpoint trial requires pinned configuration, local NIC and same-
   assert.equal(sameMachinePeer("192.168.1.3", trial.host), false);
   assert.throws(() => trialConfig(base, address, {}));
   assert.throws(() => trialConfig(base, "0.0.0.0", interfaces));
-  for (const change of [{require_pin: false}, {allow_outside_root: true}, {work_dir: "/app"}]) {
+  assert.equal(trialConfig({...base, allow_outside_root: true}, address, interfaces).allow_outside_root, true);
+  for (const change of [{require_pin: false}, {work_dir: "/app"}]) {
     assert.throws(() => trialConfig({...base, ...change}, address, interfaces));
   }
 });

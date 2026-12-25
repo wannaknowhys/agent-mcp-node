@@ -70,7 +70,7 @@ async function main() {
   const { initialize } = await import("./init-config.mjs");
   const result = initialize(config, { check: true });
   if (!config.require_pin || !result.pinned || config.host !== "127.0.0.1" || config.port !== 8766 ||
-      config.allow_outside_root || config.work_dir === config.rootDir) throw new Error("Expected pinned, isolated local config.");
+      config.work_dir === config.rootDir) throw new Error("Expected pinned, isolated local config.");
   console.log("Owner pinned. Registered clients:", result.clients);
   // Exercise the real HTTP routes on a temporary port with an empty, in-memory database.
   const { AuthStore } = await import("../src/auth/store.mjs");

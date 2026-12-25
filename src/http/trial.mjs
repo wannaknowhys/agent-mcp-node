@@ -5,7 +5,7 @@ import { isIPv4 } from "node:net";
 
 export function trialConfig(config, address, interfaces = networkInterfaces()) {
   if (config.host !== "127.0.0.1" || config.port !== 8766 ||
-      !config.require_pin || config.allow_outside_root || config.work_dir === config.rootDir) {
+      !config.require_pin || config.work_dir === config.rootDir) {
     throw new Error("Expected the isolated Node configuration and a pinned Google owner.");
   }
   const local = Object.values(interfaces).flat().some(n => n && n.address === address && !n.internal);

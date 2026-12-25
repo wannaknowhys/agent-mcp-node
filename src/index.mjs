@@ -26,7 +26,7 @@ async function main() {
   });
 
   if (verifyMuse && (config.host !== "127.0.0.1" || config.port !== 8766 ||
-      !config.require_pin || config.allow_outside_root || config.work_dir === config.rootDir)) {
+      !config.require_pin || config.work_dir === config.rootDir)) {
     throw new Error("Muse local check requires pinned owner and isolated 127.0.0.1:8766");
   }
   if (trial) {
