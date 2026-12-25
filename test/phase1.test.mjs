@@ -1,324 +1,355 @@
-// Phase 1 end-to-end verification suite using Node.js built-in test runner.
-
 import test from "node:test";
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-
-import {
-  hashPasswordScrypt,
-  verifyPasswordScrypt,
-  hashTokenSha256,
-  verifyPkceS256,
-} from "../src/auth/crypto.mjs";
-import { loadConfig } from "../src/config.mjs";
-import { AuditLogger } from "../src/audit.mjs";
-import { AuthStore } from "../src/auth/store.mjs";
+import os from "node:os";
+import { checkDenial } from "../scripts/check-consent.mjs";
+import { trialConfig, sameMachinePeer } from "../src/http/trial.mjs";
 import { createHttpServer } from "../src/http/server.mjs";
-import { runInitConfig } from "../scripts/init-config.mjs";
+import { AuthStore } from "../src/auth/store.mjs";
+import { loadOwner, digest, CALLBACK, GoogleLogin } from "../src/auth/owner.mjs";
+import { TransferStore } from "../src/tools/transfer.mjs";
+import { Workspace } from "../src/tools/workspace.mjs";
+import { fixture, signed, jwk, owner, issuer, chat, muse, gemini, register, post, begin, consentPage, codeGrant, tokens } from "./owner-fixture.mjs";
 
-function makeTempDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "agent-mcp-node-p1-"));
-}
-
-function pkceChallenge(verifier) {
-  return crypto.createHash("sha256").update(verifier, "utf8").digest("base64url");
-}
-
-async function startTestServer(rootDir) {
-  const config = loadConfig({ rootDir });
-  const authStore = new AuthStore({
-    authFile: config.authFile,
-    oauthClientsFile: config.oauthClientsFile,
-    oauthTokensFile: config.oauthTokensFile,
+async function start(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-test-"));
+  const database = path.join(root, "state.sqlite");
+  const { config, authStore: store } = fixture(root, root, { database });
+  const events = [];
+  const server = createHttpServer({ config, authStore: store, audit: { log: e => events.push(e) } });
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const base = "http://127.0.0.1:" + server.address().port;
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
   });
-  const audit = new AuditLogger(config.audit_log_path);
-  const server = createHttpServer({ config, authStore, audit });
-
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
-  return { server, baseUrl, config, authStore, audit };
+  return { root, store, base, database, events };
 }
 
-test("scrypt password hashing with random salt verifies correctly and rejects wrong passwords", async () => {
-  const h1 = await hashPasswordScrypt("correct-horse-battery-staple");
-  const h2 = await hashPasswordScrypt("correct-horse-battery-staple");
-  assert.ok(h1.startsWith("scrypt$"));
-  assert.notEqual(h1, h2, "each hash must use a fresh random salt");
-  assert.equal(await verifyPasswordScrypt("correct-horse-battery-staple", h1), true);
-  assert.equal(await verifyPasswordScrypt("wrong-password", h1), false);
-  assert.equal(await verifyPasswordScrypt("correct-horse-battery-staple", "invalid"), false);
+test("requires exact HTTPS owner callback, verifies binding before importing Python clients, ignores grants", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-config-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ownerFile = path.join(root, "owner.json");
+  assert.throws(() => loadOwner({ ownerFile, public_url: issuer }));
+  fs.writeFileSync(ownerFile, JSON.stringify({ owner_email: owner.email, web: {
+    client_id: owner.clientId, client_secret: owner.secret, redirect_uris: [issuer + CALLBACK],
+  } }));
+  assert.equal(loadOwner({ ownerFile, public_url: issuer }).email, owner.email);
+  for (const public_url of ["", "http://example.test", issuer + "/mcp", "https://wrong.example.test"]) {
+    assert.throws(() => loadOwner({ ownerFile, public_url }));
+  }
+  const seed = { owner: { binding: digest(JSON.stringify([issuer + "/mcp", owner.clientId, owner.email]).replaceAll(",", ", ")),
+    subject: "owner-sub" }, clients: {
+    "amcp-client-a": { redirect_uris: [gemini], secret_hash: digest("secret") },
+    "amcp-client-b": { redirect_uris: [muse], method: "none", secret_hash: "" },
+  }, access: { legacy: {} }, refresh: { old: {} } };
+  const args = { owner, seed, database: ":memory:", requirePin: true };
+  assert.throws(() => new AuthStore({ ...args, owner: { ...owner, email: "other@example.test" } }));
+  assert.throws(() => new AuthStore({ ...args, seed: undefined }));
+  const store = new AuthStore(args);
+  t.after(() => store.close());
+  assert.equal(store.pin("wrong"), false);
+  assert.equal(store.authenticate(new URLSearchParams({ client_id: "amcp-client-a" })), null);
+  assert.equal(store.authenticate(new URLSearchParams({ client_id: "amcp-client-a", client_secret: "secret" })), "amcp-client-a");
+  assert.equal(store.authenticate(new URLSearchParams({ client_id: "amcp-client-b" })), "amcp-client-b");
+  assert.equal(store.db.prepare("SELECT count(*) n FROM tokens").get().n, 0);
 });
 
-test("PKCE S256 verifier matches challenge", () => {
-  const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-  const challenge = pkceChallenge(verifier);
-  assert.equal(verifyPkceS256(verifier, challenge), true);
-  assert.equal(verifyPkceS256("wrong-verifier", challenge), false);
-});
-
-test("AuthStore fails closed when auth.json is missing", () => {
-  const dir = makeTempDir();
-  try {
-    assert.throws(
-      () =>
-        new AuthStore({
-          authFile: path.join(dir, "secrets", "auth.json"),
-          oauthClientsFile: path.join(dir, "secrets", "oauth-clients.json"),
-          oauthTokensFile: path.join(dir, "data", "oauth-tokens.json"),
-        }),
-      /Missing auth secrets file/,
-    );
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+test("OAuth discovery and DCR allow only registered callback patterns and S256", async t => {
+  const { base } = await start(t);
+  const info = await (await fetch(base + "/.well-known/oauth-authorization-server")).json();
+  assert.equal(info.registration_endpoint, issuer + "/register");
+  assert.deepEqual(info.code_challenge_methods_supported, ["S256"]);
+  const resource = await (await fetch(base + "/.well-known/oauth-protected-resource/mcp")).json();
+  assert.equal(resource.resource, issuer + "/mcp");
+  for (const uri of ["https://unknown.invalid/cb", muse + "?other=1", chat + "#test", gemini + "/other", 2]) {
+    assert.equal((await register(base, uri)).status, 400);
+  }
+  assert.equal((await register(base, chat, "password")).status, 400);
+  const { client, start: q } = await begin(base);
+  assert.equal(client.token_endpoint_auth_method, "none");
+  assert.equal(client.client_secret, undefined);
+  for (const [field, value] of [["redirect_uri", chat], ["resource", issuer], ["code_challenge_method", "plain"],
+    ["scope", "other"], ["code_challenge", "short"]]) {
+    const p = new URLSearchParams(q);
+    p.set(field, value);
+    assert.equal((await fetch(base + "/authorize?" + p, { redirect: "manual" })).status, 400);
   }
 });
 
-test("Phase 1 full flow: init-config, static bearer, OAuth PKCE S256, refresh retention, restart persistence, rate limit, and audit redaction", async () => {
-  const dir = makeTempDir();
-  const legacyToken = "legacy-static-bearer-token-do-not-store-plaintext";
-  const legacyTokenFile = path.join(dir, "legacy.token");
-  fs.writeFileSync(legacyTokenFile, `${legacyToken}\n`, "utf8");
-
-  const adminPassword = "Test-Admin-Password-2026!";
-  const redirectUri = "https://gemini.google.com/oauth/callback";
-
-  let server;
-  try {
-    const initRes = await runInitConfig([
-      "--root-dir",
-      dir,
-      "--non-interactive",
-      "--port",
-      "8766",
-      "--public-url",
-      "https://mcp.example.test",
-      "--password",
-      adminPassword,
-      "--import-bearer-file",
-      legacyTokenFile,
-      "--client-name",
-      "Gemini Web",
-      "--redirect-uri",
-      redirectUri,
-    ]);
-
-    // Verify secrets hygiene on disk: no plaintext password or static bearer token.
-    const authRaw = fs.readFileSync(initRes.authPath, "utf8");
-    assert.equal(authRaw.includes(adminPassword), false);
-    assert.equal(authRaw.includes(legacyToken), false);
-    assert.ok(authRaw.includes(hashTokenSha256(legacyToken)));
-
-    // Verify client_secret IS stored in plaintext in secrets/oauth-clients.json per user preference.
-    const clientsRaw = fs.readFileSync(initRes.clientsPath, "utf8");
-    assert.ok(clientsRaw.includes(initRes.createdClient.client_secret));
-
-    const started = await startTestServer(dir);
-    server = started.server;
-    const { baseUrl, config } = started;
-
-    // 1. Unauthenticated /healthz works
-    const healthz = await fetch(`${baseUrl}/healthz`);
-    assert.equal(healthz.status, 200);
-
-    // 2. Unauthenticated /mcp returns 401 + WWW-Authenticate resource_metadata
-    const unauth = await fetch(`${baseUrl}/mcp`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-    });
-    assert.equal(unauth.status, 401);
-    const wwwAuth = unauth.headers.get("www-authenticate") || "";
-    assert.match(wwwAuth, /resource_metadata="https:\/\/mcp\.example\.test\/\.well-known\/oauth-protected-resource"/);
-
-    // 3. Static Bearer token authenticates on /mcp and calls health tool
-    const staticList = await fetch(`${baseUrl}/mcp`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${legacyToken}`,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
-    });
-    assert.equal(staticList.status, 200);
-    const listBody = await staticList.json();
-    assert.ok(listBody.result.tools.some((t) => t.name === "health"));
-
-    const staticCall = await fetch(`${baseUrl}/mcp`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${legacyToken}`,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/call",
-        params: { name: "health", arguments: { echo: "ping" } },
-      }),
-    });
-    assert.equal(staticCall.status, 200);
-    const callBody = await staticCall.json();
-    const healthPayload = JSON.parse(callBody.result.content[0].text);
-    assert.equal(healthPayload.auth_mode, "static_bearer");
-    assert.equal(healthPayload.echo, "ping");
-
-    // 4. Discovery metadata endpoints & disabled DCR
-    const prm = await (await fetch(`${baseUrl}/.well-known/oauth-protected-resource`)).json();
-    assert.equal(prm.resource, "https://mcp.example.test/mcp");
-    const asMeta = await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json();
-    assert.equal(asMeta.authorization_endpoint, "https://mcp.example.test/authorize");
-    assert.equal(asMeta.token_endpoint, "https://mcp.example.test/token");
-    assert.equal(asMeta.registration_endpoint, undefined);
-
-    const dcrRes = await fetch(`${baseUrl}/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ client_name: "rogue" }),
-    });
-    assert.equal(dcrRes.status, 403);
-
-    // 5. Full OAuth 2.0 Authorization Code + PKCE S256 flow
-    const { client_id, client_secret } = initRes.createdClient;
-    const verifier = "verifier-string-with-sufficient-entropy-0123456789abcdef";
-    const challenge = pkceChallenge(verifier);
-    const state = "state-xyz-123";
-
-    const authzUrl = new URL(`${baseUrl}/authorize`);
-    authzUrl.searchParams.set("response_type", "code");
-    authzUrl.searchParams.set("client_id", client_id);
-    authzUrl.searchParams.set("redirect_uri", redirectUri);
-    authzUrl.searchParams.set("code_challenge", challenge);
-    authzUrl.searchParams.set("code_challenge_method", "S256");
-    authzUrl.searchParams.set("state", state);
-    authzUrl.searchParams.set("scope", "mcp");
-
-    const formRes = await fetch(authzUrl);
-    assert.equal(formRes.status, 200);
-    const html = await formRes.text();
-    const csrfMatch = html.match(/name="csrf_token"\s+value="([^"]+)"/);
-    assert.ok(csrfMatch, "login form must include csrf_token");
-    const csrfToken = csrfMatch[1];
-
-    // Submit valid password
-    const postAuthz = await fetch(`${baseUrl}/authorize`, {
-      method: "POST",
-      redirect: "manual",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ csrf_token: csrfToken, password: adminPassword }),
-    });
-    assert.equal(postAuthz.status, 302);
-    const location = new URL(postAuthz.headers.get("location"));
-    assert.equal(`${location.origin}${location.pathname}`, redirectUri);
-    assert.equal(location.searchParams.get("state"), state);
-    const code = location.searchParams.get("code");
-    assert.ok(code);
-
-    // Exchange code for token pair
-    const tokenRes = await fetch(`${baseUrl}/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        redirect_uri: redirectUri,
-        client_id,
-        client_secret,
-        code_verifier: verifier,
-      }),
-    });
-    assert.equal(tokenRes.status, 200);
-    const tokens = await tokenRes.json();
-    assert.ok(tokens.access_token);
-    assert.ok(tokens.refresh_token);
-
-    // Verify OAuth access_token works on /mcp
-    const oauthCall = await fetch(`${baseUrl}/mcp`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 4,
-        method: "tools/call",
-        params: { name: "health", arguments: {} },
-      }),
-    });
-    assert.equal(oauthCall.status, 200);
-    const oauthPayload = JSON.parse((await oauthCall.json()).result.content[0].text);
-    assert.equal(oauthPayload.auth_mode, "oauth");
-    assert.equal(oauthPayload.client_id, client_id);
-
-    // 6. Refresh token returns a new access_token and the SAME refresh_token
-    const refreshRes = await fetch(`${baseUrl}/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: tokens.refresh_token,
-        client_id,
-        client_secret,
-      }),
-    });
-    assert.equal(refreshRes.status, 200);
-    const refreshed = await refreshRes.json();
-    assert.notEqual(refreshed.access_token, tokens.access_token);
-    assert.equal(refreshed.refresh_token, tokens.refresh_token);
-
-    // 7. Token persistence across AuthStore reload (and no plaintext tokens in data/oauth-tokens.json)
-    const persistedRaw = fs.readFileSync(config.oauthTokensFile, "utf8");
-    assert.equal(persistedRaw.includes(refreshed.access_token), false);
-    assert.equal(persistedRaw.includes(refreshed.refresh_token), false);
-
-    const reloadedStore = new AuthStore({
-      authFile: config.authFile,
-      oauthClientsFile: config.oauthClientsFile,
-      oauthTokensFile: config.oauthTokensFile,
-    });
-    const verifiedAfterReload = reloadedStore.verifyBearer(refreshed.access_token);
-    assert.ok(verifiedAfterReload);
-    assert.equal(verifiedAfterReload.mode, "oauth");
-    assert.equal(verifiedAfterReload.clientId, client_id);
-
-    // 8. Rate limiting after 5 failed password attempts
-    for (let i = 0; i < 5; i += 1) {
-      const f = await fetch(authzUrl);
-      const m = (await f.text()).match(/name="csrf_token"\s+value="([^"]+)"/);
-      const bad = await fetch(`${baseUrl}/authorize`, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ csrf_token: m[1], password: "wrong-password" }),
-      });
-      assert.equal(bad.status, 401);
-    }
-    const f6 = await fetch(authzUrl);
-    const m6 = (await f6.text()).match(/name="csrf_token"\s+value="([^"]+)"/);
-    const limited = await fetch(`${baseUrl}/authorize`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ csrf_token: m6[1], password: adminPassword }),
-    });
-    assert.equal(limited.status, 429);
-
-    // 9. Audit log exists and never leaks secrets
-    const auditRaw = fs.readFileSync(config.audit_log_path, "utf8");
-    assert.ok(auditRaw.includes('"event":"tool_call"'));
-    assert.equal(auditRaw.includes(legacyToken), false);
-    assert.equal(auditRaw.includes(adminPassword), false);
-    assert.equal(auditRaw.includes(client_secret), false);
-    assert.equal(auditRaw.includes(tokens.access_token), false);
-  } finally {
-    if (server) {
-      await new Promise((resolve) => server.close(resolve));
-    }
-    fs.rmSync(dir, { recursive: true, force: true });
+test("Google signature, claims, email and pinned subject are required", async t => {
+  const { store, base } = await start(t);
+  const verify = token => store.google.verifyIdToken(token, "nonce");
+  const jwt = signed("nonce");
+  assert.equal(await verify(jwt), "owner-sub");
+  for (const bad of [{ aud: "other" }, { email_verified: false }, { email: "other@example.test" },
+    { sub: "" }, { iat: 9999999999 }, { exp: 1 }, { iss: "other" }, { nonce: "wrong" }, { azp: "other" }]) {
+    await assert.rejects(verify(signed("nonce", bad)));
   }
+  await assert.rejects(verify(signed("nonce", {}, { alg: "none" })));
+  await assert.rejects(verify(jwt.slice(0, -8) + "abcdefgh"));
+  assert.equal((await (await begin(base)).callback("wrong")).status, 403);
+  await tokens(base);
+  assert.equal((await (await begin(base)).callback("changed")).status, 403);
+});
+
+test("consent binds browser, state, CSRF, exact origin, expiry and explicit approval", async t => {
+  const { base, store } = await start(t);
+  const login = await begin(base);
+  assert.equal((await login.callback("ok", {})).status, 403);
+  const form = await consentPage(login);
+  assert.equal((await login.callback()).status, 403);
+  const submit = (data, origin = issuer) => post(base + "/oauth/consent", data, { ...login.headers, Origin: origin });
+  assert.equal((await submit(form, "https://gemini.google.com")).status, 403);
+  assert.equal((await submit({ ...form, csrf: "x" })).status, 403);
+  const deny = await submit({ ...form, decision: "deny" });
+  assert.equal(deny.status, 200);
+  const back = await fetch(base + "/oauth/continue", { headers: login.headers, redirect: "manual" });
+  const location = new URL(back.headers.get("location"));
+  assert.equal(location.searchParams.get("error"), "access_denied");
+  assert.equal(location.searchParams.has("code"), false);
+  assert.equal(store.codes.size, 0);
+  assert.equal((await submit(form)).status, 403);
+  const other = await begin(base);
+  for (const entry of store.pending.values()) entry.expires = 1;
+  assert.equal((await other.callback()).status, 403);
+});
+
+test("Muse, Gemini and ChatGPT callbacks, exact token methods, PKCE and one-time codes", async t => {
+  const { base, store, events } = await start(t);
+  for (const [uri, method] of [[muse, "none"], [gemini, "client_secret_post"], [chat, "client_secret_basic"]]) {
+    const grant = await codeGrant(base, uri, method);
+    const bad = await post(base + "/token", { ...grant.data, client_secret: "wrong" }, grant.headers);
+    assert.equal(bad.status, 401);
+    assert.equal((await post(base + "/token", { ...grant.data, resource: issuer }, grant.headers)).status, 400);
+    const answer = await post(base + "/token", grant.data, grant.headers);
+    assert.equal(answer.status, 200);
+    const pair = await answer.json();
+    assert.equal(pair.expires_in, 900);
+    assert.equal(store.verifyBearer(pair.access_token).clientId, grant.client.client_id);
+    assert.equal(store.verifyBearer(pair.refresh_token), null);
+    assert.equal((await post(base + "/token", grant.data, grant.headers)).status, 400);
+    for (const value of [pair.access_token, pair.refresh_token, grant.data.code, grant.client.client_secret].filter(Boolean)) {
+      assert.equal(JSON.stringify(events).includes(value), false);
+    }
+  }
+  const grant = await codeGrant(base);
+  assert.equal((await post(base + "/token", { ...grant.data, code_verifier: "x".repeat(48) })).status, 400);
+});
+
+test("rotation survives reopening, does not extend 30 days, reuse revokes just one family and transfer", async t => {
+  const { base, store, database, root } = await start(t);
+  const first = await tokens(base);
+  const other = await tokens(base);
+  const family = store.verifyBearer(first.access_token).family;
+  const transfers = new TransferStore(new Workspace(root, false), path.join(root, "stage"));
+  t.after(() => transfers.close());
+  fs.writeFileSync(path.join(root, "test.txt"), "ok");
+  const grant = await transfers.issue("download", [{ path: "test.txt" }], family);
+  const access = token => transfers._authenticate({ headers: { authorization: "Bearer " + token } }, grant.transfer_id, store);
+  assert.ok(access(grant.bearer));
+  assert.equal(access(other.access_token), null);
+  assert.equal(access("old-static"), null);
+  const refresh = { ...first.auth, grant_type: "refresh_token", refresh_token: first.refresh_token };
+  const deadline = Math.floor(Date.now() / 1000) + 65;
+  store.db.prepare("UPDATE families SET deadline=? WHERE id=?").run(deadline, family);
+  assert.equal((await post(base + "/token", { ...refresh, ...other.auth })).status, 400);
+  const next = await (await post(base + "/token", refresh)).json();
+  assert.notEqual(next.refresh_token, first.refresh_token);
+  assert.ok(next.expires_in > 0 && next.expires_in <= 65);
+  assert.ok(access(next.access_token));
+  const reopened = new AuthStore({ database, owner, requireInitialized: true, requirePin: true });
+  try {
+    assert.ok(reopened.verifyBearer(next.access_token));
+    assert.equal(reopened.exchange(first.client.client_id, new URLSearchParams(refresh)), null);
+  } finally { reopened.close(); }
+  assert.equal(store.verifyBearer(first.access_token), null);
+  assert.equal(store.verifyBearer(next.access_token), null);
+  assert.equal(access(grant.bearer), null);
+  assert.equal((await post(base + "/token", { ...refresh, refresh_token: next.refresh_token })).status, 400);
+  assert.ok(store.verifyBearer(other.access_token));
+  for (const token of [first.access_token, first.refresh_token, next.refresh_token]) assert.ok(!fs.readFileSync(database).includes(token));
+});
+
+test("concurrent refresh attempts fail closed on replay", async t => {
+  const { base, store } = await start(t);
+  const pair = await tokens(base);
+  const renew = () => post(base + "/token", { ...pair.auth, grant_type: "refresh_token", refresh_token: pair.refresh_token });
+  const both = await Promise.all([renew(), renew()]);
+  assert.deepEqual(both.map(r => r.status).sort(), [200, 400]);
+  assert.equal(store.verifyBearer((await both.find(r => r.ok).json()).access_token), null);
+});
+
+test("legacy fixed tokens and password login cannot be used through loopback or a proxy", async t => {
+  const { base } = await start(t);
+  for (const extra of [{}, { "X-Forwarded-For": "127.0.0.1", "X-Forwarded-Proto": "https" }]) {
+    const response = await fetch(base + "/mcp", { headers: { Authorization: "Bearer legacy-token", ...extra } });
+    assert.equal(response.status, 401);
+    assert.ok(response.headers.get("www-authenticate").includes(issuer));
+  }
+  assert.equal((await post(base + "/authorize", { password: "legacy" })).status, 405);
+  assert.equal((await fetch(base + "/mcp", { headers: { Origin: "https://untrusted.invalid" } })).status, 403);
+});
+
+test("Google exchange uses fixed endpoints, binds PKCE, and shares concurrent JWKS fetches", async t => {
+  const google = new GoogleLogin(owner);
+  let requests = 0;
+  const login = { nonce: "test-nonce", verifier: "v".repeat(43) };
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    assert.equal(opts.redirect, "error");
+    if (url === "https://oauth2.googleapis.com/token") {
+      assert.equal(opts.method, "POST");
+      assert.equal(opts.body.get("code_verifier"), login.verifier);
+      assert.equal(opts.body.get("redirect_uri"), issuer + CALLBACK);
+      return Response.json({ id_token: signed(login.nonce) });
+    }
+    assert.equal(url, "https://www.googleapis.com/oauth2/v3/certs");
+    requests++;
+    return Response.json({ keys: [jwk] });
+  });
+  const results = await Promise.all([google.exchange("one", login), google.exchange("two", login)]);
+  assert.deepEqual(results, ["owner-sub", "owner-sub"]);
+  assert.equal(requests, 1);
+});
+
+test("registration throttling ignores untrusted forwarded addresses", async t => {
+  const { base } = await start(t);
+  const req = n => fetch(base + "/register", { method: "POST", headers: {
+    "Content-Type": "application/json", "X-Forwarded-For": "192.0.2." + n,
+  }, body: JSON.stringify({ redirect_uris: [muse] }) });
+  let response;
+  for (let i = 0; i < 42; i++) {
+    response = await req(i);
+    if (response.status === 429) break;
+    assert.equal(response.status, 201);
+  }
+  assert.equal(response.status, 429);
+  assert.ok(response.headers.has("retry-after"));
+});
+
+test("existing endpoint trial requires pinned configuration, local NIC and same-host TCP source", () => {
+  const base = { require_pin: true, host: "127.0.0.1", port: 8766, allow_outside_root: false,
+    rootDir: "/app", work_dir: "/work" };
+  const address = "192.168.1.2";
+  const interfaces = { ethernet: [{ address, internal: false }] };
+  const trial = trialConfig(base, address, interfaces);
+  assert.equal(trial.host, address);
+  assert.equal(trial.port, 8765);
+  assert.equal(trial.sameMachineOnly, true);
+  assert.equal(base.host, "127.0.0.1");
+  assert.equal(base.port, 8766);
+  assert.ok(sameMachinePeer(address, trial.host));
+  assert.ok(sameMachinePeer("127.0.0.1", trial.host));
+  assert.equal(sameMachinePeer("192.168.1.3", trial.host), false);
+  assert.throws(() => trialConfig(base, address, {}));
+  assert.throws(() => trialConfig(base, "0.0.0.0", interfaces));
+  for (const change of [{require_pin: false}, {allow_outside_root: true}, {work_dir: "/app"}]) {
+    assert.throws(() => trialConfig({...base, ...change}, address, interfaces));
+  }
+});
+
+test("consent diagnostics distinguish request filtering and session errors without exposing credentials", async t => {
+  const { base, events, store } = await start(t);
+  const login = await begin(base);
+  const form = await consentPage(login);
+  const endpoint = base + "/oauth/consent?private=do-not-record";
+  const submit = (value, headers) => post(endpoint, value, headers);
+  const correct = { ...login.headers, Origin: issuer };
+  const check = async (value, headers, expected) => {
+    const r = await submit(value, headers);
+    assert.equal(r.status, 403);
+    await r.text();
+    assert.equal(events.at(-2).event, "consent_received");
+    const e = events.at(-1);
+    assert.equal(e.reason ?? e.outcome, expected);
+  };
+  await check(form, { Origin: "https://other.invalid" }, "invalid_origin");
+  await check(form, login.headers, "missing_origin");
+  await check(form, { ...login.headers, Origin: "https://gemini.google.com" }, "origin_mismatch");
+  await check({ decision: "deny" }, correct, "missing_csrf");
+  await check(form, { Origin: issuer }, "browser_mismatch");
+  await check({ ...form, csrf: "bogus" }, correct, "unknown_or_spent");
+  store.pending.get("consent:" + form.csrf).expires = 1;
+  await check(form, correct, "expired");
+  const records = JSON.stringify(events);
+  for (const secret of [login.headers.Cookie, form.csrf, "do-not-record", "other.invalid"]) {
+    assert.equal(records.includes(secret), false);
+  }
+});
+
+test("negative consent control requires no login and leaves pending browser approvals intact", async t => {
+  const { base, store, events, root } = await start(t);
+  const login = await begin(base);
+  const approval = await consentPage(login);
+  const file = path.join(root, "fixture.jsonl");
+  fs.writeFileSync(file, "");
+  const push = events.push.bind(events);
+  events.push = event => {
+    fs.appendFileSync(file, JSON.stringify(event) + "\n");
+    return push(event);
+  };
+  assert.deepEqual(await checkDenial(base, issuer, file),
+    { status: 403, format: "access_denied", audit: "missing_csrf" });
+  assert.equal(store.codes.size, 0);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM families").get().n, 0);
+  assert.ok(store.pending.has("consent:" + approval.csrf));
+});
+
+test("Muse returns through a browser-bound GET after consent, with no credentials in the page", async t => {
+  const { base, events, store } = await start(t);
+  const login = await begin(base);
+  const headers = { ...login.headers, Origin: issuer };
+  const get = (route, h = login.headers) => fetch(base + route, { headers: h, redirect: "manual" });
+  const submit = data => post(base + "/oauth/consent", data, headers);
+  assert.equal((await get("/oauth/continue")).status, 403);
+  const google = await login.callback();
+  assert.equal(google.headers.get("location"), "/oauth/review");
+  assert.equal((await get("/oauth/review", {})).status, 403);
+  const review = await get("/oauth/review");
+  assert.equal(review.status, 200);
+  assert.equal(review.headers.get("referrer-policy"), "same-origin");
+  const csrf = (await review.text()).match(/name="csrf" value="([^"]+)"/)[1];
+  const form = { decision: "allow", csrf };
+  const first = await submit(form);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("referrer-policy"), "same-origin");
+  assert.equal(first.headers.get("cache-control"), "no-store");
+  assert.equal(first.headers.has("location"), false);
+  const html = await first.text();
+  assert.match(html, /content="0;url=\/oauth\/continue"/);
+  assert.match(html, /href="\/oauth\/continue"/);
+  for (const secret of [csrf, "caller-state", "amcp-code-", "agent.meta.ai", login.headers.Cookie]) {
+    assert.equal(html.includes(secret), false);
+  }
+  assert.equal((await submit(form)).status, 200);
+  assert.equal((await submit({ ...form, decision: "deny" })).status, 403);
+  assert.equal((await get("/oauth/continue", {})).status, 403);
+  assert.equal((await get("/oauth/continue?redirect_uri=https://other.invalid")).status, 403);
+  assert.equal(store.codes.size, 0);
+  const back = await get("/oauth/continue");
+  assert.equal(back.status, 302);
+  const location = new URL(back.headers.get("location"));
+  assert.equal(location.origin + location.pathname, muse);
+  assert.equal(location.searchParams.get("state"), "caller-state");
+  assert.ok(location.searchParams.get("code"));
+  assert.equal((await get("/oauth/continue")).status, 403);
+  assert.equal((await submit(form)).status, 403);
+  assert.equal(store.codes.size, 1);
+  assert.ok(events.some(e => e.outcome === "duplicate_return_page"));
+  assert.equal(JSON.stringify(events).includes(location.searchParams.get("code")), false);
+});
+
+test("expired Muse handoff cannot issue a code or be renewed by a second click", async t => {
+  const { base, store } = await start(t);
+  const login = await begin(base);
+  const form = await consentPage(login);
+  const submit = () => post(base + "/oauth/consent", form, { ...login.headers, Origin: issuer });
+  assert.equal((await submit()).status, 200);
+  for (const entry of store.pending.values()) entry.expires = Date.now() - 1;
+  assert.equal((await submit()).status, 403);
+  const back = await fetch(base + "/oauth/continue", { headers: login.headers, redirect: "manual" });
+  assert.equal(back.status, 403);
+  assert.equal(store.codes.size, 0);
 });

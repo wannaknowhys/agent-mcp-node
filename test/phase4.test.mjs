@@ -1,6 +1,4 @@
-// Phase 4 full dual-track regression suite: verify static Bearer AND OAuth 2.0 PKCE S256
-// across all 12 registered tools (health + 11 tools) on a single server instance.
-
+// Phase 4 exercises tools using two independent owner OAuth grants.
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -10,12 +8,11 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { loadConfig } from "../src/config.mjs";
 import { AuditLogger } from "../src/audit.mjs";
-import { AuthStore } from "../src/auth/store.mjs";
+import { fixture as ownerFixture, tokens } from "./owner-fixture.mjs";
 import { createHttpServer } from "../src/http/server.mjs";
 import { ControllerManager } from "../src/tools/computer.mjs";
-import { runInitConfig } from "../scripts/init-config.mjs";
+import "../src/mcp/server.mjs";
 
 const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=",
@@ -24,10 +21,6 @@ const TINY_PNG = Buffer.from(
 
 function makeTempDir(prefix = "agent-mcp-node-p4-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
-
-function pkceChallenge(verifier) {
-  return crypto.createHash("sha256").update(verifier, "utf8").digest("base64url");
 }
 
 function sha256(buf) {
@@ -80,51 +73,20 @@ async function startLocalFixture() {
   };
 }
 
-test("Phase 4 dual-track regression: both static Bearer and OAuth 2.0 PKCE tokens exercise all tools", async () => {
+test("Owner OAuth sessions exercise MCP tools and reject legacy credentials", async () => {
   const rootDir = makeTempDir("agent-mcp-p4-srv-");
   const workDir = makeTempDir("agent-mcp-p4-ws-");
   const mockCtrl = await startMockController();
   const fixture = await startLocalFixture();
 
-  const staticBearer = "phase4-static-bearer-token-abcdef123456";
-  const adminPassword = "Phase4-Admin-Password!";
-  const redirectUri = "https://gemini.google.com/oauth/callback";
-  const tokenFile = path.join(rootDir, "legacy.token");
-  fs.writeFileSync(tokenFile, `${staticBearer}\n`, "utf8");
-
-  const initRes = await runInitConfig([
-    "--root-dir",
-    rootDir,
-    "--non-interactive",
-    "--port",
-    "8766",
-    "--public-url",
-    "http://127.0.0.1:8766",
-    "--password",
-    adminPassword,
-    "--import-bearer-file",
-    tokenFile,
-    "--client-name",
-    "Gemini Web",
-    "--redirect-uri",
-    redirectUri,
-  ]);
-
-  const config = loadConfig({
-    rootDir,
-    argv: ["--work-dir", workDir, "--allow-private-web", "true"],
-  });
-  const authStore = new AuthStore({
-    authFile: config.authFile,
-    oauthClientsFile: config.oauthClientsFile,
-    oauthTokensFile: config.oauthTokensFile,
-  });
+  const { config, authStore } = ownerFixture(rootDir, workDir, { allowPrivateWeb: true });
   const audit = new AuditLogger(config.audit_log_path);
   const controllerManager = new ControllerManager("", {
     host: mockCtrl.host,
     port: mockCtrl.port,
   });
   const server = createHttpServer({ config, authStore, audit, controllerManager });
+  server.once("close", () => authStore.close());
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
@@ -145,68 +107,26 @@ test("Phase 4 dual-track regression: both static Bearer and OAuth 2.0 PKCE token
   }
 
   try {
-    // Mint an OAuth 2.0 PKCE S256 access token.
-    const verifier = "phase4_pkce_verifier_string_with_sufficient_entropy_123456";
-    const challenge = pkceChallenge(verifier);
-    const { client_id, client_secret } = initRes.createdClient;
-
-    const authPage = await fetch(
-      `${baseUrl}/authorize?response_type=code&client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=st4`,
-    );
-    assert.equal(authPage.status, 200);
-    const html = await authPage.text();
-    const csrfMatch = html.match(/name="csrf_token"\s+value="([^"]+)"/);
-    assert.ok(csrfMatch, "Missing csrf_token in authorize form");
-
-    const approveRes = await fetch(`${baseUrl}/authorize`, {
-      method: "POST",
-      redirect: "manual",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        csrf_token: csrfMatch[1],
-        password: adminPassword,
-        decision: "approve",
-      }).toString(),
-    });
-    assert.equal(approveRes.status, 302);
-    const loc = new URL(approveRes.headers.get("location"));
-    const code = loc.searchParams.get("code");
-    assert.ok(code);
-
-    const tokenRes = await fetch(`${baseUrl}/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        redirect_uri: redirectUri,
-        client_id,
-        client_secret,
-        code_verifier: verifier,
-      }).toString(),
-    });
-    assert.equal(tokenRes.status, 200);
-    const tokenJson = await tokenRes.json();
-    const oauthToken = tokenJson.access_token;
-    assert.ok(oauthToken);
-
-    // Run full workflow with BOTH tokens: OAuth writes/edits/transfers, Static Bearer reads/patches/verifies.
+    const oauthToken = (await tokens(baseUrl)).access_token;
+    const secondToken = (await tokens(baseUrl)).access_token;
+    const revoked = await fetch(baseUrl + "/mcp", { headers: { Authorization: "Bearer legacy-static" } });
+    assert.equal(revoked.status, 401);
     const oauthHealth = JSON.parse(
       (await callMcp(oauthToken, "tools/call", { name: "health", arguments: {} })).content[0].text,
     );
     assert.equal(oauthHealth.auth_mode, "oauth");
 
-    const staticHealth = JSON.parse(
-      (await callMcp(staticBearer, "tools/call", { name: "health", arguments: {} })).content[0].text,
+    const secondHealth = JSON.parse(
+      (await callMcp(secondToken, "tools/call", { name: "health", arguments: {} })).content[0].text,
     );
-    assert.equal(staticHealth.auth_mode, "static_bearer");
+    assert.equal(secondHealth.auth_mode, "oauth");
 
-    // Write via OAuth, Edit via Static Bearer, Patch via OAuth, Glob & Grep via OAuth.
+    // Write via OAuth, Edit via second session, Patch via OAuth, Glob & Grep via OAuth.
     await callMcp(oauthToken, "tools/call", {
       name: "write",
       arguments: { path: "p4.txt", content: "hello phase4\nline2\n" },
     });
-    await callMcp(staticBearer, "tools/call", {
+    await callMcp(secondToken, "tools/call", {
       name: "edit",
       arguments: { path: "p4.txt", oldString: "hello phase4", newString: "hello dual-track" },
     });
@@ -222,7 +142,7 @@ test("Phase 4 dual-track regression: both static Bearer and OAuth 2.0 PKCE token
     });
     assert.match(grepRes.content[0].text, /p4\.txt:1:/);
 
-    const globRes = await callMcp(staticBearer, "tools/call", {
+    const globRes = await callMcp(secondToken, "tools/call", {
       name: "glob",
       arguments: { pattern: "*.txt" },
     });
@@ -262,13 +182,13 @@ test("Phase 4 dual-track regression: both static Bearer and OAuth 2.0 PKCE token
     });
     assert.match(webRes.content[0].text, /Dual-track verified/);
 
-    // Verify audit log recorded both auth modes without leaking any token or password.
+    // Verify audit log recorded the auth mode without leaking any token or password.
     const auditText = fs.readFileSync(config.audit_log_path, "utf8");
     assert.ok(auditText.includes('"auth_mode":"oauth"'));
-    assert.ok(auditText.includes('"auth_mode":"static_bearer"'));
-    assert.equal(auditText.includes(staticBearer), false);
+    assert.ok(!auditText.includes('"auth_mode":"static_bearer"'));
+    assert.equal(auditText.includes(secondToken), false);
     assert.equal(auditText.includes(oauthToken), false);
-    assert.equal(auditText.includes(adminPassword), false);
+    assert.equal(auditText.includes("hello phase4"), false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await mockCtrl.close();

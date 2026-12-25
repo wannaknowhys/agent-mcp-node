@@ -1,23 +1,22 @@
 // Phase 5 hardening regression suite: IPv6 SSRF, non-ASCII transfer download,
-// CORS origin restriction, CSP form-action, X-Forwarded-For rate-limit spoofing,
+// CORS origin restriction, disabled password authorization,
 // glob IGNORED_DIRS skipping, and patch inter-section blank lines.
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { loadConfig } from "../src/config.mjs";
 import { AuditLogger } from "../src/audit.mjs";
-import { AuthStore } from "../src/auth/store.mjs";
+import { fixture as ownerFixture, tokens } from "./owner-fixture.mjs";
 import { createHttpServer } from "../src/http/server.mjs";
 import { isPrivateIp } from "../src/tools/web.mjs";
 import { Workspace } from "../src/tools/workspace.mjs";
 import { globTool } from "../src/tools/search.mjs";
 import { applyPatch } from "../src/tools/patch.mjs";
-import { runInitConfig } from "../scripts/init-config.mjs";
+import "../src/mcp/server.mjs";
 
 const LOOPBACK = ["127", "0", "0", "1"].join(".");
 
@@ -94,46 +93,19 @@ test("applyPatch ignores trailing blank lines between file sections", () => {
   }
 });
 
-test("HTTP hardening: CORS, CSP form-action, XFF spoofing protection, and non-ASCII transfer download", async () => {
+test("HTTP hardening: CORS, disabled password login, and non-ASCII transfer download", async () => {
   const rootDir = makeTempDir("agent-mcp-p5-srv-");
   const workDir = makeTempDir("agent-mcp-p5-ws-");
-  const bearerToken = "phase5-bearer-token-abcdef123456";
-  const tokenFile = path.join(rootDir, "token.txt");
-  fs.writeFileSync(tokenFile, `${bearerToken}\n`, "utf8");
-
-  const redirectUri = "https://gemini.google.com/oauth/callback";
-  const initRes = await runInitConfig([
-    "--root-dir",
-    rootDir,
-    "--non-interactive",
-    "--port",
-    "8766",
-    "--public-url",
-    "https://mcp.example.test",
-    "--password",
-    "Phase5-Admin-Pass!",
-    "--import-bearer-file",
-    tokenFile,
-    "--client-name",
-    "Gemini Web",
-    "--redirect-uri",
-    redirectUri,
-  ]);
-
-  const config = loadConfig({ rootDir, argv: ["--work-dir", workDir] });
-  const authStore = new AuthStore({
-    authFile: config.authFile,
-    oauthClientsFile: config.oauthClientsFile,
-    oauthTokensFile: config.oauthTokensFile,
-  });
+  const { config, authStore } = ownerFixture(rootDir, workDir);
   const audit = new AuditLogger(config.audit_log_path);
   const server = createHttpServer({ config, authStore, audit });
+  server.once("close", () => authStore.close());
   await new Promise((resolve) => server.listen(0, LOOPBACK, resolve));
   const { port } = server.address();
   const baseUrl = `http://${LOOPBACK}:${port}`;
 
   try {
-    // 1. Default CORS blocks arbitrary https origins, allows registered OAuth client origin.
+    // 1. Default CORS blocks arbitrary https origins, allows explicitly configured origin.
     const badOrigin = await fetch(`${baseUrl}/healthz`, {
       headers: { Origin: "https://evil.example.org" },
     });
@@ -145,45 +117,13 @@ test("HTTP hardening: CORS, CSP form-action, XFF spoofing protection, and non-AS
     assert.equal(goodOrigin.status, 200);
     assert.equal(goodOrigin.headers.get("access-control-allow-origin"), "https://gemini.google.com");
 
-    // 2. GET /authorize sets CSP form-action including validated redirectHost.
-    const challenge = crypto.createHash("sha256").update("v".repeat(48)).digest("base64url");
-    const authzUrl = new URL(`${baseUrl}/authorize`);
-    authzUrl.searchParams.set("response_type", "code");
-    authzUrl.searchParams.set("client_id", initRes.createdClient.client_id);
-    authzUrl.searchParams.set("redirect_uri", redirectUri);
-    authzUrl.searchParams.set("code_challenge", challenge);
-    authzUrl.searchParams.set("code_challenge_method", "S256");
-
-    const formRes = await fetch(authzUrl);
-    assert.equal(formRes.status, 200);
-    const csp = formRes.headers.get("content-security-policy") || "";
-    assert.ok(csp.includes("form-action 'self' https://gemini.google.com"), `Unexpected CSP: ${csp}`);
-
-    // 3. Spoofed X-Forwarded-For does not bypass per-IP rate limiting when trusted_proxies is empty.
-    for (let i = 0; i < 5; i += 1) {
-      const f = await fetch(authzUrl);
-      const csrf = (await f.text()).match(/name="csrf_token"\s+value="([^"]+)"/)[1];
-      const bad = await fetch(`${baseUrl}/authorize`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          "X-Forwarded-For": `203.0.113.${i + 1}`,
-        },
-        body: new URLSearchParams({ csrf_token: csrf, password: "wrong" }),
-      });
-      assert.equal(bad.status, 401);
-    }
-    const f6 = await fetch(authzUrl);
-    const csrf6 = (await f6.text()).match(/name="csrf_token"\s+value="([^"]+)"/)[1];
-    const limited = await fetch(`${baseUrl}/authorize`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-Forwarded-For": "198.51.100.99",
-      },
-      body: new URLSearchParams({ csrf_token: csrf6, password: "Phase5-Admin-Pass!" }),
+    // CSP and PKCE are exercised in phase1.test.mjs.
+    const legacy = await fetch(baseUrl + "/authorize", {
+      method: "POST", headers: { "X-Forwarded-For": "127.0.0.1" },
+      body: new URLSearchParams({ password: "legacy" }),
     });
-    assert.equal(limited.status, 429);
+    assert.equal(legacy.status, 405);
+    const bearerToken = (await tokens(baseUrl)).access_token;
 
     // 4. Non-ASCII filename download succeeds with RFC 5987 Content-Disposition.
     const cnName = "测试文件-中文.bin";

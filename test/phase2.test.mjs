@@ -6,11 +6,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { loadConfig } from "../src/config.mjs";
 import { AuditLogger } from "../src/audit.mjs";
-import { AuthStore } from "../src/auth/store.mjs";
+import { fixture as ownerFixture, tokens } from "./owner-fixture.mjs";
 import { createHttpServer } from "../src/http/server.mjs";
-import { runInitConfig } from "../scripts/init-config.mjs";
+import "../src/mcp/server.mjs";
 
 const IS_WIN = process.platform === "win32";
 
@@ -19,40 +18,16 @@ function makeTempDir(prefix = "agent-mcp-node-p2-") {
 }
 
 async function startTestServer(rootDir, workDir) {
-  const bearerToken = "test-static-bearer-phase2-token-123456";
-  const tokenFile = path.join(rootDir, "test.token");
-  fs.writeFileSync(tokenFile, `${bearerToken}\n`, "utf8");
-
-  await runInitConfig([
-    "--root-dir",
-    rootDir,
-    "--non-interactive",
-    "--port",
-    "8766",
-    "--public-url",
-    "http://127.0.0.1:8766",
-    "--password",
-    "test-password-phase2",
-    "--import-bearer-file",
-    tokenFile,
-    "--client-name",
-    "phase2-test",
-    "--redirect-uri",
-    "http://127.0.0.1/cb",
-  ]);
-
-  const config = loadConfig({ rootDir, argv: ["--work-dir", workDir] });
-  const authStore = new AuthStore({
-    authFile: config.authFile,
-    oauthClientsFile: config.oauthClientsFile,
-    oauthTokensFile: config.oauthTokensFile,
-  });
+  const { config, authStore } = ownerFixture(rootDir, workDir);
   const audit = new AuditLogger(config.audit_log_path);
   const server = createHttpServer({ config, authStore, audit });
+  server.once("close", () => authStore.close());
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
+
+  const bearerToken = (await tokens(baseUrl)).access_token;
 
   async function mcpRpc(method, params = {}, id = 1) {
     const res = await fetch(`${baseUrl}/mcp`, {
