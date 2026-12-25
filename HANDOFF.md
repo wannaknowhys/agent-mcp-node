@@ -132,3 +132,6 @@ npm test
 - [ ] 实际调用后检查工具日志是否只保留参数数量，避免命令、文本、路径或剪贴板内容落盘。工作目录独立，限制文件路径不能代替对 shell 的操作系统权限控制；当前 Node 整体管理员运行，权限范围需在后续权限分级时收紧。
 - [ ] 权限与操作确认层尚未实现：目前所有获准客户端共享管理员 shell、文件和桌面能力，没有按 Muse/Gemini/ChatGPT 分 scope，也没有危险操作二次确认。
 - [ ] UI Automation、Playwright 浏览器和专用系统状态监控工具尚未实现；当前桌面控制以截图/键鼠/窗口操作为主，系统状态只有 health。
+
+- 2026-12-25 Gemini 端实测通过：OAuth 授权（中转页）、health、截图（1280x720 JPEG、坐标缩放 2 倍、画面清晰）、screen-info、foreground、shell echo、文件路径隔离均正常。ChatGPT/Claude 待测。
+
