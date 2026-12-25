@@ -39,7 +39,7 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = $PSScriptRoot
   }
 }
-$InstallDir = $InstallDir.TrimEnd('\', '/')
+$InstallDir = $InstallDir.Trim().Trim('"').TrimEnd('\', '/')
 
 # Optional UAC self-elevation.
 $wantUac = (Test-Truthy $Uac) -or (Test-Truthy $env:UAC)
@@ -63,7 +63,7 @@ Set-Location $InstallDir
 # Preflight checks (fail-closed).
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if (-not $nodeCmd) {
-  throw "Node.js not found on PATH. Install Node.js >= 20 and retry."
+  throw "Node.js not found on PATH. Install Node.js >= 22 and retry."
 }
 
 $entry = Join-Path $InstallDir 'src\index.mjs'

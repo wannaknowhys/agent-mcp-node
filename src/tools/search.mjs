@@ -229,6 +229,7 @@ export function globTool(workspace, { pattern, path: rawPath, hidden = false, li
       const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
 
       if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name)) continue;
         stack.push({ dir: fullPath, rel: entryRel });
       } else if (entry.isFile()) {
         if (matchers.some((re) => re.test(entryRel))) {

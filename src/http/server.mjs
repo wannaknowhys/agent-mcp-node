@@ -48,7 +48,30 @@ function isAllowedHost(req, allowedHosts) {
   return false;
 }
 
-function isAllowedOrigin(req, config) {
+function buildDefaultAllowedOrigins(config, authStore) {
+  const origins = new Set();
+  if (config.public_url) {
+    try {
+      origins.add(new URL(config.public_url).origin);
+    } catch {
+      // Validated earlier in loadConfig.
+    }
+  }
+  if (authStore?.clients) {
+    for (const client of authStore.clients.values()) {
+      for (const uri of client.redirect_uris || []) {
+        try {
+          origins.add(new URL(uri).origin);
+        } catch {
+          // Ignore malformed redirect URI.
+        }
+      }
+    }
+  }
+  return origins;
+}
+
+function isAllowedOrigin(req, config, defaultOrigins) {
   const origin = req.headers.origin;
   if (!origin) return true; // Non-browser clients omit Origin.
   if (!config.allowed_origins || config.allowed_origins.length === 0) {
@@ -56,8 +79,7 @@ function isAllowedOrigin(req, config) {
       const parsed = new URL(origin);
       const h = parsed.hostname.toLowerCase();
       if (h === "localhost" || h === "127.0.0.1" || h === "::1") return true;
-      if (config.public_url && origin === new URL(config.public_url).origin) return true;
-      if (parsed.protocol === "https:") return true;
+      if (defaultOrigins.has(parsed.origin)) return true;
     } catch {
       return false;
     }
@@ -113,6 +135,7 @@ function sendJson(res, statusCode, body, extraHeaders = {}) {
  */
 export function createHttpServer({ config, authStore, audit, controllerManager = undefined }) {
   const allowedHosts = buildAllowedHosts(config);
+  const defaultOrigins = buildDefaultAllowedOrigins(config, authStore);
   const workspace = new Workspace(config.work_dir, config.allow_outside_root);
   const stagingRoot = path.join(config.dataDir, "transfer-staging");
   const transferStore = new TransferStore(workspace, stagingRoot, {
@@ -143,7 +166,7 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
       }
 
       // 2. Origin validation & CORS preflight.
-      if (!isAllowedOrigin(req, config)) {
+      if (!isAllowedOrigin(req, config, defaultOrigins)) {
         sendJson(res, 403, { error: "invalid_origin", message: "Origin header is not allowed." });
         return;
       }

@@ -27,12 +27,13 @@ function sendJson(res, status, body, extraHeaders = {}) {
   res.end(payload);
 }
 
-function sendHtml(res, status, html) {
+function sendHtml(res, status, html, { formActionOrigin = "" } = {}) {
+  const formAction = formActionOrigin ? `'self' ${formActionOrigin}` : "'self'";
   res.writeHead(status, {
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Frame-Options": "DENY",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`,
     "Content-Length": Buffer.byteLength(html),
   });
   res.end(html);
@@ -77,12 +78,43 @@ function parseBasicAuth(req) {
   }
 }
 
-function getClientIp(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.trim()) {
-    return fwd.split(",")[0].trim();
+function normalizeIp(ip) {
+  if (typeof ip !== "string") return "";
+  const trimmed = ip.trim().toLowerCase();
+  if (trimmed.startsWith("::ffff:")) return trimmed.slice(7);
+  return trimmed;
+}
+
+function isTrustedProxy(remoteAddr, trustedProxies) {
+  if (!Array.isArray(trustedProxies) || trustedProxies.length === 0) return false;
+  const norm = normalizeIp(remoteAddr);
+  const isLoopback = norm === "127.0.0.1" || norm === "::1";
+  for (const entry of trustedProxies) {
+    const t = normalizeIp(entry);
+    if (t === "*" || (t === "loopback" && isLoopback) || t === norm) {
+      return true;
+    }
   }
-  return req.socket?.remoteAddress || "unknown";
+  return false;
+}
+
+function getClientIp(req, config) {
+  const remoteRaw = req.socket?.remoteAddress || "unknown";
+  const remote = normalizeIp(remoteRaw) || "unknown";
+  const trusted = config?.trusted_proxies;
+  if (isTrustedProxy(remote, trusted)) {
+    const fwd = req.headers["x-forwarded-for"];
+    if (typeof fwd === "string" && fwd.trim()) {
+      const chain = fwd.split(",").map((s) => normalizeIp(s)).filter(Boolean);
+      for (let i = chain.length - 1; i >= 0; i -= 1) {
+        if (!isTrustedProxy(chain[i], trusted)) {
+          return chain[i];
+        }
+      }
+      if (chain.length > 0) return chain[0];
+    }
+  }
+  return remote;
 }
 
 function getIssuer(config, req) {
@@ -219,13 +251,18 @@ export async function handleOAuthRequest(req, res, url, { config, authStore, aud
     });
 
     const redirectHost = new URL(redirectUri).origin;
-    sendHtml(res, 200, renderLoginPage({ clientName: client.name, redirectHost, csrfToken }));
+    sendHtml(
+      res,
+      200,
+      renderLoginPage({ clientName: client.name, redirectHost, csrfToken }),
+      { formActionOrigin: redirectHost },
+    );
     return true;
   }
 
   // POST /authorize
   if (req.method === "POST" && pathname === "/authorize") {
-    const ip = getClientIp(req);
+    const ip = getClientIp(req, config);
     const limit = authStore.checkRateLimit(ip);
     if (!limit.allowed) {
       audit.log({ event: "oauth_authorize_rate_limited", ip });
@@ -275,6 +312,7 @@ export async function handleOAuthRequest(req, res, url, { config, authStore, aud
           csrfToken: nextCsrf,
           errorMessage: "Invalid password.",
         }),
+        { formActionOrigin: redirectHost },
       );
       return true;
     }

@@ -27,3 +27,17 @@
 - [x] Windows launch scripts (`run.bat`, `run.ps1`, `run_uac.bat`)
 - [x] Live `host.py` client compatibility verification on isolated test port
 - [ ] User-controlled cutover from legacy server port (when ready)
+
+## Phase 5: Audit Findings & Hardening
+- [x] Fix `run.bat` / `run.ps1` trailing-backslash quoting bug (`%~dp0` -> `-InstallDir "path\"` parsed as escaped quote) and align Node.js >= 22 check message
+- [x] Harden `/authorize` rate limiting: add `trusted_proxies` config so `X-Forwarded-For` is not blindly trusted, and prune expired entries in `AuthStore.ipFailures`
+- [x] Harden SSRF IPv6 private IP check in `src/tools/web.mjs` with canonical 128-bit/hextet parsing (blocks `0::1`, `0:0:0:0:0:ffff:127.0.0.1`, NAT64 `64:ff9b::`, site-local `fec0::`, etc.)
+- [x] Fix `Content-Disposition` header in `src/tools/transfer.mjs` for non-ASCII filenames (ASCII fallback + RFC 5987 `filename*=UTF-8''`)
+- [x] Reject concurrent uploads to the same `fileId` (`409 Conflict` when `grant.status === "in_progress"`)
+- [x] Fix `shell` output buffering in `src/tools/shell.mjs` to preserve true head + true tail via rolling tail buffer when output exceeds 8 MB
+- [x] Tighten default CORS policy in `src/http/server.mjs` (allow loopback, `public_url`, and registered OAuth client origins instead of all `https:` origins when `allowed_origins` is empty)
+- [x] Allow validated `redirectHost` in `/authorize` CSP `form-action` header to prevent cross-browser 302 redirect blocks
+- [x] Use random hex suffix for `oauth-tokens.json` atomic temp file in `src/auth/store.mjs` to avoid same-millisecond collisions
+- [x] Skip `IGNORED_DIRS` in `globTool` (`src/tools/search.mjs`) to match `grepTool` and prevent timeouts on large multi-project workspaces
+- [x] Add best-effort disk rollback on partial commit failure in `applyPatch` and avoid swallowing inter-section blank lines into hunks (`src/tools/patch.mjs`)
+- [x] Sync `package.json` version with `SERVER_VERSION` (`0.3.0`)

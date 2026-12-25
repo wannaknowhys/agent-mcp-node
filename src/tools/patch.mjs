@@ -133,7 +133,7 @@ export function parsePatch(patchText) {
         }
 
         if (cur === "") {
-          currentHunk.lines.push({ op: " ", text: "" });
+          currentHunk.lines.push({ op: " ", text: "", rawEmpty: true });
         } else if (cur[0] === " " || cur[0] === "+" || cur[0] === "-") {
           currentHunk.lines.push({ op: cur[0], text: cur.slice(1) });
         } else {
@@ -142,6 +142,14 @@ export function parsePatch(patchText) {
           );
         }
         i += 1;
+      }
+
+      // Trim trailing blank separator lines that sit between patch file sections.
+      if (hunks.length > 0) {
+        const lastHunk = hunks[hunks.length - 1];
+        while (lastHunk.lines.length > 0 && lastHunk.lines[lastHunk.lines.length - 1].rawEmpty) {
+          lastHunk.lines.pop();
+        }
       }
 
       ops.push({ type: "update", path: target, moveTo, hunks });
@@ -270,7 +278,7 @@ export function applyPatch(workspace, config, patchText) {
       }
       const decoded = decodeText(raw);
       const oldNorm = normalizeNewlines(decoded.text);
-      staged.push({ type: "delete", target: resolved, display: disp });
+      staged.push({ type: "delete", target: resolved, display: disp, backupBytes: raw });
       touchedPaths.push(`D ${disp}`);
       diffs.push(makeUnifiedDiff(oldNorm, "", `a/${disp}`, "/dev/null"));
       continue;
@@ -315,6 +323,7 @@ export function applyPatch(workspace, config, patchText) {
         target: destResolved,
         display: destDisp,
         bytes,
+        backupBytes: raw,
       });
 
       if (destResolved !== resolved) {
@@ -326,19 +335,44 @@ export function applyPatch(workspace, config, patchText) {
     }
   }
 
-  // Commit staged operations.
-  for (const action of staged) {
-    if (action.type === "add") {
-      atomicWrite(action.target, action.bytes);
-    } else if (action.type === "delete") {
-      fs.unlinkSync(action.target);
-    } else if (action.type === "update") {
-      fs.mkdirSync(path.dirname(action.target), { recursive: true });
-      atomicWrite(action.target, action.bytes);
-      if (action.source !== action.target) {
-        fs.unlinkSync(action.source);
+  // Commit staged operations with best-effort rollback on disk failure.
+  const committed = [];
+  try {
+    for (const action of staged) {
+      if (action.type === "add") {
+        atomicWrite(action.target, action.bytes);
+        committed.push(action);
+      } else if (action.type === "delete") {
+        fs.unlinkSync(action.target);
+        committed.push(action);
+      } else if (action.type === "update") {
+        fs.mkdirSync(path.dirname(action.target), { recursive: true });
+        atomicWrite(action.target, action.bytes);
+        if (action.source !== action.target) {
+          fs.unlinkSync(action.source);
+        }
+        committed.push(action);
       }
     }
+  } catch (err) {
+    for (let idx = committed.length - 1; idx >= 0; idx -= 1) {
+      const action = committed[idx];
+      try {
+        if (action.type === "add") {
+          if (fs.existsSync(action.target)) fs.unlinkSync(action.target);
+        } else if (action.type === "delete") {
+          atomicWrite(action.target, action.backupBytes);
+        } else if (action.type === "update") {
+          if (action.source !== action.target && fs.existsSync(action.target)) {
+            fs.unlinkSync(action.target);
+          }
+          atomicWrite(action.source, action.backupBytes);
+        }
+      } catch {
+        // Best-effort rollback; surface the original commit error.
+      }
+    }
+    throw err;
   }
 
   let combinedDiff = diffs.filter(Boolean).join("\n\n");

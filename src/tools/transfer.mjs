@@ -72,6 +72,16 @@ export function parseRange(header, size) {
   return [start, Math.min(end, size - 1)];
 }
 
+function formatContentDisposition(filePath) {
+  const base = path.basename(filePath);
+  const asciiFallback = base.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "download";
+  const encoded = encodeURIComponent(base).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
 function sendJson(res, statusCode, body, extraHeaders = {}) {
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
@@ -460,7 +470,7 @@ export class TransferStore {
       "X-File-Size": String(size),
       "Accept-Ranges": "bytes",
       "Content-Type": "application/octet-stream",
-      "Content-Disposition": `attachment; filename="${path.basename(grant.path).replace(/"/g, "_")}"`,
+      "Content-Disposition": formatContentDisposition(grant.path),
       "Cache-Control": "no-store",
     };
     if (span) {
@@ -530,6 +540,10 @@ export class TransferStore {
     }
     if (grant.status === "done") {
       sendJson(res, 409, { error: "file already uploaded" });
+      return;
+    }
+    if (grant.status === "in_progress") {
+      sendJson(res, 409, { error: "file upload already in progress" });
       return;
     }
     if (grant.status === "failed") {

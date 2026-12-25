@@ -12,7 +12,6 @@ const MAX_TIMEOUT_MS = 600_000;
 const MAX_OUTPUT_BYTES = 1_000_000;
 const HEAD_BYTES = 450_000;
 const TAIL_BYTES = 450_000;
-const MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 
 let cachedShellSpec = null;
 
@@ -108,17 +107,76 @@ function decodeShellBuffer(buf) {
   return new TextDecoder("utf-8", { fatal: false }).decode(buf);
 }
 
-function formatOutputBuffer(chunks, totalBytes) {
-  if (totalBytes === 0) return "";
-  const full = Buffer.concat(chunks);
-  if (totalBytes <= MAX_OUTPUT_BYTES && full.length <= MAX_OUTPUT_BYTES) {
-    return decodeShellBuffer(full);
+/**
+ * Bounded head+tail output collector: keeps full output up to MAX_OUTPUT_BYTES,
+ * and once exceeded preserves the exact first HEAD_BYTES and the exact latest TAIL_BYTES.
+ */
+class BoundedOutputCollector {
+  constructor() {
+    this.totalBytes = 0;
+    this.overflowed = false;
+    this.allChunks = [];
+    this.headBuf = null;
+    this.tailChunks = [];
+    this.tailBytes = 0;
   }
-  const head = full.subarray(0, Math.min(HEAD_BYTES, full.length));
-  const tailStart = Math.max(head.length, full.length - TAIL_BYTES);
-  const tail = full.subarray(tailStart);
-  const omitted = Math.max(0, totalBytes - head.length - tail.length);
-  return `${decodeShellBuffer(head)}\n... [truncated ${omitted} bytes] ...\n${decodeShellBuffer(tail)}`;
+
+  push(chunk) {
+    if (!chunk || chunk.length === 0) return;
+    this.totalBytes += chunk.length;
+
+    if (!this.overflowed) {
+      this.allChunks.push(chunk);
+      if (this.totalBytes <= MAX_OUTPUT_BYTES) {
+        return;
+      }
+      // Transition to head + rolling tail mode.
+      const merged = Buffer.concat(this.allChunks);
+      this.allChunks = [];
+      this.overflowed = true;
+      this.headBuf = merged.subarray(0, HEAD_BYTES);
+      const tailSlice = merged.subarray(Math.max(HEAD_BYTES, merged.length - TAIL_BYTES));
+      if (tailSlice.length > 0) {
+        this.tailChunks.push(tailSlice);
+        this.tailBytes = tailSlice.length;
+      }
+      return;
+    }
+
+    this._pushTail(chunk);
+  }
+
+  _pushTail(chunk) {
+    if (chunk.length >= TAIL_BYTES) {
+      this.tailChunks = [chunk.subarray(chunk.length - TAIL_BYTES)];
+      this.tailBytes = TAIL_BYTES;
+      return;
+    }
+    this.tailChunks.push(chunk);
+    this.tailBytes += chunk.length;
+    while (this.tailBytes > TAIL_BYTES && this.tailChunks.length > 0) {
+      const excess = this.tailBytes - TAIL_BYTES;
+      const first = this.tailChunks[0];
+      if (first.length <= excess) {
+        this.tailChunks.shift();
+        this.tailBytes -= first.length;
+      } else {
+        this.tailChunks[0] = first.subarray(excess);
+        this.tailBytes -= excess;
+      }
+    }
+  }
+
+  format() {
+    if (this.totalBytes === 0) return "";
+    if (!this.overflowed) {
+      return decodeShellBuffer(Buffer.concat(this.allChunks));
+    }
+    const head = this.headBuf ?? Buffer.alloc(0);
+    const tail = this.tailChunks.length > 0 ? Buffer.concat(this.tailChunks) : Buffer.alloc(0);
+    const omitted = Math.max(0, this.totalBytes - head.length - tail.length);
+    return `${decodeShellBuffer(head)}\n... [truncated ${omitted} bytes] ...\n${decodeShellBuffer(tail)}`;
+  }
 }
 
 export class ShellRunner {
@@ -203,17 +261,11 @@ export class ShellRunner {
         stdio: ["ignore", "pipe", "pipe"],
       });
 
-      const chunks = [];
-      let bufferedBytes = 0;
-      let totalBytes = 0;
+      const collector = new BoundedOutputCollector();
       let timedOut = false;
 
       const onData = (chunk) => {
-        totalBytes += chunk.length;
-        if (bufferedBytes < MAX_BUFFERED_BYTES) {
-          chunks.push(chunk);
-          bufferedBytes += chunk.length;
-        }
+        collector.push(chunk);
       };
 
       child.stdout.on("data", onData);
@@ -231,7 +283,7 @@ export class ShellRunner {
 
       child.on("close", (code) => {
         clearTimeout(timer);
-        const body = formatOutputBuffer(chunks, totalBytes).trimEnd();
+        const body = collector.format().trimEnd();
         const parts = [];
         if (body) parts.push(body);
         if (timedOut) {

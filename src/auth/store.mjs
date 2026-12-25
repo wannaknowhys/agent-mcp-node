@@ -2,6 +2,7 @@
 // persists hashed OAuth tokens atomically, manages in-memory auth codes/CSRF,
 // and enforces sliding-window rate limiting on login attempts.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -31,7 +32,7 @@ function readJsonStrict(filePath, label) {
 
 function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
   fs.renameSync(tmpPath, filePath);
 }
@@ -233,10 +234,24 @@ export class AuthStore {
 
   // --- Rate limiting for /authorize password checks ---
 
+  _pruneIpFailures(cutoff) {
+    for (const [k, timestamps] of this.ipFailures.entries()) {
+      const fresh = timestamps.filter((ts) => ts > cutoff);
+      if (fresh.length === 0) {
+        this.ipFailures.delete(k);
+      } else if (fresh.length !== timestamps.length) {
+        this.ipFailures.set(k, fresh);
+      }
+    }
+  }
+
   checkRateLimit(ip) {
     const now = Date.now();
     const cutoff = now - RATE_WINDOW_MS;
     this.globalFailures = this.globalFailures.filter((ts) => ts > cutoff);
+    if (this.ipFailures.size > 64) {
+      this._pruneIpFailures(cutoff);
+    }
     if (this.globalFailures.length >= RATE_MAX_FAILURES_GLOBAL) {
       return { allowed: false, retryAfterS: Math.ceil((this.globalFailures[0] + RATE_WINDOW_MS - now) / 1000) };
     }
@@ -254,8 +269,12 @@ export class AuthStore {
 
   recordLoginFailure(ip) {
     const now = Date.now();
+    const cutoff = now - RATE_WINDOW_MS;
+    if (this.ipFailures.size > 64) {
+      this._pruneIpFailures(cutoff);
+    }
     this.globalFailures.push(now);
-    const list = this.ipFailures.get(ip) || [];
+    const list = (this.ipFailures.get(ip) || []).filter((ts) => ts > cutoff);
     list.push(now);
     this.ipFailures.set(ip, list);
   }

@@ -41,39 +41,101 @@ function ipv4ToInt(ip) {
   return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
 }
 
+function isPrivateIpv4Int(n) {
+  if (n === null) return true;
+  const first = (n >>> 24) & 0xff;
+  const second = (n >>> 16) & 0xff;
+  if (first === 0) return true; // 0.0.0.0/8
+  if (first === 10) return true; // 10.0.0.0/8
+  if (first === 127) return true; // 127.0.0.0/8
+  if (first === 169 && second === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (first === 172 && second >= 16 && second <= 31) return true; // 172.16.0.0/12
+  if (first === 192 && second === 168) return true; // 192.168.0.0/16
+  if (first === 100 && second >= 64 && second <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (first >= 224) return true; // multicast / reserved
+  return false;
+}
+
+/**
+ * Parse a valid IPv6 literal (including :: compression and embedded IPv4) into 8 16-bit groups.
+ */
+function parseIpv6Groups(ip) {
+  const zoneIdx = ip.indexOf("%");
+  const addr = zoneIdx === -1 ? ip : ip.slice(0, zoneIdx);
+  const doubleColonParts = addr.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side) => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const groups = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = ipv4ToInt(tok);
+        if (v4 === null) return null;
+        groups.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        groups.push(parseInt(tok, 16));
+      }
+    }
+    return groups;
+  };
+
+  const left = parseSide(doubleColonParts[0]);
+  if (!left) return null;
+  if (doubleColonParts.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseSide(doubleColonParts[1]);
+  if (!right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
 export function isPrivateIp(ip) {
   if (!ip) return true;
   const lower = ip.toLowerCase().trim();
 
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
-  if (lower.startsWith("::ffff:")) {
-    return isPrivateIp(lower.slice(7));
-  }
-
   const version = net.isIP(lower);
   if (version === 4) {
-    const n = ipv4ToInt(lower);
-    if (n === null) return true;
-    const first = (n >>> 24) & 0xff;
-    const second = (n >>> 16) & 0xff;
-    if (first === 0) return true; // 0.0.0.0/8
-    if (first === 10) return true; // 10.0.0.0/8
-    if (first === 127) return true; // 127.0.0.0/8
-    if (first === 169 && second === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-    if (first === 172 && second >= 16 && second <= 31) return true; // 172.16.0.0/12
-    if (first === 192 && second === 168) return true; // 192.168.0.0/16
-    if (first === 100 && second >= 64 && second <= 127) return true; // 100.64.0.0/10 CGNAT
-    if (first >= 224) return true; // multicast / reserved
-    return false;
+    return isPrivateIpv4Int(ipv4ToInt(lower));
   }
 
   if (version === 6) {
-    if (lower === "::" || lower === "::1") return true;
-    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA fc00::/7
-    if (lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) {
-      return true; // link-local fe80::/10
+    const g = parseIpv6Groups(lower);
+    if (!g) return true;
+    // :: (unspecified) and ::1 (loopback)
+    const firstSevenZero =
+      g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0;
+    if (firstSevenZero && (g[7] === 0 || g[7] === 1)) return true;
+    // ::ffff:0:0/96 (IPv4-mapped IPv6) and ::ffff:0:0:0/96 (IPv4-translated)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+      return isPrivateIpv4Int(((g[6] << 16) | g[7]) >>> 0);
     }
-    if (lower.startsWith("ff")) return true; // multicast
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      return isPrivateIpv4Int(((g[6] << 16) | g[7]) >>> 0);
+    }
+    // 64:ff9b::/96 (well-known NAT64 prefix) & 64:ff9b:1::/48 (local-use NAT64)
+    if (g[0] === 0x0064 && g[1] === 0xff9b) {
+      if (g[2] === 1) return true;
+      if (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+        return isPrivateIpv4Int(((g[6] << 16) | g[7]) >>> 0);
+      }
+    }
+    // 100::/64 (discard-only)
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+    // 2001:db8::/32 (documentation)
+    if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+    // fc00::/7 (Unique Local Address)
+    if ((g[0] & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (link-local) and fec0::/10 (deprecated site-local)
+    if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
+    // ff00::/8 (multicast)
+    if ((g[0] & 0xff00) === 0xff00) return true;
     return false;
   }
 
