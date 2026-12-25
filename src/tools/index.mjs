@@ -157,7 +157,10 @@ export function registerAllTools(
         .describe("Operation-specific arguments object; omit or null when not needed."),
     },
     authContext,
-    handler: async (args) => runComputerOp(controllerManager, args),
+    handler: async (args, extra) =>
+      runComputerOp(controllerManager, args, {
+        userAgent: extra?.authInfo?.extra?.userAgent ?? authContext?.userAgent ?? "",
+      }),
   });
 
   registerAuditedTool(server, audit, {

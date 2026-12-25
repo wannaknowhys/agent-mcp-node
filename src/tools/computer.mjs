@@ -1,9 +1,15 @@
 // Windows desktop automation tool over native node:net length-prefixed TCP JSON-RPC.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
 import { ToolError } from "./workspace.mjs";
+
+const execFileAsync = promisify(execFile);
 
 export const DEFAULT_CONTROLLER_HOST = "127.0.0.2";
 export const DEFAULT_CONTROLLER_PORT = 31002;
@@ -11,6 +17,9 @@ const MAX_FRAME_BYTES = 256 * 1024 * 1024;
 const MAX_TEXT_CHARS = 10_000;
 const MAX_PNG_BYTES = 8 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const GEMINI_SCREENSHOT_MAX_WIDTH = 1280;
+const GEMINI_SCREENSHOT_JPEG_QUALITY = 70;
+const GEMINI_SCREENSHOT_CONVERSION_TIMEOUT_MS = 30_000;
 
 export const COMPUTER_OPS = Object.freeze([
   "ping",
@@ -260,9 +269,187 @@ function needBool(params, key) {
   return val;
 }
 
-async function doScreenshot(manager, params) {
+
+export function isGeminiUserAgent(userAgent) {
+  return typeof userAgent === "string" && userAgent.trim().toLowerCase() === "google";
+}
+
+function readPngDimensions(png) {
+  // PNG signature (8 bytes) + IHDR length/type (8 bytes), then width/height.
+  if (
+    png.length < 24 ||
+    png.subarray(12, 16).toString("ascii") !== "IHDR"
+  ) {
+    throw new ControllerError("controller capture payload is not a valid PNG");
+  }
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  if (width <= 0 || height <= 0) {
+    throw new ControllerError("controller capture payload has invalid PNG dimensions");
+  }
+  return { width, height };
+}
+
+function scaledScreenshotDimensions(width, height) {
+  const scale = Math.min(1, GEMINI_SCREENSHOT_MAX_WIDTH / width);
+  const scaledWidth = Math.max(1, Math.round(width * scale));
+  const scaledHeight = Math.max(1, Math.round(height * (scaledWidth / width)));
+  return { width: scaledWidth, height: scaledHeight };
+}
+
+function formatCoordinateFactor(factor) {
+  const fixed = factor.toFixed(4);
+  const trimmed = fixed.replace(/0+$/, "").replace(/\.$/, "");
+  const [whole, fraction = ""] = trimmed.split(".");
+  return `${whole}.${fraction.padEnd(2, "0")}`;
+}
+
+export function formatGeminiScreenshotText({ original, scaled, region = null }) {
+  const factor = formatCoordinateFactor(original.width / scaled.width);
+  if (region) {
+    return (
+      `Screenshot region scaled to ${scaled.width}x${scaled.height} (JPEG). ` +
+      `Original region is ${original.width}x${original.height} at screen offset (${region.x}, ${region.y}). ` +
+      `Convert image coordinates to mouse-click coordinates with ` +
+      `screenX = ${region.x} + imageX * ${factor}; ` +
+      `screenY = ${region.y} + imageY * ${factor}.`
+    );
+  }
+  return (
+    `Screenshot scaled to ${scaled.width}x${scaled.height} (JPEG). ` +
+    `Original screen is ${original.width}x${original.height}. ` +
+    `Multiply image coordinates by ${factor} to get mouse-click coordinates.`
+  );
+}
+
+/**
+ * Convert a controller PNG to the smaller JPEG form Gemini can consume.
+ * Uses only Windows PowerShell 5.1 + System.Drawing; no npm dependency.
+ * Temporary files use a random directory and are always removed.
+ */
+export async function convertPngToGeminiJpeg(png) {
+  const original = readPngDimensions(png);
+  const scaled = scaledScreenshotDimensions(original.width, original.height);
+
+  if (process.platform !== "win32" || !process.env.SystemRoot) {
+    throw new ToolError(
+      "Gemini screenshot conversion failed: Windows PowerShell/System.Drawing is unavailable; " +
+        "the original PNG was not returned because Gemini cannot consume it reliably.",
+    );
+  }
+
+  const tempDir = await fs.promises.mkdtemp(
+    path.join(os.tmpdir(), "agent-mcp-gemini-screenshot-"),
+  );
+  const inputPath = path.join(tempDir, "screenshot.png");
+  const outputPath = path.join(tempDir, "screenshot.jpg");
+  const script = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$inputPath = $env:AGENT_MCP_GEMINI_SCREENSHOT_IN
+$outputPath = $env:AGENT_MCP_GEMINI_SCREENSHOT_OUT
+$maxWidth = [int]$env:AGENT_MCP_GEMINI_SCREENSHOT_MAX_WIDTH
+$quality = [long]$env:AGENT_MCP_GEMINI_SCREENSHOT_QUALITY
+$source = [System.Drawing.Image]::FromFile($inputPath)
+try {
+  $scale = [Math]::Min(1.0, $maxWidth / $source.Width)
+  $width = [Math]::Max(1, [int][Math]::Round($source.Width * $scale))
+  $height = [Math]::Max(1, [int][Math]::Round($source.Height * ($width / $source.Width)))
+  $bitmap = New-Object System.Drawing.Bitmap($width, $height)
+  try {
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+      $graphics.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+      $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+      $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+      $graphics.DrawImage($source, 0, 0, $width, $height)
+    } finally {
+      $graphics.Dispose()
+    }
+    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() |
+      Where-Object { $_.MimeType -eq 'image/jpeg' } |
+      Select-Object -First 1
+    if (-not $codec) { throw 'JPEG encoder is unavailable' }
+    $encoderParams = New-Object System.Drawing.Imaging.EncoderParameters(1)
+    try {
+      $encoderParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter(
+        [System.Drawing.Imaging.Encoder]::Quality,
+        $quality
+      )
+      $bitmap.Save($outputPath, $codec, $encoderParams)
+    } finally {
+      $encoderParams.Dispose()
+    }
+    Write-Output "$($source.Width) $($source.Height) $width $height"
+  } finally {
+    $bitmap.Dispose()
+  }
+} finally {
+  $source.Dispose()
+}
+`;
+
+  try {
+    await fs.promises.writeFile(inputPath, png);
+    const powershell = path.join(
+      process.env.SystemRoot,
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
+    );
+    const { stdout } = await execFileAsync(
+      powershell,
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      {
+        timeout: GEMINI_SCREENSHOT_CONVERSION_TIMEOUT_MS,
+        windowsHide: true,
+        maxBuffer: 1024 * 1024,
+        env: {
+          ...process.env,
+          AGENT_MCP_GEMINI_SCREENSHOT_IN: inputPath,
+          AGENT_MCP_GEMINI_SCREENSHOT_OUT: outputPath,
+          AGENT_MCP_GEMINI_SCREENSHOT_MAX_WIDTH: String(GEMINI_SCREENSHOT_MAX_WIDTH),
+          AGENT_MCP_GEMINI_SCREENSHOT_QUALITY: String(GEMINI_SCREENSHOT_JPEG_QUALITY),
+        },
+      },
+    );
+    const dimensions = stdout.trim().split(/\s+/).map(Number);
+    if (
+      dimensions.length !== 4 ||
+      dimensions.some((value) => !Number.isInteger(value) || value <= 0) ||
+      dimensions[0] !== original.width ||
+      dimensions[1] !== original.height ||
+      dimensions[2] !== scaled.width ||
+      dimensions[3] !== scaled.height
+    ) {
+      throw new Error(`unexpected converted dimensions: ${stdout.trim()}`);
+    }
+    const jpeg = await fs.promises.readFile(outputPath);
+    if (
+      jpeg.length < 3 ||
+      jpeg[0] !== 0xff ||
+      jpeg[1] !== 0xd8 ||
+      jpeg[2] !== 0xff
+    ) {
+      throw new Error("converted screenshot is not a valid JPEG");
+    }
+    return { jpeg, original, scaled };
+  } catch (err) {
+    if (err instanceof ToolError) throw err;
+    throw new ToolError(
+      `Gemini screenshot conversion failed: ${err?.message ?? String(err)}; ` +
+        "the original PNG was not returned because Gemini cannot consume it reliably.",
+    );
+  } finally {
+    await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function doScreenshot(manager, params, context = {}) {
   const region = params.region;
   let rpcParams;
+  let requestedRegion = null;
   if (region === undefined || region === null) {
     rpcParams = { scope: "screen", format: "png" };
   } else {
@@ -276,7 +463,8 @@ async function doScreenshot(manager, params) {
     if (w <= 0 || h <= 0) {
       throw new ToolError("computer param 'region' needs w > 0 and h > 0");
     }
-    rpcParams = { scope: "region", format: "png", region: { x, y, w, h } };
+    requestedRegion = { x, y, w, h };
+    rpcParams = { scope: "region", format: "png", region: requestedRegion };
   }
 
   const res = await manager.rpc("capture", rpcParams, 60_000);
@@ -294,12 +482,46 @@ async function doScreenshot(manager, params) {
       `screenshot PNG is ${png.length} bytes, over the ${MAX_PNG_BYTES} cap; use a smaller region`,
     );
   }
+  if (isGeminiUserAgent(context.userAgent)) {
+    const convert = context.convertScreenshotForGemini ?? convertPngToGeminiJpeg;
+    let converted;
+    try {
+      converted = await convert(png);
+    } catch (err) {
+      if (err instanceof ToolError) throw err;
+      throw new ToolError(
+        `Gemini screenshot conversion failed: ${err?.message ?? String(err)}; ` +
+          "the original PNG was not returned because Gemini cannot consume it reliably.",
+      );
+    }
+    return {
+      content: [
+        {
+          type: "text",
+          text: formatGeminiScreenshotText({
+            original: converted.original,
+            scaled: converted.scaled,
+            region: requestedRegion,
+          }),
+        },
+        {
+          type: "resource",
+          resource: {
+            uri: `urn:agent-mcp:screenshot:${randomUUID()}`,
+            mimeType: "image/jpeg",
+            blob: converted.jpeg.toString("base64"),
+          },
+        },
+      ],
+    };
+  }
+
   return {
     content: [{ type: "image", data: png.toString("base64"), mimeType: "image/png" }],
   };
 }
 
-async function doOp(manager, op, params) {
+async function doOp(manager, op, params, context = {}) {
   switch (op) {
     case "ping":
       return manager.rpc("ping");
@@ -308,7 +530,7 @@ async function doOp(manager, op, params) {
     case "mouse-pos":
       return manager.rpc("mouse_pos");
     case "screenshot":
-      return doScreenshot(manager, params);
+      return doScreenshot(manager, params, context);
     case "mouse-move":
       await manager.rpc("mouse_move", { x: needInt(params, "x"), y: needInt(params, "y") });
       return {};
@@ -412,7 +634,7 @@ async function doOp(manager, op, params) {
 /**
  * MCP entry point for the computer tool.
  */
-export async function runComputerOp(manager, { op, params = null }) {
+export async function runComputerOp(manager, { op, params = null }, context = {}) {
   if (typeof op !== "string" || !OPS_SET.has(op)) {
     throw new ToolError(`unknown op: '${op}'; allowed: ${COMPUTER_OPS.join(", ")}`);
   }
@@ -427,7 +649,7 @@ export async function runComputerOp(manager, { op, params = null }) {
   }
 
   const info = await manager.ensure();
-  const result = await doOp(manager, op, safeParams);
+  const result = await doOp(manager, op, safeParams, context);
   if (op === "screenshot") {
     return result;
   }

@@ -1,12 +1,24 @@
 # Personal Agent MCP 交接记录
 
-更新于 2026-12-25。**当前状态：第一阶段已写入本地分支工作区，独立授权库已初始化，完整测试 31/31 通过。Muse 已于 22:06 UTC 真正完成 OAuth 和工具调用，管理员控制器已在本机编译，待用户从桌面启动并批准 UAC。用户要求保留原 FRP。** 接手前先运行 `git status -sb` 和 `git diff --stat`。未跟踪文件也属于本次工作，不要用 reset 或 clean 清掉。当前记录以「最新状态」为准，历史问题仅供排障参考。
+更新于 2026-12-25。**当前状态：Node 版已接管 8765 并经原 FRP 对外提供服务；`McpLin Node Autostart` 在登录后延迟 30 秒以最高权限启动 Node，桌面控制器随之以管理员权限启动，不再弹 UAC。Muse 已完成 OAuth、工具调用、令牌刷新、控制器 ping 与截图验证。Gemini 截图兼容已实现并部署，等待用户在 Gemini 端实测接入。完整测试 37/37 通过。** 接手前先运行 `git status -sb` 和 `git diff --stat`。当前记录以「最新状态」为准，历史问题仅供排障参考。
 
-## 范围和现场
+> **固定规矩：今后每次修改本 MCP（代码、配置、启动方式、部署状态或待办变化），都必须同步更新本 `HANDOFF.md`，并与该次改动一起 commit。不得只改代码不更新交接记录。**
+
+## 最新状态：Gemini 截图兼容已部署，等待 Gemini 端实测
+
+- 分支仍为 `feature/google-owner-oauth`，未 push、未合并。此前 7 个本地提交已把 Google owner OAuth、管理员桌面控制器、启动脚本、测试、文档和 Node 整体管理员自启写入分支；最近的已提交基线为 `f2f7a3f`。本次 Gemini 截图兼容与本 HANDOFF 更新在同一个新提交中，提交哈希以 `git log -1 --oneline` 为准。
+- 当前生产服务是 Node 版，监听 `192.168.1.2:8765`，继续使用原 FRP/Nginx 入口。旧 Python 自启任务 `McpLin Autostart` 已删除；新任务 `McpLin Node Autostart` 为登录触发、延迟 30 秒、最高权限、最小化窗口运行 `Start-Muse-Desktop.bat`，失败重启 3 次/间隔 1 分钟。Node 整体以管理员权限运行，因此 shell、文件工具和桌面控制器均为管理员权限；开机登录后不再需要手动批准 UAC。
+- Muse 已通过全新 OAuth 连接实测：12 个工具可见，health、shell、computer ping 和截图可用；控制器版本 0.1.0、elevated=true、private-pipe。access token 超过 15 分钟后仍可调用，刷新轮换已实测。非 Gemini 客户端截图保持原行为，仍返回 2560x1440 PNG ImageContent。
+- Gemini 截图兼容已实现：HTTP 层把 `User-Agent` 经 `req.auth.extra` / authContext 传到 computer 工具，但不写审计日志。UA 去空白并小写后精确等于 `google` 时，控制器 PNG 会经 Windows PowerShell 5.1 + System.Drawing 缩放到最大宽度 1280（等比、不放大）并转 JPEG quality 70；不新增 npm 依赖。返回顺序为 text 坐标说明 + `EmbeddedResource`（`urn:agent-mcp:screenshot:<uuid>`、`image/jpeg`、base64 blob）。全屏说明包含缩放尺寸、原始屏幕尺寸和坐标倍数；region 说明包含原始区域、屏幕偏移及 `screenX/screenY` 换算公式。转换使用随机临时目录、30 秒超时并清理临时文件；转换失败会明确报错，绝不回退返回 Gemini 难以消费且可能超限的原 PNG。
+- 新增 `test/gemini-screenshot.test.mjs`，并在 Phase 3 集成测试中以精确 `User-Agent: Google` 验证 HTTP 到工具层的传递和 EmbeddedResource 返回。覆盖 UA 精确匹配、2560x1440 转 1280x720 JPEG、JPEG 魔数与大小、region 不放大与偏移公式、非 Google UA 原 PNG 不变、转换失败不回退。`npm test` 结果为 37/37 通过。
+- 本次部署已用分离脚本停掉旧 Node（确认其为本仓库 `src\index.mjs --verify-muse --trial-host=192.168.1.2 --admin-controller`）并运行 `McpLin Node Autostart`。2026-12-25 16:41 CST 重启成功，新 Node 监听 8765，healthz 正常，公网 OAuth discovery 返回 200，全程无 UAC；日志在 `%USERPROFILE%\McpLin-Gemini-Restart.log`。重启后 Muse computer ping 返回 pong，截图仍为 2560x1440 PNG。
+- 下一步由用户在 Gemini 端连接/重连同一 MCP URL 并实测：OAuth 授权、工具列表、health、computer screenshot 是否能看到缩放 JPEG，以及按坐标说明点击是否准确。Gemini 真实客户端尚未验证，不能把服务端测试等同于 Gemini 端已通。ChatGPT 端也尚未实测。
+
+## 范围和现场（历史背景，当前状态以上节为准）
 
 - Windows 开发目录 `D:\Coding\agent-mcp\src\agent-mcp-node`，分支 `feature/google-owner-oauth`，起点 `245e0858f7748090b6b95b983bfe6b7100a50b19`。用户要求改代码前先开分支，已完成。不要推送、合并或替换现有服务。
 - 最初授权第一阶段 Google 单账号、OAuth 动态注册、刷新令牌轮换、禁用远程固定令牌。后续用户明确要求更新控制器并给控制器管理员权限，其他服务权限不变。用户要求在本文件持续记录方案、进度、决策依据及待办。
-- 当前服务由外层 `D:\Coding\agent-mcp\run.bat` 和 `run.ps1` 启动 Python，端口 8765，FRP 转发到朋友的 Nginx。Python 源码在相邻的 `..\agent-mcp\src\agent_mcp`，有未提交的本地修改，尤其要看 owner.py、oauth.py 和 server.py 的实际文件。保留原启动任务和原文件。
+- 历史上服务曾由外层 `D:\Coding\agent-mcp\run.bat` 和 `run.ps1` 启动 Python；现在 8765 已由 Node 版接管，旧 Python 自启任务已删除，FRP 转发保持不变。Python 源码仍在相邻的 `..\agent-mcp\src\agent_mcp`，仅作历史/回退参考，不要误以为它仍是生产服务。
 - 外层 `..\..\config\owner.json` 是带 CurrentUser DPAPI 的 Google Web 凭据，`..\..\data\oauth.json` 存有绑定和注册。严禁打印、提交或上传其内容。核对时已确认指定邮箱、Google 回调、已有 sub 和绑定摘要相符，注册有 Google 和 Muse 各一条，访问和刷新令牌各零条。注册成功不代表发放过令牌。
 - Node v24.12.0，npm 11.6.2。当前环境终端不能解析 GitHub / npm 域名，使用 GitHub 连接器取回原始对象构建了完整仓库，8 次提交，git fsck 已通过。npm 离线缓存缺 23/34 个依赖。改动前 Python 80 项通过，Node 23 个模块语法通过，完整套件因缺 @modelcontextprotocol/node 无法加载。不要把这当成改动后的测试结果。
 
@@ -25,9 +37,9 @@
 - [x] 接入 HTTP、启动和配置。检查文件传输认证、错误日志、CORS 与固定令牌入口。
 - [x] 替换旧双模式测试，使用离线 Google 模拟和独立临时目录。验证错误账号、PKCE、Origin、重放、重启和注册兼容。更新文档和测试结果。
 
-## 最新检查点与下一步
+## 历史检查点（已被上方最新状态取代）
 
-当前改动未提交、未推送。`main` 仍在原提交。分支切换前保留所有未跟踪的新文件。未授权自动部署或更改代理。不要重新执行首次导入。
+以下为第一阶段完成时的检查点，仅供排障参考；其中“未提交”“待启用”“不要动 8765/计划任务”等说法均已被后续提交、Node 接管 8765 和管理员自启取代。不要重新执行首次导入。
 
 - 本机已执行一次 `node scripts/init-config.mjs --from-python ../../data/oauth.json`。随后 `node scripts/init-config.mjs --check` 返回 Pinned=true 和 clients=2。数据库 `data/owner.sqlite` 通过 integrity_check，2 个注册、0 个授权链、0 个令牌。原 Python 授权库导入前后哈希相同。Node 库与 Python 库不自动同步。初始化后若 Python 注册有变化，应重新评估切换时需要保留的注册。
 - `config/server.json` 和 `data/owner.sqlite` 均在 .gitignore 范围内，当前 Windows 账户可解密原配置。新机器仅靠拉取代码不能复现本地凭据。`require_pin=true` 防止缺失绑定时重新自动认领。旧版 secrets 中的静态模板只是上游历史文件，服务端不加载它们。不要切换回旧版双模式认证。
@@ -49,7 +61,7 @@ npm run test:auth
 npm test
 ```
 
-## 最新状态：管理员桌面入口已准备，尚未在用户桌面启用
+## 历史状态：管理员桌面入口准备阶段（已被整体管理员自启取代）
 
 - 保留现有工作分支，用户明确授权更新控制器并给管理员权限，FRP 不动。原 8765 进程没有被停止，原 Python、普通启动脚本、OAuth 数据库、旧控制器仓库、Nginx 与计划任务均未修改。本次不需要重绑 Muse。
 - 由用户在原 8765 终端按 Ctrl+C，普通双击 `Start-Muse-Desktop.bat`。只确认本项目 `computer-use\controller-admin.exe` 的 UAC，发布者可能显示未知。不要以管理员启动整个 Node。需同一 Windows 账户的普通会话和管理员令牌，不能换账户。每次启动都要本机批准。取消 UAC 后 Node 继续运行，桌面功能关闭。回退时停止新窗口，普通双击 `Start-Muse-8765.bat`。
@@ -58,7 +70,7 @@ npm test
 - `computer-use/private-main.c` 取代上游 TCP 入口，不启动 31002。单实例随机命名管道拒绝远端，生产版要求提权、用户 SID、相同会话、指定且仍存活的 node.exe 进程。断开或 Node 退出即终止。`src/tools/admin-controller.mjs` 由 `src/index.mjs` 的显式本机启动参数注入，在本机路由检查后仅一次请求 UAC，校验版本、PID、提权标志和 ping，拒绝回退 TCP。不要把此 exe 设置成普通 computer_controller 的 TCP 路径。
 - `npm test` 31/31 通过，包括模拟管道身份、拒绝非提权响应、错误帧及序列化调用。原生测试仅运行 asInvoker 且仅支持 ping 的构建，确认 ping、错误客户端 PID、断开、父进程退出。低完整性环境无法创建中完整性标签，测试构建仅用当前令牌默认安全描述符。正式版要求 requireAdministrator、uiAccess=false，已核对清单和校验值，已做 5 项临时本地 HTTP 预检。未在用户桌面提权、截图、模拟输入或实测正式版管道 ACL。待验证 UAC、Muse ping 和令牌刷新。
 
-## 之前状态：Muse V3 已连接
+## 历史状态：Muse V3 初次连接
 
 2026-12-25 22:06 UTC 的 Node 审计记录依次为 /register 201、/authorize 302、/oauth/google/callback 303、/oauth/review 200、/oauth/consent 200 approved、/oauth/continue 302 approved_return、/token 200、health 成功、computer 失败、shell 成功。后两项成功调用的认证方式为 oauth。SQLite 中有 1 条有效授权链。用户提供的 Muse 界面显示 12 个工具，computer controller is not configured。无需重新注册，无需再改 Nginx 或 FRP。15 分钟后的真实刷新暂未确认。
 
@@ -107,7 +119,9 @@ npm test
 
 ## 第一阶段之后再安排
 
-- Gemini 截图兼容。参考 Python 的 Google User-Agent 分支，实现 JPEG 缩放、EmbeddedResource 和坐标提示，保留 computer_screenshot 与 computer_use 旧接口。核对 shell 超时差异。
-- 用户确认控制器已启用后，再按授权范围实测中文、拖拽、剪贴板、窗口和截图。
-- 实际调用后检查工具日志是否只保留参数数量，避免命令、文本、路径或剪贴板内容落盘。工作目录独立，限制文件路径不能代替对 shell 的操作系统权限控制。
-- 本机 127.0.0.1:8766 隔离联调。核对代理的发现、注册、Google 回调、授权确认、令牌和 /transfer 路由。分别用 Muse、Gemini、ChatGPT 完成真实授权和刷新验证，再制定切换和回退方案。未经用户后续授权不要动 8765、Nginx、FRP 或计划任务。
+- [x] Gemini 截图兼容：已实现 Google User-Agent 精确判断、1280 宽 JPEG quality 70、EmbeddedResource、坐标说明、region 偏移换算和转换失败明确报错；已部署并重启。旧 `computer_screenshot` / `computer_use` 工具名别名未实现，如未来客户端需要再单独评估。
+- [ ] 用户在 Gemini 端实测 OAuth 接入、工具列表、health、截图可见性和坐标点击；之后再实测 ChatGPT 端。
+- [ ] 按授权范围实测中文输入、拖拽、剪贴板和窗口操作。控制器 ping 与截图已实测。
+- [ ] 实际调用后检查工具日志是否只保留参数数量，避免命令、文本、路径或剪贴板内容落盘。工作目录独立，限制文件路径不能代替对 shell 的操作系统权限控制；当前 Node 整体管理员运行，权限范围需在后续权限分级时收紧。
+- [ ] 权限与操作确认层尚未实现：目前所有获准客户端共享管理员 shell、文件和桌面能力，没有按 Muse/Gemini/ChatGPT 分 scope，也没有危险操作二次确认。
+- [ ] UI Automation、Playwright 浏览器和专用系统状态监控工具尚未实现；当前桌面控制以截图/键鼠/窗口操作为主，系统状态只有 health。

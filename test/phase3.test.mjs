@@ -134,12 +134,13 @@ async function startTestServer(rootDir, workDir, { allowPrivateWeb = false, cont
 
   const bearerToken = (await tokens(baseUrl)).access_token;
 
-  async function mcpRpc(method, params = {}, id = 1) {
+  async function mcpRpc(method, params = {}, id = 1, extraHeaders = {}) {
     const res = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
+        ...extraHeaders,
         Authorization: `Bearer ${bearerToken}`,
       },
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
@@ -154,7 +155,8 @@ async function startTestServer(rootDir, workDir, { allowPrivateWeb = false, cont
     baseUrl,
     bearerToken,
     mcpRpc,
-    callTool: (name, args) => mcpRpc("tools/call", { name, arguments: args }),
+    callTool: (name, args, headers) =>
+      mcpRpc("tools/call", { name, arguments: args }, 1, headers),
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -309,6 +311,26 @@ test("Phase 3 end-to-end: transfer (upload/download/Range/dual-auth), computer T
     assert.equal(shotRes.content[0].type, "image");
     assert.equal(shotRes.content[0].mimeType, "image/png");
     assert.equal(shotRes.content[0].data, TINY_PNG.toString("base64"));
+
+    // Gemini's exact User-Agent receives text + an embedded JPEG resource,
+    // because Gemini strips standard MCP image content.
+    const geminiShotRes = await env.callTool(
+      "computer",
+      { op: "screenshot" },
+      { "User-Agent": "Google" },
+    );
+    assert.ok(!geminiShotRes.isError, geminiShotRes.content[0]?.text);
+    assert.equal(geminiShotRes.content[0].type, "text");
+    assert.match(geminiShotRes.content[0].text, /scaled to 1x1 \(JPEG\)/);
+    assert.match(geminiShotRes.content[0].text, /Original screen is 1x1/);
+    assert.equal(geminiShotRes.content[1].type, "resource");
+    assert.match(
+      geminiShotRes.content[1].resource.uri,
+      /^urn:agent-mcp:screenshot:[0-9a-f-]{36}$/,
+    );
+    assert.equal(geminiShotRes.content[1].resource.mimeType, "image/jpeg");
+    const geminiJpeg = Buffer.from(geminiShotRes.content[1].resource.blob, "base64");
+    assert.deepEqual([...geminiJpeg.subarray(0, 3)], [0xff, 0xd8, 0xff]);
 
     // Invalid params rejected before RPC.
     const badMove = await env.callTool("computer", { op: "mouse-move", params: { x: "bad" } });

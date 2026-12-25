@@ -204,13 +204,18 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
           return;
         }
 
+        const userAgent =
+          typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "";
+
         // Attach AuthInfo so McpServer tool handlers receive verified auth context.
+        // User-Agent is used only for response-format compatibility and is not audited.
         req.auth = {
           token: verified.token,
           clientId: verified.clientId,
           scopes: verified.scopes,
           extra: {
             mode: verified.mode,
+            userAgent,
           },
         };
 
@@ -218,7 +223,7 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
         const mcpServer = createMcpServer({
           config,
           audit,
-          authContext: verified,
+          authContext: { ...verified, userAgent },
           transferStore,
           controllerManager: activeController,
         });
