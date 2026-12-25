@@ -19,6 +19,8 @@ temp/*
 
 # Optional local desktop controller binary
 computer-use/*.exe
+computer-use/upstream-*/
+computer-use/*.sha256
 
 # OS & editor artifacts
 .DS_Store

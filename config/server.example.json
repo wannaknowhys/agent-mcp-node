@@ -1,5 +1,7 @@
 {
-  "work_dir": ".",
+  "work_dir": "./workspace",
+  "owner_file": "./secrets/owner.json",
+  "require_pin": false,
   "host": "127.0.0.1",
   "port": 8766,
   "public_url": "https://mcp.example.com",

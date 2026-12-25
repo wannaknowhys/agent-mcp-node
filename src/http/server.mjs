@@ -1,10 +1,10 @@
-// Native node:http server hosting OAuth 2.0 endpoints, /transfer routes, and dual-track /mcp transport.
+// Native node:http server hosting OAuth 2.0 endpoints, /transfer routes, and owner-only /mcp transport.
 
 import http from "node:http";
+import { sameMachinePeer } from "./trial.mjs";
 import path from "node:path";
-import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import { handleOAuthRequest } from "../auth/oauth.mjs";
-import { createMcpServer, SERVER_NAME, SERVER_VERSION } from "../mcp/server.mjs";
+import { SERVER_NAME, SERVER_VERSION } from "../version.mjs";
 import { Workspace } from "../tools/workspace.mjs";
 import { TransferStore } from "../tools/transfer.mjs";
 import { ControllerManager } from "../tools/computer.mjs";
@@ -48,44 +48,10 @@ function isAllowedHost(req, allowedHosts) {
   return false;
 }
 
-function buildDefaultAllowedOrigins(config, authStore) {
-  const origins = new Set();
-  if (config.public_url) {
-    try {
-      origins.add(new URL(config.public_url).origin);
-    } catch {
-      // Validated earlier in loadConfig.
-    }
-  }
-  if (authStore?.clients) {
-    for (const client of authStore.clients.values()) {
-      for (const uri of client.redirect_uris || []) {
-        try {
-          origins.add(new URL(uri).origin);
-        } catch {
-          // Ignore malformed redirect URI.
-        }
-      }
-    }
-  }
-  return origins;
-}
-
-function isAllowedOrigin(req, config, defaultOrigins) {
+function isAllowedOrigin(req, config) {
   const origin = req.headers.origin;
-  if (!origin) return true; // Non-browser clients omit Origin.
-  if (!config.allowed_origins || config.allowed_origins.length === 0) {
-    try {
-      const parsed = new URL(origin);
-      const h = parsed.hostname.toLowerCase();
-      if (h === "localhost" || h === "127.0.0.1" || h === "::1") return true;
-      if (defaultOrigins.has(parsed.origin)) return true;
-    } catch {
-      return false;
-    }
-    return false;
-  }
-  return config.allowed_origins.includes("*") || config.allowed_origins.includes(origin);
+  if (origin === undefined) return true;
+  return origin === config.public_url || (config.allowed_origins ?? []).includes(origin);
 }
 
 function applyCorsHeaders(req, res) {
@@ -103,13 +69,6 @@ function applyCorsHeaders(req, res) {
     "Access-Control-Expose-Headers",
     "Mcp-Session-Id, WWW-Authenticate, X-File-Sha256, X-File-Size, Content-Range",
   );
-}
-
-function resolvePublicOrigin(req, config) {
-  if (config.public_url) return config.public_url;
-  const proto = req.headers["x-forwarded-proto"] || "http";
-  const host = req.headers.host || `${config.host}:${config.port}`;
-  return `${proto}://${host}`;
 }
 
 function extractBearerToken(req) {
@@ -135,7 +94,7 @@ function sendJson(res, statusCode, body, extraHeaders = {}) {
  */
 export function createHttpServer({ config, authStore, audit, controllerManager = undefined }) {
   const allowedHosts = buildAllowedHosts(config);
-  const defaultOrigins = buildDefaultAllowedOrigins(config, authStore);
+  if (!config.public_url || config.public_url !== authStore.issuer) throw new Error("Invalid OAuth issuer");
   const workspace = new Workspace(config.work_dir, config.allow_outside_root);
   const stagingRoot = path.join(config.dataDir, "transfer-staging");
   const transferStore = new TransferStore(workspace, stagingRoot, {
@@ -159,15 +118,30 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
 
   const server = http.createServer(async (req, res) => {
     try {
+      // Log before any peer, Host or Origin check. Never retain incoming URLs or headers.
+      const consent = req.url?.split("?", 1)[0] === "/oauth/consent";
+      const rejectAtEntry = (status, payload) => {
+        if (consent) audit.log({ event: "consent_rejected", port: config.port, status, reason: payload.error });
+        sendJson(res, status, payload);
+      };
+      if (consent) {
+        const method = ["POST", "GET", "OPTIONS"].includes(req.method) ? req.method : "other";
+        audit.log({ event: "consent_received", port: config.port, method });
+      }
+      // The trial accepts only local TCP peers, regardless of forwarding headers.
+      if (config.sameMachineOnly && !sameMachinePeer(req.socket.remoteAddress, config.host)) {
+        rejectAtEntry(403, { error: "local_peer_required" });
+        return;
+      }
       // 1. Host header validation (DNS rebinding protection).
       if (!isAllowedHost(req, allowedHosts)) {
-        sendJson(res, 421, { error: "invalid_host", message: "Host header is not allowed." });
+        rejectAtEntry(421, { error: "invalid_host", message: "Host header is not allowed." });
         return;
       }
 
       // 2. Origin validation & CORS preflight.
-      if (!isAllowedOrigin(req, config, defaultOrigins)) {
-        sendJson(res, 403, { error: "invalid_origin", message: "Origin header is not allowed." });
+      if (!isAllowedOrigin(req, config)) {
+        rejectAtEntry(403, { error: "invalid_origin", message: "Origin header is not allowed." });
         return;
       }
       applyCorsHeaders(req, res);
@@ -190,7 +164,7 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
         return;
       }
 
-      // 4. OAuth 2.0 discovery, authorization, token, and disabled DCR endpoints.
+      // 4. OAuth 2.0 discovery, authorization, token, and DCR endpoints.
       const handledOAuth = await handleOAuthRequest(req, res, url, { config, authStore, audit });
       if (handledOAuth) return;
 
@@ -208,7 +182,7 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
         const verified = rawToken ? authStore.verifyBearer(rawToken) : null;
 
         if (!verified) {
-          const origin = resolvePublicOrigin(req, config);
+          const origin = config.public_url;
           const resourceMetadataUrl = `${origin}/.well-known/oauth-protected-resource`;
           audit.log({
             event: "mcp_auth_failed",
@@ -221,7 +195,7 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
             401,
             {
               error: "unauthorized",
-              error_description: "Valid Bearer token or OAuth 2.0 access token required.",
+              error_description: "Google owner OAuth access token required.",
             },
             {
               "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}"`,
@@ -240,6 +214,7 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
           },
         };
 
+        const { createMcpServer, NodeStreamableHTTPServerTransport } = await import("../mcp/server.mjs");
         const mcpServer = createMcpServer({
           config,
           audit,
@@ -267,8 +242,7 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
       audit.log({
         event: "http_error",
         method: req.method,
-        path: req.url,
-        error: err?.message ?? String(err),
+        status: 500,
       });
       if (!res.headersSent) {
         sendJson(res, 500, { error: "internal_error", message: "Internal server error." });

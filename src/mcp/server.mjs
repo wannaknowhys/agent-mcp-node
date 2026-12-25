@@ -4,8 +4,9 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { registerAllTools } from "../tools/index.mjs";
 
-export const SERVER_NAME = "agent-mcp-node";
-export const SERVER_VERSION = "0.3.0";
+import { SERVER_NAME, SERVER_VERSION } from "../version.mjs";
+export { SERVER_NAME, SERVER_VERSION };
+export { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 
 /**
  * Register a tool with automatic timing and redacted JSONL audit logging.
@@ -32,7 +33,7 @@ export function registerAuditedTool(server, audit, { name, description, inputSch
           duration_ms: Date.now() - startedAt,
           client_id: clientId,
           auth_mode: authMode,
-          args: args ?? {},
+          argument_count: Object.keys(args ?? {}).length,
         });
         return result;
       } catch (err) {
@@ -43,8 +44,7 @@ export function registerAuditedTool(server, audit, { name, description, inputSch
           duration_ms: Date.now() - startedAt,
           client_id: clientId,
           auth_mode: authMode,
-          args: args ?? {},
-          error: err?.message ?? String(err),
+          argument_count: Object.keys(args ?? {}).length,
         });
         return {
           isError: true,
@@ -82,7 +82,7 @@ export function createMcpServer({
     },
   );
 
-  // Built-in diagnostic tool (verifies MCP transport + dual-track auth).
+  // Built-in diagnostic tool (verifies MCP transport + owner OAuth).
   registerAuditedTool(server, audit, {
     name: "health",
     description: "Check MCP server health, version, and active authentication mode.",
