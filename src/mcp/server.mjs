@@ -3,6 +3,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { registerAllTools } from "../tools/index.mjs";
+import { registerCollaboration, policy } from "../collab/tools.mjs";
 
 import { SERVER_NAME, SERVER_VERSION } from "../version.mjs";
 export { SERVER_NAME, SERVER_VERSION };
@@ -69,6 +70,7 @@ export function createMcpServer({
   authContext = null,
   transferStore = null,
   controllerManager = null,
+  board = null,
 }) {
   const server = new McpServer(
     {
@@ -79,6 +81,7 @@ export function createMcpServer({
       capabilities: {
         tools: {},
       },
+      ...(board ? { instructions: policy } : {}),
     },
   );
 
@@ -99,6 +102,7 @@ export function createMcpServer({
         node: process.version,
         platform: process.platform,
         stateless: config.stateless,
+        collaboration: board ? "agent-mcp-node" : false,
         auth_mode: authInfo?.extra?.mode ?? authContext?.mode ?? "unknown",
         client_id: authInfo?.clientId ?? authContext?.clientId ?? "unknown",
         timestamp: new Date().toISOString(),
@@ -126,5 +130,6 @@ export function createMcpServer({
     controllerManager,
   });
 
+  if (board) registerCollaboration(board,server,registerAuditedTool,audit,authContext);
   return server;
 }

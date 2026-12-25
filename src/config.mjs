@@ -164,6 +164,7 @@ export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
 
   return {
     rootDir: baseDir,
+    collaboration: fileCfg.collaboration === true && path.basename(baseDir) === "agent-mcp-node",
     configPath,
     secretsDir,
     dataDir,

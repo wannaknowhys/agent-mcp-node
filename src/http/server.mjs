@@ -1,6 +1,7 @@
 // Native node:http server hosting OAuth 2.0 endpoints, /transfer routes, and owner-only /mcp transport.
 
 import http from "node:http";
+import { Board } from "../collab/board.mjs";
 import { sameMachinePeer } from "./trial.mjs";
 import path from "node:path";
 import { handleOAuthRequest } from "../auth/oauth.mjs";
@@ -94,6 +95,8 @@ function sendJson(res, statusCode, body, extraHeaders = {}) {
  */
 export function createHttpServer({ config, authStore, audit, controllerManager = undefined }) {
   const allowedHosts = buildAllowedHosts(config);
+  // Shared across stateless transports, scoped to this HTTP server.
+  const board = config.collaboration === true ? new Board(config) : null;
   if (!config.public_url || config.public_url !== authStore.issuer) throw new Error("Invalid OAuth issuer");
   const workspace = new Workspace(config.work_dir, config.allow_outside_root);
   const stagingRoot = path.join(config.dataDir, "transfer-staging");
@@ -226,6 +229,7 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
           authContext: { ...verified, userAgent },
           transferStore,
           controllerManager: activeController,
+          board,
         });
         const transport = new NodeStreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
@@ -259,6 +263,7 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
 
   server.on("close", () => {
     transferStore.close();
+    board?.close();
   });
 
   return server;

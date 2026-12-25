@@ -1,5 +1,26 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25 最新交接 | Multi-Agent Collaboration
+
+**Muse、Gemini、ChatGPT 接手必读。用户只批准 agent-mcp-node。每个新项目必须先询问用户，未经逐项批准不得扩展范围、改项目根或借 shell 代为派单。** 不自动合并、推送、部署或重启。用户特批本次功能测试通过后本地合并和重启 8765，不是长期发布许可。任何本项目改动都要同步更新 HANDOFF.md 并一同提交。下方旧日志是历史背景。
+
+### 网页 AI 工作流程
+
+1. 单次查询、截图、普通非开发任务直接用 MCP。开发先读 collab_board，查看自己的 you 标识和重叠任务。默认每页 25 条，用 offset 翻页。请勿同时直接编辑生产目录。任务板按 OAuth client_id 派生身份区分，不能把 User-Agent 当作身份。不同网页共用同一 OAuth 客户端时视为同一领取人。
+2. collab_create(project="agent-mcp-node", title, requestId) 建任务，重试用原 requestId。collab_update(id,rev,action="claim") 原子领取，首次从已提交 HEAD 新建 ../.agent-mcp-tasks/<id>、分支 collab/<id>。只在响应的 directory 内改动。未提交改动、依赖、本机配置、密钥不会复制。独立测试库和端口，不使用生产 8765。每次更新带最新 rev，过期先查 collab_status(id)。
+3. 由当前网页 AI 自行判断。小改动调用 collab_route(id,rev,complexity="simple",reason) 后直接用 MCP。复杂跨模块修改、困难排错、多轮构建测试先查 collab_models，按返回的 id/efforts 和难度自行选模型、推理强度，传 collab_route(id,rev,complexity="complex",model,effort,reason,prompt)。可优先考虑高效编程模型 medium，复杂架构或高不确定性任务选更强模型 high 或更高。禁止假设固定型号或静默重试。三个网页 AI 共用本机 ChatGPT 额度，目录不保证账户有调用资格。没有另收 API Key。不要把私密材料放进任务或结果。
+4. running 时禁止人工或其他 AI 并发编辑该任务。用 collab_status 查看结果，必要时由领取人 collab_update(action="cancel")。30 分钟超时，进程最多同时执行 3 个任务。review 是等待检查，不表示测试通过。核对 git status、diff、未跟踪文件并测试。失败、停止或服务重启中断后先核查残留进程和部分改动，不自动重跑。任务目录保留，完成后不自动删除。未经用户同意不得自行集成。
+5. collab_update 的 progress、handoff、complete 需要 note，交接说明已做事项、待办和测试；handoff 可选 target（对方的 you），不填则开放认领。接手者重新 claim 原目录。结果、最近 20 条事件及说明在板上共享；不会主动唤醒另一个网页。原 read/write/shell 仍有全盘权限，协作锁只约束新接口，不能隔离旧工具。其他网页须刷新工具列表才能发现 6 个 collab_* 工具。
+
+### 实现及运维
+
+- T3 Code 源码参考 pingdotgg/t3code @ 5a2a89d296ce9ed8266a592267574938a593a042 的 apps/server/src/mcp/WorktreeMcpService.ts、mcp/delegatedTaskModes.ts、provider/codexModelCatalog.ts。借鉴任务隔离、权限上限和模型发现，未安装 T3 或引入其依赖。
+- src/collab/{board,catalog,routing,runner,tools}.mjs。独立 SQLite data/collaboration/board.sqlite，每个生产服务一个实例。禁止另一实例同时打开同一板。config/server.json 的 collaboration=true 启用，默认关闭。预检不打开生产板。登录用户的 npm 全局 Codex CLI 0.180.0，app-server stdio model/list，exec --ephemeral --ignore-user-config、workspace-write、禁用审批提升、限制网络。Windows elevated 是沙箱实现方式。不要启用全盘写模式。任务输入通过 stdin 发送；任务标题、说明和最终回复会保存到本机共享板。
+- 新功能开发基线 d7d35e7。原服务分支 feature/google-owner-oauth，开发分支 feature/multi-agent-collaboration。回退优先把 collaboration 设为 false 并按原计划任务重启；必要时从保留的基线回退代码，不删用户数据、任务库或工作目录。不开第二个生产实例，不改 FRP、Nginx 和 OAuth。
+- 实测：此前 ChatGPT 网页已通过 OAuth/health/截图/桌面文件写入读取，Muse、Gemini 见旧记录。本次 npm test 共 53 项，50 通过、0 失败、3 个 native ping-only 构建用例跳过。新增测试覆盖双 OAuth 客户端、并发认领和委派、工作目录隔离、交接、取消、重启、模型参数校验。临时 Git 仓库的真实 CLI 已完成任务目录写入回读、主目录无相同文件、状态 review。未做越界写入。三家网页新工具端到端使用及重启状态需按实际复核，不能用模拟测试代替。
+
+## 旧版交接记录（截至 d7d35e7，以下“最新状态”属于旧版）
+
 更新于 2026-12-25。**当前状态：Node 版已接管 8765 并经原 FRP 对外提供服务；`McpLin Node Autostart` 在登录后延迟 30 秒以最高权限启动 Node，桌面控制器随之以管理员权限启动，不再弹 UAC。Muse 已完成 OAuth、工具调用、令牌刷新、控制器 ping 与截图验证。Gemini 截图兼容已实现并部署；用户首次在 Gemini 端实测授权时发现 consent 后跨源 303 不被跟随（第一次点击无反应、第二次 403），已把同源中转 handoff 推广到所有已注册客户端并重新部署，等待用户在 Gemini 端重新发起授权实测（旧页面不可复用）。** 接手前先运行 `git status -sb` 和 `git diff --stat`。当前记录以「最新状态」为准，历史问题仅供排障参考。
 
 > **固定规矩：今后每次修改本 MCP（代码、配置、启动方式、部署状态或待办变化），都必须同步更新本 `HANDOFF.md`，并与该次改动一起 commit。不得只改代码不更新交接记录。**

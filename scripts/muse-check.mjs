@@ -78,7 +78,8 @@ async function main() {
   const authStore = new AuthStore({ database: ":memory:", owner: {
     issuer: config.public_url, email: "fixture@example.test", clientId: "fixture.apps.googleusercontent.com",
   } });
-  const server = createHttpServer({ config, authStore, audit: { log() {} }, controllerManager: null });
+  // A temporary preflight must never open or recover the live collaboration board.
+  const server = createHttpServer({ config: { ...config, collaboration: false }, authStore, audit: { log() {} }, controllerManager: null });
   try {
     await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
     await checkMuse("http://127.0.0.1:" + server.address().port, config.public_url);

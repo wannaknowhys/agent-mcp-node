@@ -1,5 +1,6 @@
 {
   "work_dir": "./workspace",
+  "collaboration": false,
   "owner_file": "./secrets/owner.json",
   "require_pin": false,
   "host": "127.0.0.1",
