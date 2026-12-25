@@ -50,15 +50,6 @@ async function readFormBody(req) {
     chunks.push(chunk);
   }
   const raw = Buffer.concat(chunks).toString("utf8");
-  const contentType = String(req.headers["content-type"] || "").toLowerCase();
-  if (contentType.includes("application/json")) {
-    const obj = JSON.parse(raw || "{}");
-    const params = new URLSearchParams();
-    for (const [k, v] of Object.entries(obj)) {
-      if (v !== undefined && v !== null) params.set(k, String(v));
-    }
-    return params;
-  }
   return new URLSearchParams(raw);
 }
 
@@ -311,9 +302,27 @@ export async function handleOAuthRequest(req, res, url, { config, authStore, aud
       return true;
     }
 
-    const ok = await authStore.verifyAdminPassword(password);
+    const slot = authStore.reserveLoginSlot(ip);
+    if (!slot.allowed) {
+      // Restore CSRF token so a legitimately rate-limited user doesn't lose state unnecessarily.
+      audit.log({ event: "oauth_authorize_rate_limited", ip });
+      sendJson(
+        res,
+        429,
+        { error: "temporarily_unavailable", error_description: "Too many concurrent or failed login attempts. Try again later." },
+        { "Retry-After": String(Math.max(1, slot.retryAfterS)) },
+      );
+      return true;
+    }
+
+    let ok = false;
+    try {
+      ok = await authStore.verifyAdminPassword(password);
+    } finally {
+      slot.release(!ok);
+    }
+
     if (!ok) {
-      authStore.recordLoginFailure(ip);
       audit.log({ event: "oauth_authorize_failed", clientId: pending.clientId, ip });
       // Re-issue a fresh CSRF token so the user can retry without restarting the flow
       const nextCsrf = authStore.createPendingAuthorization(pending);
@@ -354,6 +363,19 @@ export async function handleOAuthRequest(req, res, url, { config, authStore, aud
 
   // POST /token
   if (req.method === "POST" && pathname === "/token") {
+    const ip = getClientIp(req, config);
+    const tokenLimit = authStore.checkTokenRateLimit(ip);
+    if (!tokenLimit.allowed) {
+      audit.log({ event: "oauth_token_rate_limited", ip });
+      sendJson(
+        res,
+        429,
+        { error: "temporarily_unavailable", error_description: "Too many token requests. Try again later." },
+        { "Retry-After": String(Math.max(1, tokenLimit.retryAfterS)) },
+      );
+      return true;
+    }
+
     let form;
     try {
       form = await readFormBody(req);

@@ -12,10 +12,11 @@ import { loadConfig } from "../src/config.mjs";
 import { sanitizeToolArgsForAudit } from "../src/audit.mjs";
 import { verifyPkceS256 } from "../src/auth/crypto.mjs";
 import { AuthStore } from "../src/auth/store.mjs";
-import { isPrivateIp, decompressBody } from "../src/tools/web.mjs";
+import { isPrivateIp, decompressBody, isBlockedPort, assertHtmlParseSize } from "../src/tools/web.mjs";
 import { Workspace, makeUnifiedDiff } from "../src/tools/workspace.mjs";
 import { editTool } from "../src/tools/files.mjs";
 import { applyPatch } from "../src/tools/patch.mjs";
+import { globTool } from "../src/tools/search.mjs";
 import { TransferStore } from "../src/tools/transfer.mjs";
 import { ControllerManager } from "../src/tools/computer.mjs";
 import { runInitConfig } from "../scripts/init-config.mjs";
@@ -230,5 +231,83 @@ test("ControllerManager handles spawn failure without crashing the process", asy
     await assert.rejects(() => mgr.ensure(), /could not start controller|did not answer|exited/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("OAuth reserveLoginSlot prevents parallel scrypt bypass and checkTokenRateLimit throttles /token", async () => {
+  const rootDir = makeTempDir("agent-mcp-p6-slot-");
+  try {
+    await runInitConfig([
+      "--root-dir",
+      rootDir,
+      "--non-interactive",
+      "--port",
+      "8766",
+      "--password",
+      "Phase6-Admin-Pass!",
+      "--client-name",
+      "Test",
+      "--redirect-uri",
+      "https://example.test/cb",
+    ]);
+    const cfg = loadConfig({ rootDir, argv: [], env: {} });
+    const store = new AuthStore({
+      authFile: cfg.authFile,
+      oauthClientsFile: cfg.oauthClientsFile,
+      oauthTokensFile: cfg.oauthTokensFile,
+    });
+
+    const ip = "203.0.113.55";
+    const s1 = store.reserveLoginSlot(ip);
+    assert.equal(s1.allowed, true);
+    // Concurrent second login from same IP is rejected immediately before scrypt.
+    const s2 = store.reserveLoginSlot(ip);
+    assert.equal(s2.allowed, false);
+    s1.release(true);
+    // After release, another slot is allowed until 5 failures accumulate.
+    const s3 = store.reserveLoginSlot(ip);
+    assert.equal(s3.allowed, true);
+    s3.release(false);
+
+    // /token per-IP rate limit triggers after 30 hits in 60s.
+    const now = Date.now();
+    for (let i = 0; i < 30; i += 1) {
+      assert.equal(store.checkTokenRateLimit(ip, now).allowed, true);
+    }
+    assert.equal(store.checkTokenRateLimit(ip, now).allowed, false);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("webfetch blocks restricted non-HTTP ports and oversized HTML parser inputs", () => {
+  assert.equal(isBlockedPort(22), true);
+  assert.equal(isBlockedPort(25), true);
+  assert.equal(isBlockedPort(3306), true);
+  assert.equal(isBlockedPort(6379), true);
+  assert.equal(isBlockedPort(27017), true);
+  assert.equal(isBlockedPort(80), false);
+  assert.equal(isBlockedPort(443), false);
+  assert.equal(isBlockedPort(8080), false);
+
+  assert.throws(
+    () => assertHtmlParseSize("<div>" + "a".repeat(2048) + "</div>", 1024),
+    /exceeds parser safety limit/,
+  );
+  assert.doesNotThrow(() => assertHtmlParseSize("<p>ok</p>", 1024));
+});
+
+test("globTool stops cleanly when maxEntries scan cap is reached", () => {
+  const workDir = makeTempDir("agent-mcp-p6-globcap-");
+  try {
+    for (let i = 0; i < 12; i += 1) {
+      fs.writeFileSync(path.join(workDir, `file_${i}.txt`), "x");
+    }
+    const ws = new Workspace(workDir, false);
+    const res = globTool(ws, { pattern: "*.txt" }, { maxEntries: 5 });
+    const text = res.content[0].text;
+    assert.match(text, /scan stopped after 5 entries/);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
   }
 });

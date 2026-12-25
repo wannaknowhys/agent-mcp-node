@@ -335,6 +335,24 @@ function requestPinned(urlObj, pinned, { method = "GET", headers = {}, body = nu
   });
 }
 
+const MAX_HTML_PARSE_BYTES = 2 * 1024 * 1024; // 2 MiB parser guardrail (mitigates nested-HTML DoS)
+
+// Standard non-HTTP sensitive ports blocked by browsers/Fetch spec (plus common DB/admin ports).
+const BLOCKED_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 445, 465, 512, 513, 514, 515, 526, 530, 531,
+  532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720,
+  1723, 2049, 3306, 3389, 3659, 4045, 5060, 5061, 5432, 6000, 6379, 6566, 6665,
+  6666, 6667, 6668, 6669, 6697, 10080, 11211, 27017,
+]);
+
+export function isBlockedPort(port) {
+  const num = Number(port);
+  if (!Number.isInteger(num) || num < 1 || num > 65535) return true;
+  return BLOCKED_PORTS.has(num);
+}
+
 /**
  * Fetch a URL with SSRF protection, DNS pinning, and redirect following.
  */
@@ -359,6 +377,10 @@ export async function safeFetch(
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new ToolError(`Unsupported URL scheme '${parsed.protocol}'; only http and https are allowed.`);
+    }
+    const effectivePort = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+    if (!allowPrivate && isBlockedPort(effectivePort)) {
+      throw new ToolError(`Blocked request to restricted port ${effectivePort}.`);
     }
 
     const pinned = await resolveAndVerifyHost(parsed.hostname, allowPrivate);
@@ -391,7 +413,17 @@ export async function safeFetch(
 // HTML extraction & webfetch
 // ---------------------------------------------------------------------------
 
+export function assertHtmlParseSize(rawText, maxBytes = MAX_HTML_PARSE_BYTES) {
+  const bytes = Buffer.byteLength(rawText || "", "utf8");
+  if (bytes > maxBytes) {
+    throw new ToolError(
+      `HTML response (${bytes} bytes) exceeds parser safety limit (${maxBytes} bytes); use format='html' to inspect raw source.`,
+    );
+  }
+}
+
 function extractPlainText(html) {
+  assertHtmlParseSize(html);
   const { document } = parseHTML(html || "<html><body></body></html>");
   for (const el of document.querySelectorAll("script, style, noscript, template, svg, title")) {
     el.remove();
@@ -482,6 +514,7 @@ export async function webfetchTool(
       ct === "application/xhtml+xml" ||
       ((ct === "" || ct === "text/plain") && rawText.trimStart().startsWith("<"))
     ) {
+      assertHtmlParseSize(rawText);
       const { document } = parseHTML(rawText);
       const parsed = await Defuddle(document, response.finalUrl, {
         markdown: true,

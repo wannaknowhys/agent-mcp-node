@@ -19,8 +19,12 @@ const REFRESH_TOKEN_TTL_S = 30 * 24 * 3600; // 30 days
 const RATE_WINDOW_MS = 5 * 60 * 1000;
 const RATE_MAX_FAILURES_PER_IP = 5;
 const RATE_MAX_FAILURES_GLOBAL = 20;
+const MAX_INFLIGHT_LOGIN_PER_IP = 1;
+const MAX_INFLIGHT_LOGIN_GLOBAL = 4;
 const AUTHORIZE_GET_WINDOW_MS = 60 * 1000;
 const AUTHORIZE_GET_MAX_PER_IP = 30;
+const TOKEN_RATE_WINDOW_MS = 60 * 1000;
+const TOKEN_RATE_MAX_PER_IP = 30;
 const MAX_PENDING_CSRF = 256;
 
 function readJsonStrict(filePath, label) {
@@ -60,10 +64,13 @@ export class AuthStore {
     this.pendingCsrf = new Map(); // csrfToken -> { clientId, redirectUri, state, codeChallenge, scope, expiresAt }
     this.authCodes = new Map(); // code -> { clientId, redirectUri, codeChallenge, scope, expiresAt }
 
-    // Sliding-window failed login timestamps
+    // Sliding-window failed login timestamps and inflight scrypt concurrency guards
     this.ipFailures = new Map();
     this.globalFailures = [];
+    this.inflightLoginGlobal = 0;
+    this.inflightLoginByIp = new Map();
     this.authorizeGetHits = new Map();
+    this.tokenHits = new Map();
 
     this._loadSecrets();
     this._loadPersistedTokens();
@@ -281,6 +288,70 @@ export class AuthStore {
     const list = (this.ipFailures.get(ip) || []).filter((ts) => ts > cutoff);
     list.push(now);
     this.ipFailures.set(ip, list);
+  }
+
+  /**
+   * Atomically reserve a login/scrypt slot before running password verification.
+   * Prevents parallel requests from bypassing sliding-window limits or saturating CPU.
+   */
+  reserveLoginSlot(ip) {
+    const base = this.checkRateLimit(ip);
+    if (!base.allowed) return base;
+
+    const ipInflight = this.inflightLoginByIp.get(ip) || 0;
+    const ipFailuresCount = (this.ipFailures.get(ip) || []).length;
+
+    if (
+      ipInflight >= MAX_INFLIGHT_LOGIN_PER_IP ||
+      this.inflightLoginGlobal >= MAX_INFLIGHT_LOGIN_GLOBAL ||
+      ipFailuresCount + ipInflight >= RATE_MAX_FAILURES_PER_IP ||
+      this.globalFailures.length + this.inflightLoginGlobal >= RATE_MAX_FAILURES_GLOBAL
+    ) {
+      return { allowed: false, retryAfterS: 1 };
+    }
+
+    this.inflightLoginGlobal += 1;
+    this.inflightLoginByIp.set(ip, ipInflight + 1);
+
+    let released = false;
+    return {
+      allowed: true,
+      retryAfterS: 0,
+      release: (failed = false) => {
+        if (released) return;
+        released = true;
+        this.inflightLoginGlobal = Math.max(0, this.inflightLoginGlobal - 1);
+        const cur = (this.inflightLoginByIp.get(ip) || 1) - 1;
+        if (cur <= 0) {
+          this.inflightLoginByIp.delete(ip);
+        } else {
+          this.inflightLoginByIp.set(ip, cur);
+        }
+        if (failed) {
+          this.recordLoginFailure(ip);
+        }
+      },
+    };
+  }
+
+  checkTokenRateLimit(ip, now = Date.now()) {
+    const cutoff = now - TOKEN_RATE_WINDOW_MS;
+    for (const [key, timestamps] of this.tokenHits.entries()) {
+      const kept = timestamps.filter((ts) => ts > cutoff);
+      if (kept.length === 0) {
+        this.tokenHits.delete(key);
+      } else {
+        this.tokenHits.set(key, kept);
+      }
+    }
+    const list = this.tokenHits.get(ip) || [];
+    if (list.length >= TOKEN_RATE_MAX_PER_IP) {
+      const retryAfterS = Math.ceil((list[0] + TOKEN_RATE_WINDOW_MS - now) / 1000);
+      return { allowed: false, retryAfterS: Math.max(1, retryAfterS) };
+    }
+    list.push(now);
+    this.tokenHits.set(ip, list);
+    return { allowed: true, retryAfterS: 0 };
   }
 
   async verifyAdminPassword(password) {

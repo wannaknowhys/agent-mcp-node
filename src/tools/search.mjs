@@ -12,6 +12,7 @@ const TIMEOUT_MS = 30_000;
 const MAX_BRACE_EXPANSIONS = 64;
 const MAX_GREP_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_GREP_LINE_CHARS = 500;
+const MAX_GLOB_ENTRIES = 50_000;
 const IS_WIN = process.platform === "win32";
 
 export const IGNORED_DIRS = new Set([
@@ -179,7 +180,11 @@ function isHiddenName(name) {
 /**
  * Find files matching a glob pattern, sorted newest-first by mtime.
  */
-export function globTool(workspace, { pattern, path: rawPath, hidden = false, limit }) {
+export function globTool(
+  workspace,
+  { pattern, path: rawPath, hidden = false, limit },
+  { maxEntries = MAX_GLOB_ENTRIES } = {},
+) {
   if (typeof pattern !== "string" || pattern.trim() === "") {
     throw new ToolError("pattern must be a non-empty string.");
   }
@@ -207,9 +212,11 @@ export function globTool(workspace, { pattern, path: rawPath, hidden = false, li
   const deadline = Date.now() + TIMEOUT_MS;
   const matches = [];
   let timedOut = false;
+  let scanCapped = false;
+  let visited = 0;
 
   const stack = [{ dir: searchRoot, rel: "" }];
-  while (stack.length > 0) {
+  while (stack.length > 0 && !scanCapped) {
     if (Date.now() > deadline) {
       timedOut = true;
       break;
@@ -223,6 +230,11 @@ export function globTool(workspace, { pattern, path: rawPath, hidden = false, li
     }
 
     for (const entry of entries) {
+      visited += 1;
+      if (visited > maxEntries) {
+        scanCapped = true;
+        break;
+      }
       if (!hidden && isHiddenName(entry.name)) continue;
       if (entry.isSymbolicLink()) continue;
 
@@ -250,7 +262,11 @@ export function globTool(workspace, { pattern, path: rawPath, hidden = false, li
   }
 
   if (matches.length === 0) {
-    const suffix = timedOut ? " (search timed out)" : "";
+    const suffix = timedOut
+      ? " (search timed out)"
+      : scanCapped
+        ? ` (scan stopped after ${maxEntries} entries)`
+        : "";
     return {
       content: [
         {
@@ -272,9 +288,11 @@ export function globTool(workspace, { pattern, path: rawPath, hidden = false, li
     ...shown.map((m) => m.display),
   ];
   if (matches.length > cap) {
-    lines.push(`... [limited to ${cap}; ${matches.length}${timedOut ? "+" : ""} matches]`);
+    lines.push(`... [limited to ${cap}; ${matches.length}${timedOut || scanCapped ? "+" : ""} matches]`);
   } else if (timedOut) {
     lines.push("... [search timed out before completing]");
+  } else if (scanCapped) {
+    lines.push(`... [scan stopped after ${maxEntries} entries; narrow 'path' or 'pattern']`);
   }
 
   return { content: [{ type: "text", text: lines.join("\n") }] };

@@ -6,7 +6,7 @@ import { sanitizeToolArgsForAudit } from "../audit.mjs";
 import { registerAllTools } from "../tools/index.mjs";
 
 export const SERVER_NAME = "agent-mcp-node";
-export const SERVER_VERSION = "0.3.1";
+export const SERVER_VERSION = "0.3.2";
 
 /**
  * Register a tool with automatic timing and redacted JSONL audit logging.

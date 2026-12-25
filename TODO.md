@@ -55,3 +55,5 @@
 - [x] Harden OAuth surface: cap `pendingCsrf` size (256), rate-limit `GET /authorize`, enforce RFC 7636 PKCE charset in `verifyPkceS256`, and accept case-insensitive `Basic` auth scheme
 - [x] Validate all numeric config fields in `src/config.mjs` (prevent `NaN` fail-open), use `StringDecoder` in `runRipgrep` (`src/tools/search.mjs`), and check Node >= 22 in `run.ps1`
 - [x] Sync `docs/DESIGN.md` (host-shell trust boundary, Phase 5/6 decisions, aligned `WWW-Authenticate` metadata URL) and add `test/phase6.test.mjs`
+- [x] Reserve OAuth `/authorize` login/scrypt concurrency slots before hashing, rate-limit `/token`, and drop unauthenticated `application/json` parsing in `readFormBody`
+- [x] Add `webfetch` HTML parser size cap (2 MiB, mitigates `domutils` nested-HTML DoS), restricted non-HTTP port blocklist, and `glob` scan entry cap (50,000 entries)
