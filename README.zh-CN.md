@@ -34,4 +34,15 @@
    npm test
    ```
 
+## 桌面控制（可选，仅 Windows）
+
+`computer` 工具依赖独立的原生 Windows 控制器（`controller.exe`），该二进制不随本仓库分发。
+
+1. 前往 [win-computer-use Releases（latest）](https://github.com/wannaknowhys/win-computer-use/releases/latest) 下载最新版本（直链）：
+   - [controller.exe](https://github.com/wannaknowhys/win-computer-use/releases/latest/download/controller.exe)
+   - [SHA256SUMS.txt](https://github.com/wannaknowhys/win-computer-use/releases/latest/download/SHA256SUMS.txt)
+2. 将其放置到 `agent-mcp-node` 目录下的 `computer-use/controller.exe`。当 `computer_controller` 留空时，Windows 下会自动发现该路径并在调用 `computer` 工具时按需拉起。
+   - 如需指定其他路径，可在 `config/server.json` 中设置 `computer_controller`（或使用 `--computer-controller` / 环境变量 `COMPUTER_CONTROLLER`）。
+3. 注意：`controller.exe` 内嵌 `requireAdministrator` 清单；若希望按需拉起时不弹出 UAC 确认框，请通过 `run_uac.bat` 以管理员身份启动服务端。
+
 架构与安全设计见 [docs/DESIGN.md](docs/DESIGN.md)，分阶段进度见 [TODO.md](TODO.md)。
