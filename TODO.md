@@ -10,10 +10,10 @@
 - [x] Verify with automated tests (`npm test`) and isolated port `8766` checks
 
 ## Phase 2: Core Development Tools
-- [ ] `read`, `write`, `edit`, `patch` (with `work_dir` / `allow_outside_root` enforcement)
-- [ ] `glob`, `grep` (with ignore rules)
-- [ ] `shell` (sync timeout with process-tree termination + background PID/log mode)
-- [ ] Regression testing against existing MCP clients on test port
+- [x] `read`, `write`, `edit`, `patch` (with `work_dir` / `allow_outside_root` enforcement, encoding/BOM/newline preservation, and atomic writes)
+- [x] `glob`, `grep` (with brace expansion, mtime sorting, ripgrep + pure-JS fallback, and ignore rules)
+- [x] `shell` (sync timeout with process-tree termination + background PID/log mode)
+- [x] Automated end-to-end MCP regression tests (`test/phase2.test.mjs`)
 
 ## Phase 3: Transfer, Desktop Control & Web Tools
 - [ ] `transfer_issue` + streamed `GET`/`POST /transfer/:tid/:fid` (temporary bearer, Range resume, SHA-256 staging & atomic commit, verified with `transfer_test.py`)

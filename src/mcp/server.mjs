@@ -2,9 +2,10 @@
 
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { registerCoreTools } from "../tools/index.mjs";
 
 export const SERVER_NAME = "agent-mcp-node";
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = "0.2.0";
 
 /**
  * Register a tool with automatic timing and redacted JSONL audit logging.
@@ -75,7 +76,7 @@ export function createMcpServer({ config, audit, authContext = null }) {
     },
   );
 
-  // Phase 1 built-in diagnostic tool (verifies MCP transport + dual-track auth).
+  // Built-in diagnostic tool (verifies MCP transport + dual-track auth).
   registerAuditedTool(server, audit, {
     name: "health",
     description: "Check MCP server health, version, and active authentication mode.",
@@ -109,6 +110,9 @@ export function createMcpServer({ config, audit, authContext = null }) {
       };
     },
   });
+
+  // Phase 2 core development tools.
+  registerCoreTools(server, registerAuditedTool, { config, audit, authContext });
 
   return server;
 }
