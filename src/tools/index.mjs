@@ -1,14 +1,28 @@
-// Core development tools registration (Phase 2: read, write, edit, patch, glob, grep, shell).
+// Tool registration for all Phase 2 + Phase 3 MCP tools (11 tools total + health).
 
 import { z } from "zod";
 import { Workspace } from "./workspace.mjs";
 import { editTool, patchTool, readTool, writeTool } from "./files.mjs";
 import { globTool, grepTool } from "./search.mjs";
 import { ShellRunner } from "./shell.mjs";
+import { COMPUTER_OPS, runComputerOp } from "./computer.mjs";
+import { webfetchTool, websearchTool } from "./web.mjs";
 
-export function registerCoreTools(server, registerAuditedTool, { config, audit, authContext = null }) {
+const TransferFileSpecSchema = z.object({
+  path: z.string().describe("Target file path inside workspace."),
+  size: z.number().int().min(0).optional().describe("File size in bytes (required for upload)."),
+  sha256: z.string().optional().describe("Lowercase 64-hex SHA-256 digest (required for upload)."),
+});
+
+export function registerAllTools(
+  server,
+  registerAuditedTool,
+  { config, audit, authContext = null, transferStore = null, controllerManager = null },
+) {
   const workspace = new Workspace(config.work_dir, config.allow_outside_root);
   const shellRunner = new ShellRunner(workspace);
+
+  // --- Phase 2: Core Development Tools ---
 
   registerAuditedTool(server, audit, {
     name: "read",
@@ -108,5 +122,77 @@ export function registerCoreTools(server, registerAuditedTool, { config, audit, 
     },
     authContext,
     handler: async (args) => shellRunner.run(args),
+  });
+
+  // --- Phase 3: Transfer, Desktop Control & Web Tools ---
+
+  registerAuditedTool(server, audit, {
+    name: "transfer_issue",
+    description:
+      "Issue a short-lived bearer grant for streamed binary upload/download on /transfer/<id>/<file_id>.",
+    inputSchema: {
+      op: z.enum(["download", "upload"]).describe("Transfer direction."),
+      files: z.array(TransferFileSpecSchema).min(1).describe("Manifest of files to transfer."),
+    },
+    authContext,
+    handler: async (args) => {
+      if (!transferStore) {
+        throw new Error("Transfer store is not initialized.");
+      }
+      const grant = await transferStore.issue(args.op, args.files);
+      return { content: [{ type: "text", text: JSON.stringify(grant) }] };
+    },
+  });
+
+  registerAuditedTool(server, audit, {
+    name: "computer",
+    description:
+      "Drive the interactive Windows desktop through the local controller. screenshot returns image content; other ops return JSON.",
+    inputSchema: {
+      op: z.enum(COMPUTER_OPS).describe("Desktop controller operation."),
+      params: z
+        .record(z.string(), z.any())
+        .nullable()
+        .optional()
+        .describe("Operation-specific arguments object; omit or null when not needed."),
+    },
+    authContext,
+    handler: async (args) => runComputerOp(controllerManager, args),
+  });
+
+  registerAuditedTool(server, audit, {
+    name: "webfetch",
+    description:
+      "Fetch a URL as clean Markdown (Defuddle extraction + PDF/image pass-through), plain text, or raw HTML with SSRF protection.",
+    inputSchema: {
+      url: z.string().describe("HTTP or HTTPS URL to fetch."),
+      format: z
+        .enum(["markdown", "text", "html"])
+        .optional()
+        .describe("Output format (default 'markdown')."),
+      timeout: z.number().min(1).max(120).optional().describe("Timeout in seconds (default 30)."),
+      offset: z.number().int().min(0).optional().describe("Character offset for paginated markdown (default 0)."),
+    },
+    authContext,
+    handler: async (args) =>
+      webfetchTool(args, { allowPrivate: Boolean(config.allow_private_web) }),
+  });
+
+  registerAuditedTool(server, audit, {
+    name: "websearch",
+    description:
+      "Search the web through DuckDuckGo and return ranked title, URL, and snippet results (no API key needed).",
+    inputSchema: {
+      query: z.string().describe("Search query string."),
+      max_results: z.number().int().min(1).max(15).optional().describe("Maximum results to return (default 8)."),
+      recency: z
+        .enum(["day", "week", "month", "year"])
+        .nullable()
+        .optional()
+        .describe("Optional time filter."),
+      news: z.boolean().optional().describe("Bias search toward recent news articles (default false)."),
+    },
+    authContext,
+    handler: async (args) => websearchTool(args),
   });
 }

@@ -16,10 +16,11 @@
 - [x] Automated end-to-end MCP regression tests (`test/phase2.test.mjs`)
 
 ## Phase 3: Transfer, Desktop Control & Web Tools
-- [ ] `transfer_issue` + streamed `GET`/`POST /transfer/:tid/:fid` (temporary bearer, Range resume, SHA-256 staging & atomic commit, verified with `transfer_test.py`)
-- [ ] `computer` tool over native `node:net` TCP JSON-RPC to local controller
-- [ ] `webfetch` (SSRF + DNS pinning + `defuddle` Markdown extraction + PDF/image pass-through; test across major sites)
-- [ ] `websearch` (DuckDuckGo compatibility)
+- [x] `transfer_issue` + streamed `GET`/`POST /transfer/:tid/:fid` (temporary bearer + MCP bearer dual-pass, Range resume, SHA-256 staging & atomic commit)
+- [x] `computer` tool over native `node:net` TCP JSON-RPC to local controller
+- [x] `webfetch` (SSRF + DNS pinning + `defuddle` Markdown extraction + PDF/image pass-through + multi-site real-world verification)
+- [x] `websearch` (DuckDuckGo HTML/Lite compatibility, zero extra dependencies)
+- [x] Automated end-to-end regression tests (`test/phase3.test.mjs`)
 
 ## Phase 4: Production Cutover
 - [ ] Full 11-tool regression pass across both static Bearer and OAuth 2.0 clients

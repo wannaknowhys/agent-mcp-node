@@ -1,0 +1,572 @@
+// Web tools: webfetch (SSRF + DNS-pinned fetch + Defuddle Markdown extraction) and websearch (DuckDuckGo).
+
+import dns from "node:dns";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import zlib from "node:zlib";
+import { parseHTML } from "linkedom";
+import { Defuddle } from "defuddle/node";
+import { ToolError } from "./workspace.mjs";
+
+const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_REDIRECTS = 10;
+const MARKDOWN_PAGE_CHARS = 30_000;
+const MAX_RAW_OUTPUT_CHARS = 200_000;
+
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const ACCEPT_MARKDOWN =
+  "text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.8, */*;q=0.5";
+const ACCEPT_HTML =
+  "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8";
+
+const TIMELIMIT_MAP = Object.freeze({
+  day: "d",
+  week: "w",
+  month: "m",
+  year: "y",
+});
+
+// ---------------------------------------------------------------------------
+// SSRF & DNS-pinning helpers
+// ---------------------------------------------------------------------------
+
+function ipv4ToInt(ip) {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+export function isPrivateIp(ip) {
+  if (!ip) return true;
+  const lower = ip.toLowerCase().trim();
+
+  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
+  if (lower.startsWith("::ffff:")) {
+    return isPrivateIp(lower.slice(7));
+  }
+
+  const version = net.isIP(lower);
+  if (version === 4) {
+    const n = ipv4ToInt(lower);
+    if (n === null) return true;
+    const first = (n >>> 24) & 0xff;
+    const second = (n >>> 16) & 0xff;
+    if (first === 0) return true; // 0.0.0.0/8
+    if (first === 10) return true; // 10.0.0.0/8
+    if (first === 127) return true; // 127.0.0.0/8
+    if (first === 169 && second === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+    if (first === 172 && second >= 16 && second <= 31) return true; // 172.16.0.0/12
+    if (first === 192 && second === 168) return true; // 192.168.0.0/16
+    if (first === 100 && second >= 64 && second <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (first >= 224) return true; // multicast / reserved
+    return false;
+  }
+
+  if (version === 6) {
+    if (lower === "::" || lower === "::1") return true;
+    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA fc00::/7
+    if (lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) {
+      return true; // link-local fe80::/10
+    }
+    if (lower.startsWith("ff")) return true; // multicast
+    return false;
+  }
+
+  return true;
+}
+
+async function resolveAndVerifyHost(hostname, allowPrivate) {
+  const cleanHost = hostname.replace(/^\[|\]$/g, "");
+  if (net.isIP(cleanHost)) {
+    if (!allowPrivate && isPrivateIp(cleanHost)) {
+      throw new ToolError(`Blocked request to private or loopback IP: ${cleanHost}`);
+    }
+    return { address: cleanHost, family: net.isIP(cleanHost) };
+  }
+
+  let records;
+  try {
+    records = await dns.promises.lookup(cleanHost, { all: true });
+  } catch (err) {
+    throw new ToolError(`DNS lookup failed for '${cleanHost}': ${err.message}`);
+  }
+  if (!records || records.length === 0) {
+    throw new ToolError(`No DNS records found for '${cleanHost}'.`);
+  }
+
+  if (!allowPrivate) {
+    for (const rec of records) {
+      if (isPrivateIp(rec.address)) {
+        throw new ToolError(
+          `Blocked request to '${cleanHost}' (resolves to private/loopback IP ${rec.address}).`,
+        );
+      }
+    }
+  }
+  return records[0];
+}
+
+function decompressBody(buf, encoding) {
+  if (!encoding) return buf;
+  const enc = encoding.toLowerCase().trim();
+  try {
+    if (enc === "gzip" || enc === "x-gzip") return zlib.gunzipSync(buf);
+    if (enc === "deflate") return zlib.inflateSync(buf);
+    if (enc === "br") return zlib.brotliDecompressSync(buf);
+  } catch {
+    // Return raw buffer if decompression fails.
+  }
+  return buf;
+}
+
+function parseContentType(header) {
+  if (!header) return { contentType: "", charset: "utf-8" };
+  const parts = String(header).split(";").map((s) => s.trim());
+  const contentType = (parts[0] || "").toLowerCase();
+  let charset = "utf-8";
+  for (const part of parts.slice(1)) {
+    const match = part.match(/^charset=(?:"([^"]+)"|([^\s;]+))$/i);
+    if (match) {
+      charset = (match[1] || match[2]).trim().toLowerCase();
+      break;
+    }
+  }
+  return { contentType, charset };
+}
+
+function decodeHtmlBuffer(buf, charset) {
+  try {
+    return new TextDecoder(charset || "utf-8", { fatal: false }).decode(buf);
+  } catch {
+    return new TextDecoder("utf-8", { fatal: false }).decode(buf);
+  }
+}
+
+/**
+ * Perform a single HTTP/HTTPS request pinned to a verified IP address.
+ */
+function requestPinned(urlObj, pinned, { method = "GET", headers = {}, body = null, timeoutMs = 30_000 }) {
+  const isHttps = urlObj.protocol === "https:";
+  const lib = isHttps ? https : http;
+
+  return new Promise((resolve, reject) => {
+    const reqHeaders = {
+      "User-Agent": USER_AGENT,
+      "Accept-Encoding": "gzip, deflate, br",
+      ...headers,
+    };
+    if (body !== null && !reqHeaders["Content-Length"]) {
+      reqHeaders["Content-Length"] = Buffer.byteLength(body);
+    }
+
+    const req = lib.request(
+      {
+        protocol: urlObj.protocol,
+        hostname: urlObj.hostname,
+        port: urlObj.port || (isHttps ? 443 : 80),
+        path: `${urlObj.pathname}${urlObj.search}`,
+        method,
+        headers: reqHeaders,
+        servername: isHttps && !net.isIP(urlObj.hostname) ? urlObj.hostname : undefined,
+        lookup: (_host, opts, cb) => {
+          if (opts && opts.all) {
+            cb(null, [{ address: pinned.address, family: pinned.family }]);
+          } else {
+            cb(null, pinned.address, pinned.family);
+          }
+        },
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        let truncated = false;
+
+        res.on("data", (chunk) => {
+          if (total + chunk.length > MAX_DOWNLOAD_BYTES) {
+            const allow = MAX_DOWNLOAD_BYTES - total;
+            if (allow > 0) chunks.push(chunk.subarray(0, allow));
+            total = MAX_DOWNLOAD_BYTES;
+            truncated = true;
+            res.destroy();
+            return;
+          }
+          chunks.push(chunk);
+          total += chunk.length;
+        });
+
+        const done = () => {
+          const raw = Buffer.concat(chunks);
+          const decoded = decompressBody(raw, res.headers["content-encoding"]);
+          const { contentType, charset } = parseContentType(res.headers["content-type"]);
+          resolve({
+            status: res.statusCode || 0,
+            headers: res.headers,
+            body: decoded,
+            contentType,
+            charset,
+            truncated,
+          });
+        };
+
+        res.on("end", done);
+        res.on("close", () => {
+          if (truncated) done();
+        });
+        res.on("error", reject);
+      },
+    );
+
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new ToolError(`Request timed out after ${Math.round(timeoutMs / 1000)}s`));
+    });
+    req.on("error", (err) => {
+      reject(err instanceof ToolError ? err : new ToolError(`Fetch failed: ${err.message}`));
+    });
+
+    if (body !== null) {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
+/**
+ * Fetch a URL with SSRF protection, DNS pinning, and redirect following.
+ */
+export async function safeFetch(
+  rawUrl,
+  { method = "GET", headers = {}, body = null, timeoutMs = 30_000, allowPrivate = false } = {},
+) {
+  let currentUrl = rawUrl.trim();
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(currentUrl)) {
+    currentUrl = `https://${currentUrl}`;
+  }
+
+  let currentMethod = method;
+  let currentBody = body;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    let parsed;
+    try {
+      parsed = new URL(currentUrl);
+    } catch {
+      throw new ToolError(`Invalid URL: ${currentUrl}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new ToolError(`Unsupported URL scheme '${parsed.protocol}'; only http and https are allowed.`);
+    }
+
+    const pinned = await resolveAndVerifyHost(parsed.hostname, allowPrivate);
+    const response = await requestPinned(parsed, pinned, {
+      method: currentMethod,
+      headers,
+      body: currentBody,
+      timeoutMs,
+    });
+
+    if ([301, 302, 303, 307, 308].includes(response.status) && response.headers.location) {
+      if (hop === MAX_REDIRECTS) {
+        throw new ToolError(`Too many redirects (>${MAX_REDIRECTS}).`);
+      }
+      currentUrl = new URL(response.headers.location, parsed).href;
+      if (response.status === 303 || ((response.status === 301 || response.status === 302) && currentMethod === "POST")) {
+        currentMethod = "GET";
+        currentBody = null;
+      }
+      continue;
+    }
+
+    return { ...response, finalUrl: parsed.href };
+  }
+
+  throw new ToolError("Redirect loop exceeded.");
+}
+
+// ---------------------------------------------------------------------------
+// HTML extraction & webfetch
+// ---------------------------------------------------------------------------
+
+function extractPlainText(html) {
+  const { document } = parseHTML(html || "<html><body></body></html>");
+  for (const el of document.querySelectorAll("script, style, noscript, template, svg, title")) {
+    el.remove();
+  }
+  const text = (document.body?.textContent ?? document.documentElement?.textContent ?? "")
+    .replace(/[ \t\f\v]+/g, " ")
+    .replace(/ *\n */g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return text;
+}
+
+function paginateText(text, offset, pageSize = MARKDOWN_PAGE_CHARS) {
+  if (offset > 0 && offset >= text.length) {
+    return `(offset ${offset} is past the end of content, which has ${text.length} chars)`;
+  }
+  const slice = text.slice(offset, offset + pageSize);
+  const nextOffset = offset + slice.length;
+  if (nextOffset < text.length) {
+    const remaining = text.length - nextOffset;
+    return `${slice}\n\n... [${remaining} more chars; continue with offset=${nextOffset}]`;
+  }
+  return slice;
+}
+
+export async function webfetchTool(
+  { url, format = "markdown", timeout = 30, offset = 0 },
+  { allowPrivate = false } = {},
+) {
+  if (!["markdown", "text", "html"].includes(format)) {
+    throw new ToolError("format must be one of: markdown, text, html");
+  }
+  if (typeof url !== "string" || !url.trim()) {
+    throw new ToolError("url must not be empty");
+  }
+  const startOffset = Math.max(0, Math.trunc(Number(offset ?? 0)));
+  const timeoutMs = Math.max(1000, Math.min(120_000, Number(timeout ?? 30) * 1000));
+
+  const accept = format === "markdown" ? ACCEPT_MARKDOWN : ACCEPT_HTML;
+  const response = await safeFetch(url, {
+    headers: { Accept: accept },
+    timeoutMs,
+    allowPrivate,
+  });
+
+  if (response.status >= 400) {
+    throw new ToolError(`HTTP ${response.status} fetching ${response.finalUrl}`);
+  }
+
+  const ct = response.contentType;
+  const isPdf = ct === "application/pdf" || response.body.subarray(0, 5).toString("ascii") === "%PDF-";
+  const isImage = ct.startsWith("image/");
+
+  if (format === "markdown") {
+    if (isPdf) {
+      return {
+        content: [
+          {
+            type: "resource",
+            resource: {
+              uri: response.finalUrl,
+              mimeType: "application/pdf",
+              blob: response.body.toString("base64"),
+            },
+          },
+        ],
+      };
+    }
+    if (isImage) {
+      return {
+        content: [
+          {
+            type: "image",
+            data: response.body.toString("base64"),
+            mimeType: ct,
+          },
+        ],
+      };
+    }
+
+    const rawText = decodeHtmlBuffer(response.body, response.charset);
+    let markdown;
+
+    if (ct === "text/markdown" || ct === "text/x-markdown") {
+      markdown = rawText.trim();
+    } else if (
+      ct === "text/html" ||
+      ct === "application/xhtml+xml" ||
+      ((ct === "" || ct === "text/plain") && rawText.trimStart().startsWith("<"))
+    ) {
+      const { document } = parseHTML(rawText);
+      const parsed = await Defuddle(document, response.finalUrl, {
+        markdown: true,
+        useAsync: false,
+      });
+
+      const headerLines = [];
+      if (parsed?.title) headerLines.push(`# ${parsed.title.trim()}`);
+      const meta = [];
+      if (parsed?.author) meta.push(`Author: ${parsed.author.trim()}`);
+      if (parsed?.site) meta.push(`Site: ${parsed.site.trim()}`);
+      if (parsed?.published) meta.push(`Published: ${parsed.published.trim()}`);
+      meta.push(`URL: ${response.finalUrl}`);
+      headerLines.push(meta.join(" | "));
+
+      const bodyMd = (parsed?.content || "").trim() || extractPlainText(rawText);
+      markdown = `${headerLines.join("\n")}\n\n${bodyMd}`.trim();
+    } else {
+      markdown = rawText.trim();
+    }
+
+    let output = paginateText(markdown, startOffset);
+    if (response.truncated) {
+      output += "\n... [download truncated while streaming]";
+    }
+    return { content: [{ type: "text", text: output }] };
+  }
+
+  // format === "text" or "html"
+  if (
+    isPdf ||
+    isImage ||
+    ct.startsWith("audio/") ||
+    ct.startsWith("video/") ||
+    ct === "application/octet-stream"
+  ) {
+    throw new ToolError(
+      `webfetch format='${format}' only supports textual responses; got ${ct}. Use format='markdown' to receive PDFs and images as media.`,
+    );
+  }
+
+  const rawText = decodeHtmlBuffer(response.body, response.charset);
+  const isHtml =
+    ct === "text/html" ||
+    ct === "application/xhtml+xml" ||
+    ((ct === "" || ct === "text/plain") && rawText.trimStart().startsWith("<"));
+
+  let output = format === "html" ? rawText : isHtml ? extractPlainText(rawText) : rawText;
+  if (output.length > MAX_RAW_OUTPUT_CHARS) {
+    output = `${output.slice(0, MAX_RAW_OUTPUT_CHARS)}\n... [output truncated at ${MAX_RAW_OUTPUT_CHARS} chars]`;
+  }
+  if (response.truncated) {
+    output += "\n... [download truncated while streaming]";
+  }
+  if (response.finalUrl !== url) {
+    output = `Final URL: ${response.finalUrl}\n\n${output}`;
+  }
+  return { content: [{ type: "text", text: output }] };
+}
+
+// ---------------------------------------------------------------------------
+// DuckDuckGo websearch (HTML + Lite fallback, zero extra deps)
+// ---------------------------------------------------------------------------
+
+function unwrapDuckDuckGoUrl(href) {
+  if (!href) return "";
+  try {
+    const u = new URL(href, "https://duckduckgo.com");
+    const uddg = u.searchParams.get("uddg");
+    if (uddg) return uddg;
+    return u.href;
+  } catch {
+    return href;
+  }
+}
+
+function parseDdgHtml(html, maxResults) {
+  const { document } = parseHTML(html);
+  const results = [];
+  const cards = document.querySelectorAll(".result, .web-result");
+
+  for (const card of cards) {
+    if (results.length >= maxResults) break;
+    const link = card.querySelector("a.result__a, a.result-link");
+    if (!link) continue;
+    const title = (link.textContent || "").replace(/\s+/g, " ").trim();
+    const url = unwrapDuckDuckGoUrl(link.getAttribute("href") || "");
+    if (!title || !url || url.startsWith("https://duckduckgo.com/y.js")) continue;
+    const snippetEl = card.querySelector(".result__snippet, .result-snippet");
+    const body = (snippetEl?.textContent || "").replace(/\s+/g, " ").trim();
+    results.push({ title, url, body });
+  }
+  return results;
+}
+
+function parseDdgLite(html, maxResults) {
+  const { document } = parseHTML(html);
+  const results = [];
+  const links = document.querySelectorAll("a.result-link");
+
+  for (const link of links) {
+    if (results.length >= maxResults) break;
+    const title = (link.textContent || "").replace(/\s+/g, " ").trim();
+    const url = unwrapDuckDuckGoUrl(link.getAttribute("href") || "");
+    if (!title || !url) continue;
+    let body = "";
+    const tr = link.closest("tr");
+    const nextTr = tr?.nextElementSibling;
+    const snippetTd = nextTr?.querySelector(".result-snippet");
+    if (snippetTd) {
+      body = (snippetTd.textContent || "").replace(/\s+/g, " ").trim();
+    }
+    results.push({ title, url, body });
+  }
+  return results;
+}
+
+export async function websearchTool({
+  query,
+  max_results = 8,
+  recency = null,
+  news = false,
+}) {
+  if (typeof query !== "string" || !query.trim()) {
+    throw new ToolError("query must not be empty");
+  }
+  const cleanQuery = query.trim();
+  const count = Math.max(1, Math.min(15, Math.trunc(Number(max_results ?? 8))));
+  const effectiveQuery = news ? `${cleanQuery} news` : cleanQuery;
+
+  const form = new URLSearchParams({ q: effectiveQuery, kl: "wt-wt" });
+  if (recency && TIMELIMIT_MAP[recency]) {
+    form.set("df", TIMELIMIT_MAP[recency]);
+  }
+  const formBody = form.toString();
+
+  let results = [];
+  try {
+    const res = await safeFetch("https://html.duckduckgo.com/html/", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: ACCEPT_HTML,
+        Referer: "https://html.duckduckgo.com/",
+      },
+      body: formBody,
+      timeoutMs: 20_000,
+    });
+    if (res.status < 400) {
+      results = parseDdgHtml(decodeHtmlBuffer(res.body, res.charset), count);
+    }
+  } catch {
+    // Fall through to DuckDuckGo Lite.
+  }
+
+  if (results.length === 0) {
+    const liteRes = await safeFetch("https://lite.duckduckgo.com/lite/", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: ACCEPT_HTML,
+        Referer: "https://lite.duckduckgo.com/",
+      },
+      body: formBody,
+      timeoutMs: 20_000,
+    });
+    if (liteRes.status < 400) {
+      results = parseDdgLite(decodeHtmlBuffer(liteRes.body, liteRes.charset), count);
+    }
+  }
+
+  if (results.length === 0) {
+    return {
+      content: [
+        {
+          type: "text",
+          text: `No results for '${cleanQuery}'. Try different keywords.`,
+        },
+      ],
+    };
+  }
+
+  const lines = [`Results for '${cleanQuery}':`];
+  results.forEach((item, idx) => {
+    lines.push(`${idx + 1}. ${item.title}\n   ${item.url}\n   ${item.body.slice(0, 400)}`);
+  });
+  return { content: [{ type: "text", text: lines.join("\n") }] };
+}

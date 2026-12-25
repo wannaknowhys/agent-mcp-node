@@ -1,9 +1,13 @@
-// Native node:http server hosting OAuth 2.0 endpoints and dual-track /mcp transport.
+// Native node:http server hosting OAuth 2.0 endpoints, /transfer routes, and dual-track /mcp transport.
 
 import http from "node:http";
+import path from "node:path";
 import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import { handleOAuthRequest } from "../auth/oauth.mjs";
 import { createMcpServer, SERVER_NAME, SERVER_VERSION } from "../mcp/server.mjs";
+import { Workspace } from "../tools/workspace.mjs";
+import { TransferStore } from "../tools/transfer.mjs";
+import { ControllerManager } from "../tools/computer.mjs";
 
 function buildAllowedHosts(config) {
   const hosts = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -48,13 +52,11 @@ function isAllowedOrigin(req, config) {
   const origin = req.headers.origin;
   if (!origin) return true; // Non-browser clients omit Origin.
   if (!config.allowed_origins || config.allowed_origins.length === 0) {
-    // Allow same-origin requests matching public_url or loopback by default.
     try {
       const parsed = new URL(origin);
       const h = parsed.hostname.toLowerCase();
       if (h === "localhost" || h === "127.0.0.1" || h === "::1") return true;
       if (config.public_url && origin === new URL(config.public_url).origin) return true;
-      // Allow browser-based MCP clients (e.g. Gemini Web) when OAuth is enabled.
       if (parsed.protocol === "https:") return true;
     } catch {
       return false;
@@ -73,9 +75,12 @@ function applyCorsHeaders(req, res) {
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
+    "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Range",
   );
-  res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate");
+  res.setHeader(
+    "Access-Control-Expose-Headers",
+    "Mcp-Session-Id, WWW-Authenticate, X-File-Sha256, X-File-Size, Content-Range",
+  );
 }
 
 function resolvePublicOrigin(req, config) {
@@ -106,8 +111,28 @@ function sendJson(res, statusCode, body, extraHeaders = {}) {
 /**
  * Create the native HTTP server (not yet listening).
  */
-export function createHttpServer({ config, authStore, audit }) {
+export function createHttpServer({ config, authStore, audit, controllerManager = undefined }) {
   const allowedHosts = buildAllowedHosts(config);
+  const workspace = new Workspace(config.work_dir, config.allow_outside_root);
+  const stagingRoot = path.join(config.dataDir, "transfer-staging");
+  const transferStore = new TransferStore(workspace, stagingRoot, {
+    max_file_bytes: config.transfer_max_file_bytes,
+    max_bundle_bytes: config.transfer_max_bundle_bytes,
+    max_files: config.transfer_max_files,
+    min_rate_bps: config.transfer_min_rate_bps,
+    idle_timeout_s: config.transfer_idle_timeout_s,
+    ttl_base_s: config.transfer_ttl_base_s,
+    ttl_min_s: config.transfer_ttl_min_s,
+    ttl_max_s: config.transfer_ttl_max_s,
+    ttl_margin: config.transfer_ttl_margin,
+  });
+
+  const activeController =
+    controllerManager !== undefined
+      ? controllerManager
+      : config.computer_controller
+        ? new ControllerManager(config.computer_controller)
+        : null;
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -146,7 +171,15 @@ export function createHttpServer({ config, authStore, audit }) {
       const handledOAuth = await handleOAuthRequest(req, res, url, { config, authStore, audit });
       if (handledOAuth) return;
 
-      // 5. Protected MCP Streamable HTTP endpoint (/mcp).
+      // 5. Streamed binary transfer routes (/transfer/:tid/:fid).
+      if (url.pathname.startsWith("/transfer/")) {
+        const handledTransfer = await transferStore.handleHttpRequest(req, res, url.pathname, {
+          authStore,
+        });
+        if (handledTransfer) return;
+      }
+
+      // 6. Protected MCP Streamable HTTP endpoint (/mcp).
       if (url.pathname === "/mcp") {
         const rawToken = extractBearerToken(req);
         const verified = rawToken ? authStore.verifyBearer(rawToken) : null;
@@ -184,7 +217,13 @@ export function createHttpServer({ config, authStore, audit }) {
           },
         };
 
-        const mcpServer = createMcpServer({ config, audit, authContext: verified });
+        const mcpServer = createMcpServer({
+          config,
+          audit,
+          authContext: verified,
+          transferStore,
+          controllerManager: activeController,
+        });
         const transport = new NodeStreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
           enableJsonResponse: config.json_response,
@@ -214,6 +253,10 @@ export function createHttpServer({ config, authStore, audit }) {
         res.end();
       }
     }
+  });
+
+  server.on("close", () => {
+    transferStore.close();
   });
 
   return server;
