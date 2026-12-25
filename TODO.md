@@ -58,3 +58,4 @@
 - [x] Reserve OAuth `/authorize` login/scrypt concurrency slots before hashing, rate-limit `/token`, and drop unauthenticated `application/json` parsing in `readFormBody`
 - [x] Add `webfetch` HTML parser size cap (2 MiB, mitigates `domutils` nested-HTML DoS), restricted non-HTTP port blocklist, and `glob` scan entry cap (50,000 entries)
 - [x] Final audit cleanup: reject non-UTF-8 (`latin1`) overwrite in `writeTool`, redact `webfetch.url` / `websearch.query` / punctuated `Bearer` / error strings, cap rate-limit Maps (`<= 1024`), harden `transfer` EXDEV cleanup & download stream errors, and polish `run.ps1` / `server.example.json` / `DESIGN.md`
+- [x] Isolate `webfetch` `parseHTML` / `Defuddle` extraction inside `src/tools/html-worker.mjs` (`worker_threads`) with hard timeout termination to mitigate `domutils` nested-HTML DoS

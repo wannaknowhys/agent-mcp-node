@@ -4,10 +4,14 @@ import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import { Worker } from "node:worker_threads";
 import zlib from "node:zlib";
 import { parseHTML } from "linkedom";
 import { Defuddle } from "defuddle/node";
 import { ToolError } from "./workspace.mjs";
+
+const HTML_WORKER_URL = new URL("./html-worker.mjs", import.meta.url);
+const HTML_WORKER_TIMEOUT_MS = 10_000;
 
 const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 const MAX_REDIRECTS = 10;
@@ -422,18 +426,49 @@ export function assertHtmlParseSize(rawText, maxBytes = MAX_HTML_PARSE_BYTES) {
   }
 }
 
-function extractPlainText(html) {
+export function runHtmlWorker(workerData, timeoutMs = HTML_WORKER_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(HTML_WORKER_URL, { workerData });
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      worker.terminate().catch(() => {});
+      reject(new ToolError(`HTML parsing timed out after ${Math.round(timeoutMs / 1000)}s.`));
+    }, timeoutMs);
+    timer.unref();
+
+    worker.once("message", (msg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (msg?.ok) {
+        resolve(msg);
+      } else {
+        reject(new ToolError(msg?.error || "HTML worker failed."));
+      }
+    });
+
+    worker.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new ToolError(`HTML worker error: ${err?.message ?? String(err)}`));
+    });
+
+    worker.once("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new ToolError(`HTML worker exited unexpectedly with code ${code}.`));
+    });
+  });
+}
+
+async function extractPlainText(html, timeoutMs = HTML_WORKER_TIMEOUT_MS) {
   assertHtmlParseSize(html);
-  const { document } = parseHTML(html || "<html><body></body></html>");
-  for (const el of document.querySelectorAll("script, style, noscript, template, svg, title")) {
-    el.remove();
-  }
-  const text = (document.body?.textContent ?? document.documentElement?.textContent ?? "")
-    .replace(/[ \t\f\v]+/g, " ")
-    .replace(/ *\n */g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  return text;
+  const res = await runHtmlWorker({ mode: "text", html }, timeoutMs);
+  return res.text || "";
 }
 
 function paginateText(text, offset, pageSize = MARKDOWN_PAGE_CHARS) {
@@ -515,23 +550,12 @@ export async function webfetchTool(
       ((ct === "" || ct === "text/plain") && rawText.trimStart().startsWith("<"))
     ) {
       assertHtmlParseSize(rawText);
-      const { document } = parseHTML(rawText);
-      const parsed = await Defuddle(document, response.finalUrl, {
-        markdown: true,
-        useAsync: false,
-      });
-
-      const headerLines = [];
-      if (parsed?.title) headerLines.push(`# ${parsed.title.trim()}`);
-      const meta = [];
-      if (parsed?.author) meta.push(`Author: ${parsed.author.trim()}`);
-      if (parsed?.site) meta.push(`Site: ${parsed.site.trim()}`);
-      if (parsed?.published) meta.push(`Published: ${parsed.published.trim()}`);
-      meta.push(`URL: ${response.finalUrl}`);
-      headerLines.push(meta.join(" | "));
-
-      const bodyMd = (parsed?.content || "").trim() || extractPlainText(rawText);
-      markdown = `${headerLines.join("\n")}\n\n${bodyMd}`.trim();
+      const parsed = await runHtmlWorker(
+        { mode: "markdown", html: rawText, url: response.finalUrl },
+        Math.min(timeoutMs, HTML_WORKER_TIMEOUT_MS),
+      );
+      const bodyMd = parsed.bodyMd || (await extractPlainText(rawText, Math.min(timeoutMs, HTML_WORKER_TIMEOUT_MS)));
+      markdown = parsed.header ? `${parsed.header}\n\n${bodyMd}`.trim() : bodyMd;
     } else {
       markdown = rawText.trim();
     }
@@ -562,7 +586,7 @@ export async function webfetchTool(
     ct === "application/xhtml+xml" ||
     ((ct === "" || ct === "text/plain") && rawText.trimStart().startsWith("<"));
 
-  let output = format === "html" ? rawText : isHtml ? extractPlainText(rawText) : rawText;
+  let output = format === "html" ? rawText : isHtml ? await extractPlainText(rawText, timeoutMs) : rawText;
   if (output.length > MAX_RAW_OUTPUT_CHARS) {
     output = `${output.slice(0, MAX_RAW_OUTPUT_CHARS)}\n... [output truncated at ${MAX_RAW_OUTPUT_CHARS} chars]`;
   }

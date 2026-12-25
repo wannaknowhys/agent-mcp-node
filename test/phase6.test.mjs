@@ -12,7 +12,7 @@ import { loadConfig } from "../src/config.mjs";
 import { redactInlineSecrets, sanitizeToolArgsForAudit } from "../src/audit.mjs";
 import { verifyPkceS256 } from "../src/auth/crypto.mjs";
 import { AuthStore } from "../src/auth/store.mjs";
-import { isPrivateIp, decompressBody, isBlockedPort, assertHtmlParseSize } from "../src/tools/web.mjs";
+import { isPrivateIp, decompressBody, isBlockedPort, assertHtmlParseSize, runHtmlWorker } from "../src/tools/web.mjs";
 import { Workspace, makeUnifiedDiff } from "../src/tools/workspace.mjs";
 import { editTool, writeTool } from "../src/tools/files.mjs";
 import { applyPatch } from "../src/tools/patch.mjs";
@@ -383,4 +383,24 @@ test("AuthStore caps authorizeGetHits and tokenHits map size under multi-IP floo
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
+});
+
+test("runHtmlWorker isolates HTML extraction and terminates hung worker on timeout", async () => {
+  const ok = await runHtmlWorker(
+    { mode: "markdown", html: "<article><h1>Hello</h1><p>World</p></article>", url: "https://example.test" },
+    10_000,
+  );
+  assert.equal(ok.ok, true);
+  assert.ok(ok.bodyMd.includes("World"));
+
+  // Deeply nested HTML to exercise worker isolation + hard timeout guard.
+  const nested = "<div>".repeat(25000) + "x" + "</div>".repeat(25000);
+  const start = Date.now();
+  try {
+    const res = await runHtmlWorker({ mode: "text", html: nested }, 250);
+    assert.equal(res.ok, true);
+  } catch (err) {
+    assert.match(err.message, /timed out|worker/i);
+  }
+  assert.ok(Date.now() - start < 5000);
 });

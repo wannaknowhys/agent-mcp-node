@@ -145,7 +145,8 @@ Every request to `/mcp` extracts `Authorization: Bearer <token>`:
   auto-discovery, and size/daily audit log rotation).
 - **Phase 6**: Deep audit robustness (spawn error guards, audit body summaries
   & inline secret redaction, `webfetch` decompression cap + legacy/tunnel IPv6
-  SSRF + total timeout, bounded Myers diff, non-UTF-8 edit rejection, patch
-  duplicate-path check & move rollback fix, atomic `EXDEV` transfer commit &
-  disconnect cleanup, `GET /authorize` rate limit & `pendingCsrf` cap, strict
+  SSRF + total timeout + `worker_threads` HTML/Defuddle isolation with hard
+  termination timeout, bounded Myers diff, non-UTF-8 edit/write rejection,
+  patch duplicate-path check & move rollback fix, atomic `EXDEV` transfer commit
+  & disconnect cleanup, `GET /authorize` rate limit & `pendingCsrf` cap, strict
   numeric config validation).
