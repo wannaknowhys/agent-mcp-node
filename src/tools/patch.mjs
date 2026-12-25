@@ -245,11 +245,21 @@ export function applyPatch(workspace, config, patchText) {
   const staged = [];
   const diffs = [];
   const touchedPaths = [];
+  const seenTargets = new Set();
+  const keyForPath = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const claimPath = (resolvedPath, displayPath) => {
+    const key = keyForPath(resolvedPath);
+    if (seenTargets.has(key)) {
+      throw new ToolError(`Duplicate path in patch: '${displayPath}'. Combine edits to the same file into one section.`);
+    }
+    seenTargets.add(key);
+  };
 
   for (const op of ops) {
     if (op.type === "add") {
       const resolved = workspace.resolve(op.path, { mustExist: false, allowRoot: false });
       const disp = workspace.display(resolved);
+      claimPath(resolved, disp);
       if (fs.existsSync(resolved)) {
         throw new ToolError(`Cannot add existing file: ${disp}`);
       }
@@ -268,6 +278,7 @@ export function applyPatch(workspace, config, patchText) {
     if (op.type === "delete") {
       const resolved = workspace.resolve(op.path, { mustExist: true, allowRoot: false });
       const disp = workspace.display(resolved);
+      claimPath(resolved, disp);
       const stat = fs.statSync(resolved);
       if (!stat.isFile()) {
         throw new ToolError(`Cannot delete non-file: ${disp}`);
@@ -287,11 +298,17 @@ export function applyPatch(workspace, config, patchText) {
     if (op.type === "update") {
       const resolved = workspace.resolve(op.path, { mustExist: true, allowRoot: false });
       const disp = workspace.display(resolved);
+      claimPath(resolved, disp);
       const raw = readBytes(resolved, maxBytes);
       if (looksBinary(raw)) {
         throw new ToolError(`Refusing to patch binary file: ${disp}`);
       }
       const decoded = decodeText(raw);
+      if (decoded.encoding === "latin1") {
+        throw new ToolError(
+          `Refusing to patch non-UTF-8 file '${disp}' (convert to UTF-8 or UTF-16 first to prevent encoding corruption).`,
+        );
+      }
       const oldNorm = normalizeNewlines(decoded.text);
       const origLines = oldNorm === "" ? [] : oldNorm.split("\n");
       if (origLines.length > 0 && origLines[origLines.length - 1] === "") {
@@ -310,8 +327,11 @@ export function applyPatch(workspace, config, patchText) {
       if (op.moveTo) {
         destResolved = workspace.resolve(op.moveTo, { mustExist: false, allowRoot: false });
         destDisp = workspace.display(destResolved);
-        if (destResolved !== resolved && fs.existsSync(destResolved)) {
-          throw new ToolError(`Cannot move '${disp}' onto existing path '${destDisp}'.`);
+        if (destResolved !== resolved) {
+          claimPath(destResolved, destDisp);
+          if (fs.existsSync(destResolved)) {
+            throw new ToolError(`Cannot move '${disp}' onto existing path '${destDisp}'.`);
+          }
         }
       }
 
@@ -348,10 +368,11 @@ export function applyPatch(workspace, config, patchText) {
       } else if (action.type === "update") {
         fs.mkdirSync(path.dirname(action.target), { recursive: true });
         atomicWrite(action.target, action.bytes);
+        // Record commit before unlinking move source so rollback cleans target if unlink fails.
+        committed.push(action);
         if (action.source !== action.target) {
           fs.unlinkSync(action.source);
         }
-        committed.push(action);
       }
     }
   } catch (err) {

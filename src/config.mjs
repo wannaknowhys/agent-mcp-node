@@ -160,6 +160,17 @@ export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
     configuredController ||
     (process.platform === "win32" && fs.existsSync(defaultController) ? defaultController : "");
 
+function parseNumberField(raw, name, { integer = true, min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (raw === "" || raw === null || raw === undefined || typeof raw === "boolean") {
+    throw new Error(`Invalid ${name}: ${raw}`);
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || (integer && !Number.isInteger(num)) || num < min || num > max) {
+    throw new Error(`Invalid ${name}: ${raw} (expected ${integer ? "integer" : "number"} in [${min}, ${max}])`);
+  }
+  return num;
+}
+
   return {
     rootDir: baseDir,
     configPath,
@@ -178,21 +189,21 @@ export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
     stateless: parseBool(pick("stateless", "STATELESS"), true),
     json_response: parseBool(pick("json_response", "JSON_RESPONSE"), true),
     audit_log_path: auditLogPath,
-    audit_max_bytes: Number(pick("audit_max_bytes", "AUDIT_MAX_BYTES")),
+    audit_max_bytes: parseNumberField(pick("audit_max_bytes", "AUDIT_MAX_BYTES"), "audit_max_bytes", { min: 0 }),
     audit_rotate_daily: parseBool(pick("audit_rotate_daily", "AUDIT_ROTATE_DAILY"), true),
-    audit_max_files: Number(pick("audit_max_files", "AUDIT_MAX_FILES")),
+    audit_max_files: parseNumberField(pick("audit_max_files", "AUDIT_MAX_FILES"), "audit_max_files", { min: 0 }),
     allow_outside_root: parseBool(pick("allow_outside_root", "ALLOW_OUTSIDE_ROOT"), false),
     allow_private_web: parseBool(pick("allow_private_web", "ALLOW_PRIVATE_WEB"), false),
-    max_read_bytes: Number(pick("max_read_bytes", "MAX_READ_BYTES")),
-    transfer_max_file_bytes: Number(pick("transfer_max_file_bytes")),
-    transfer_max_bundle_bytes: Number(pick("transfer_max_bundle_bytes")),
-    transfer_max_files: Number(pick("transfer_max_files")),
-    transfer_min_rate_bps: Number(pick("transfer_min_rate_bps")),
-    transfer_idle_timeout_s: Number(pick("transfer_idle_timeout_s")),
-    transfer_ttl_base_s: Number(pick("transfer_ttl_base_s")),
-    transfer_ttl_min_s: Number(pick("transfer_ttl_min_s")),
-    transfer_ttl_max_s: Number(pick("transfer_ttl_max_s")),
-    transfer_ttl_margin: Number(pick("transfer_ttl_margin")),
+    max_read_bytes: parseNumberField(pick("max_read_bytes", "MAX_READ_BYTES"), "max_read_bytes", { min: 1 }),
+    transfer_max_file_bytes: parseNumberField(pick("transfer_max_file_bytes"), "transfer_max_file_bytes", { min: 1 }),
+    transfer_max_bundle_bytes: parseNumberField(pick("transfer_max_bundle_bytes"), "transfer_max_bundle_bytes", { min: 1 }),
+    transfer_max_files: parseNumberField(pick("transfer_max_files"), "transfer_max_files", { min: 1 }),
+    transfer_min_rate_bps: parseNumberField(pick("transfer_min_rate_bps"), "transfer_min_rate_bps", { min: 1 }),
+    transfer_idle_timeout_s: parseNumberField(pick("transfer_idle_timeout_s"), "transfer_idle_timeout_s", { min: 1 }),
+    transfer_ttl_base_s: parseNumberField(pick("transfer_ttl_base_s"), "transfer_ttl_base_s", { min: 1 }),
+    transfer_ttl_min_s: parseNumberField(pick("transfer_ttl_min_s"), "transfer_ttl_min_s", { min: 1 }),
+    transfer_ttl_max_s: parseNumberField(pick("transfer_ttl_max_s"), "transfer_ttl_max_s", { min: 1 }),
+    transfer_ttl_margin: parseNumberField(pick("transfer_ttl_margin"), "transfer_ttl_margin", { integer: false, min: 1 }),
     computer_controller: computerController,
   };
 }

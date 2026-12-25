@@ -43,3 +43,15 @@
 - [x] Sync `package.json` version with `SERVER_VERSION` (`0.3.0`)
 - [x] Auto-discover local `computer-use/controller.exe` when `computer_controller` is empty (parity with legacy Python launcher)
 - [x] Add size & daily UTC rotation with retention pruning to `data/logs/audit.jsonl` (`audit_max_bytes`, `audit_rotate_daily`, `audit_max_files`)
+
+## Phase 6: Deep Audit Hardening & Robustness
+- [x] Guard `spawn` `error` events in `src/tools/computer.mjs` and `src/tools/shell.mjs` (plus post-kill timeout settle guard) so spawn/elevation failures never crash the server
+- [x] Harden audit logging in `src/audit.mjs` / `src/mcp/server.mjs`: summarize `write`/`edit`/`patch` body args (bytes + SHA-256 prefix) instead of raw content, and apply lightweight pattern redaction to `shell.command`
+- [x] Harden `src/tools/web.mjs`: enforce `maxOutputLength` on decompression, block legacy IPv4-compatible (`::/96`), 6to4 (`2002::/16`), and Teredo (`2001:0::/32`) in `isPrivateIp`, and add total request timeout
+- [x] Bound Myers diff memory in `src/tools/workspace.mjs` (strip common prefix/suffix + cap max edit distance) and fix `Workspace.isWithin` for `..foo` filenames
+- [x] Reject non-UTF-8 (`latin1` fallback) files in `edit` and `patch` to prevent silent GBK/encoding corruption, and preserve POSIX file mode in `atomicWrite`
+- [x] Reject duplicate target paths in `src/tools/patch.mjs` and fix move rollback when `unlinkSync(source)` fails after writing `target`
+- [x] Harden `src/tools/transfer.mjs`: atomic temp+rename on `EXDEV` cross-device commit, stream/staging cleanup on abrupt client disconnect, and startup orphan staging cleanup
+- [x] Harden OAuth surface: cap `pendingCsrf` size (256), rate-limit `GET /authorize`, enforce RFC 7636 PKCE charset in `verifyPkceS256`, and accept case-insensitive `Basic` auth scheme
+- [x] Validate all numeric config fields in `src/config.mjs` (prevent `NaN` fail-open), use `StringDecoder` in `runRipgrep` (`src/tools/search.mjs`), and check Node >= 22 in `run.ps1`
+- [x] Sync `docs/DESIGN.md` (host-shell trust boundary, Phase 5/6 decisions, aligned `WWW-Authenticate` metadata URL) and add `test/phase6.test.mjs`

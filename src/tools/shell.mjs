@@ -218,6 +218,13 @@ export class ShellRunner {
         windowsHide: true,
         stdio: ["ignore", logFd, logFd],
       });
+      child.on("error", (err) => {
+        try {
+          fs.appendFileSync(logPath, `\n[spawn error] ${err.message}\n`, "utf8");
+        } catch {
+          // Ignore log append error.
+        }
+      });
       child.unref();
     } finally {
       fs.closeSync(logFd);
@@ -263,26 +270,14 @@ export class ShellRunner {
 
       const collector = new BoundedOutputCollector();
       let timedOut = false;
+      let settled = false;
+      let forceTimer = null;
 
-      const onData = (chunk) => {
-        collector.push(chunk);
-      };
-
-      child.stdout.on("data", onData);
-      child.stderr.on("data", onData);
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killProcessTree(child.pid);
-      }, timeoutMs);
-
-      child.on("error", (err) => {
+      const finish = (code) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        reject(new ToolError(`Failed to spawn shell: ${err.message}`));
-      });
-
-      child.on("close", (code) => {
-        clearTimeout(timer);
+        if (forceTimer) clearTimeout(forceTimer);
         const body = collector.format().trimEnd();
         const parts = [];
         if (body) parts.push(body);
@@ -295,6 +290,37 @@ export class ShellRunner {
         }
         const finalText = parts.length > 0 ? parts.join("\n") : "(no output)";
         resolve({ content: [{ type: "text", text: finalText }] });
+      };
+
+      const onData = (chunk) => {
+        collector.push(chunk);
+      };
+
+      child.stdout.on("data", onData);
+      child.stderr.on("data", onData);
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child.pid);
+        // Guard against hangs if process-tree termination fails or stdio remains inherited.
+        forceTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(null);
+        }, 5000);
+        forceTimer.unref();
+      }, timeoutMs);
+
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (forceTimer) clearTimeout(forceTimer);
+        reject(new ToolError(`Failed to spawn shell: ${err.message}`));
+      });
+
+      child.on("close", (code) => {
+        finish(code);
       });
     });
   }

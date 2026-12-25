@@ -112,17 +112,49 @@ function getFreeBytesBestEffort(targetPath) {
 }
 
 function commitStagingFile(stagingPath, targetPath) {
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const targetDir = path.dirname(targetPath);
+  fs.mkdirSync(targetDir, { recursive: true });
   try {
     fs.renameSync(stagingPath, targetPath);
   } catch (err) {
     if (err && err.code === "EXDEV") {
-      // Cross-device fallback (e.g. staging on C: and target on F:).
-      fs.copyFileSync(stagingPath, targetPath);
+      // Cross-device fallback (e.g. staging on C: and target on F:): copy to a temp file
+      // in the target directory first, then rename atomically so partial writes never land.
+      const tmpTarget = path.join(
+        targetDir,
+        `.tmp-transfer-${process.pid}-${crypto.randomBytes(6).toString("hex")}`,
+      );
+      try {
+        fs.copyFileSync(stagingPath, tmpTarget);
+        fs.renameSync(tmpTarget, targetPath);
+      } catch (copyErr) {
+        try {
+          if (fs.existsSync(tmpTarget)) fs.unlinkSync(tmpTarget);
+        } catch {
+          // Ignore temp cleanup errors.
+        }
+        throw copyErr;
+      }
       fs.unlinkSync(stagingPath);
     } else {
       throw err;
     }
+  }
+}
+
+function pruneOrphanStagingDirs(stagingRoot) {
+  try {
+    const entries = fs.readdirSync(stagingRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith(".transfer-")) continue;
+      try {
+        fs.rmSync(path.join(stagingRoot, entry.name), { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors on startup.
+      }
+    }
+  } catch {
+    // Ignore readdir errors on startup.
   }
 }
 
@@ -131,6 +163,7 @@ export class TransferStore {
     this.workspace = workspace;
     this.stagingRoot = path.resolve(stagingRoot);
     fs.mkdirSync(this.stagingRoot, { recursive: true });
+    pruneOrphanStagingDirs(this.stagingRoot);
     this.limits = { ...DEFAULT_TRANSFER_LIMITS, ...limits };
     this._byToken = new Map(); // tokenHash -> session
     this._byId = new Map(); // sessionId -> session
@@ -500,7 +533,11 @@ export class TransferStore {
         grant.bytesTransferred += chunk.length;
       });
 
+      let done = false;
       const finish = () => {
+        if (done) return;
+        done = true;
+        if (!stream.destroyed) stream.destroy();
         if (full && sent >= length && grant.status === "in_progress") {
           grant.status = "done";
           this._checkAllTerminal(session);
@@ -510,7 +547,7 @@ export class TransferStore {
 
       stream.on("error", () => {
         if (!res.writableEnded) res.destroy();
-        resolve();
+        finish();
       });
 
       res.on("close", finish);
@@ -588,14 +625,27 @@ export class TransferStore {
     try {
       const ws = fs.createWriteStream(stagingPath);
       await new Promise((resolve, reject) => {
+        let settled = false;
+        const doneOk = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const doneErr = (err) => {
+          if (settled) return;
+          settled = true;
+          if (!ws.destroyed) ws.destroy();
+          reject(err);
+        };
+
         req.on("data", (chunk) => {
-          if (overSize) return;
+          if (overSize || settled) return;
           written += chunk.length;
           if (written > declared) {
             overSize = true;
             ws.destroy();
             req.resume();
-            resolve();
+            doneOk();
             return;
           }
           hash.update(chunk);
@@ -607,14 +657,19 @@ export class TransferStore {
           }
         });
         req.on("end", () => {
-          if (!overSize) ws.end();
+          if (!overSize && !settled) ws.end();
         });
-        req.on("error", (err) => {
-          ws.destroy();
-          reject(err);
+        req.on("aborted", () => {
+          doneErr(new Error("client aborted upload"));
         });
-        ws.on("finish", resolve);
-        ws.on("error", reject);
+        req.on("close", () => {
+          if (!overSize && !req.complete) {
+            doneErr(new Error("client disconnected before upload completed"));
+          }
+        });
+        req.on("error", doneErr);
+        ws.on("finish", doneOk);
+        ws.on("error", doneErr);
       });
     } catch (err) {
       cleanupStaging();

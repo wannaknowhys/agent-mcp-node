@@ -41,7 +41,7 @@ The `computer` tool delegates desktop automation to a standalone native Windows 
 1. Download the latest prebuilt binary from [win-computer-use Releases (latest)](https://github.com/wannaknowhys/win-computer-use/releases/latest) — direct links:
    - [controller.exe](https://github.com/wannaknowhys/win-computer-use/releases/latest/download/controller.exe)
    - [SHA256SUMS.txt](https://github.com/wannaknowhys/win-computer-use/releases/latest/download/SHA256SUMS.txt)
-2. Place it at `computer-use/controller.exe` inside the `agent-mcp-node` directory. When `computer_controller` is left empty, Windows startup auto-discovers this path and launches the controller on demand.
+2. Verify the downloaded binary against `SHA256SUMS.txt` (e.g. `Get-FileHash controller.exe -Algorithm SHA256`) before placing it at `computer-use/controller.exe` inside the `agent-mcp-node` directory. When `computer_controller` is left empty, Windows startup auto-discovers this path and launches the controller on demand.
    - To use a custom path instead, set `computer_controller` in `config/server.json` (or pass `--computer-controller` / `COMPUTER_CONTROLLER`).
 3. Note: `controller.exe` embeds a `requireAdministrator` manifest; launch the server via `run_uac.bat` if you want on-demand startup without UAC prompts.
 

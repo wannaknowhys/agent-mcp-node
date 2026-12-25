@@ -64,9 +64,11 @@ async function readFormBody(req) {
 
 function parseBasicAuth(req) {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith("Basic ")) return null;
+  if (typeof header !== "string") return null;
+  const match = header.match(/^basic\s+(.+)$/i);
+  if (!match) return null;
   try {
-    const decoded = Buffer.from(header.slice(6).trim(), "base64").toString("utf8");
+    const decoded = Buffer.from(match[1].trim(), "base64").toString("utf8");
     const idx = decoded.indexOf(":");
     if (idx === -1) return null;
     return {
@@ -212,6 +214,19 @@ export async function handleOAuthRequest(req, res, url, { config, authStore, aud
   if (req.method === "GET" && pathname === "/authorize") {
     if (!authStore.hasOAuthEnabled()) {
       sendJson(res, 503, { error: "server_error", error_description: "OAuth is not configured on this server." });
+      return true;
+    }
+
+    const ip = getClientIp(req, config);
+    const getLimit = authStore.checkAuthorizeGetLimit(ip);
+    if (!getLimit.allowed) {
+      audit.log({ event: "oauth_authorize_get_rate_limited", ip });
+      sendJson(
+        res,
+        429,
+        { error: "temporarily_unavailable", error_description: "Too many authorization requests. Try again later." },
+        { "Retry-After": String(Math.max(1, getLimit.retryAfterS)) },
+      );
       return true;
     }
 

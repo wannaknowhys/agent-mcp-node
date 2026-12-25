@@ -108,10 +108,10 @@ export function isPrivateIp(ip) {
   if (version === 6) {
     const g = parseIpv6Groups(lower);
     if (!g) return true;
-    // :: (unspecified) and ::1 (loopback)
-    const firstSevenZero =
-      g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0;
-    if (firstSevenZero && (g[7] === 0 || g[7] === 1)) return true;
+    // ::/96 (unspecified, loopback ::1, and deprecated IPv4-compatible addresses such as ::127.0.0.1)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return true;
+    }
     // ::ffff:0:0/96 (IPv4-mapped IPv6) and ::ffff:0:0:0/96 (IPv4-translated)
     if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
       return isPrivateIpv4Int(((g[6] << 16) | g[7]) >>> 0);
@@ -126,6 +126,12 @@ export function isPrivateIp(ip) {
         return isPrivateIpv4Int(((g[6] << 16) | g[7]) >>> 0);
       }
     }
+    // 2002::/16 (6to4 tunneling, embeds IPv4 in g[1..2])
+    if (g[0] === 0x2002) {
+      return isPrivateIpv4Int(((g[1] << 16) | g[2]) >>> 0);
+    }
+    // 2001:0::/32 (Teredo tunneling)
+    if (g[0] === 0x2001 && g[1] === 0x0000) return true;
     // 100::/64 (discard-only)
     if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
     // 2001:db8::/32 (documentation)
@@ -173,15 +179,21 @@ async function resolveAndVerifyHost(hostname, allowPrivate) {
   return records[0];
 }
 
-function decompressBody(buf, encoding) {
+const MAX_DECOMPRESSED_BYTES = 20 * 1024 * 1024;
+
+export function decompressBody(buf, encoding, maxOutputLength = MAX_DECOMPRESSED_BYTES) {
   if (!encoding) return buf;
   const enc = encoding.toLowerCase().trim();
+  const opts = { maxOutputLength };
   try {
-    if (enc === "gzip" || enc === "x-gzip") return zlib.gunzipSync(buf);
-    if (enc === "deflate") return zlib.inflateSync(buf);
-    if (enc === "br") return zlib.brotliDecompressSync(buf);
-  } catch {
-    // Return raw buffer if decompression fails.
+    if (enc === "gzip" || enc === "x-gzip") return zlib.gunzipSync(buf, opts);
+    if (enc === "deflate") return zlib.inflateSync(buf, opts);
+    if (enc === "br") return zlib.brotliDecompressSync(buf, opts);
+  } catch (err) {
+    if (err && (err.code === "ERR_BUFFER_TOO_LARGE" || err.code === "ERR_MEMORY_ALLOCATION_FAILED")) {
+      throw new ToolError(`Decompressed response exceeds ${maxOutputLength} byte limit.`);
+    }
+    // Return raw buffer if decompression fails due to malformed content-encoding.
   }
   return buf;
 }
@@ -217,6 +229,21 @@ function requestPinned(urlObj, pinned, { method = "GET", headers = {}, body = nu
   const lib = isHttps ? https : http;
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let totalTimer = null;
+    const finishResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      if (totalTimer) clearTimeout(totalTimer);
+      resolve(val);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      if (totalTimer) clearTimeout(totalTimer);
+      reject(err);
+    };
+
     const reqHeaders = {
       "User-Agent": USER_AGENT,
       "Accept-Encoding": "gzip, deflate, br",
@@ -262,32 +289,43 @@ function requestPinned(urlObj, pinned, { method = "GET", headers = {}, body = nu
         });
 
         const done = () => {
-          const raw = Buffer.concat(chunks);
-          const decoded = decompressBody(raw, res.headers["content-encoding"]);
-          const { contentType, charset } = parseContentType(res.headers["content-type"]);
-          resolve({
-            status: res.statusCode || 0,
-            headers: res.headers,
-            body: decoded,
-            contentType,
-            charset,
-            truncated,
-          });
+          if (settled) return;
+          try {
+            const raw = Buffer.concat(chunks);
+            const decoded = decompressBody(raw, res.headers["content-encoding"]);
+            const { contentType, charset } = parseContentType(res.headers["content-type"]);
+            finishResolve({
+              status: res.statusCode || 0,
+              headers: res.headers,
+              body: decoded,
+              contentType,
+              charset,
+              truncated,
+            });
+          } catch (err) {
+            finishReject(err instanceof ToolError ? err : new ToolError(`Fetch decode failed: ${err.message}`));
+          }
         };
 
         res.on("end", done);
         res.on("close", () => {
           if (truncated) done();
         });
-        res.on("error", reject);
+        res.on("error", (err) => {
+          finishReject(err instanceof ToolError ? err : new ToolError(`Fetch failed: ${err.message}`));
+        });
       },
     );
 
-    req.setTimeout(timeoutMs, () => {
+    const onTimeout = () => {
       req.destroy(new ToolError(`Request timed out after ${Math.round(timeoutMs / 1000)}s`));
-    });
+    };
+    totalTimer = setTimeout(onTimeout, timeoutMs);
+    totalTimer.unref();
+
+    req.setTimeout(timeoutMs, onTimeout);
     req.on("error", (err) => {
-      reject(err instanceof ToolError ? err : new ToolError(`Fetch failed: ${err.message}`));
+      finishReject(err instanceof ToolError ? err : new ToolError(`Fetch failed: ${err.message}`));
     });
 
     if (body !== null) {

@@ -66,7 +66,7 @@ export class Workspace {
     const cmp = normalizeForCompare(targetPath);
     if (cmp === this._rootCmp) return true;
     const rel = path.relative(this._rootCmp, cmp);
-    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
   }
 
   resolve(rawPath, { mustExist = false, allowRoot = true } = {}) {
@@ -286,12 +286,24 @@ export function atomicWrite(filePath, data) {
   const tmpPath = path.join(dir, tmpName);
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
 
+  let existingMode = null;
+  if (process.platform !== "win32") {
+    try {
+      existingMode = fs.statSync(filePath).mode & 0o777;
+    } catch {
+      // Target does not exist yet.
+    }
+  }
+
   let fd = null;
   try {
-    fd = fs.openSync(tmpPath, "wx", 0o600);
+    fd = fs.openSync(tmpPath, "wx", existingMode ?? 0o600);
     let offset = 0;
     while (offset < buf.length) {
       offset += fs.writeSync(fd, buf, offset, buf.length - offset);
+    }
+    if (existingMode !== null) {
+      fs.fchmodSync(fd, existingMode);
     }
     fs.fsyncSync(fd);
     fs.closeSync(fd);
@@ -324,28 +336,59 @@ function splitLinesKeepEmpty(text) {
   return parts;
 }
 
+const MAX_MYERS_D = 500;
+
 /**
  * Compute a compact line-level Myers diff edit script:
  * returns array of { type: "=" | "-" | "+", line: string }.
+ * Strips common prefix/suffix and bounds max edit distance to cap memory (< 2 MB).
  */
 function diffLines(a, b) {
-  const n = a.length;
-  const m = b.length;
-  // Guard against quadratic blowup on huge files.
-  if (n + m > 8000) {
-    const out = [];
-    for (const line of a) out.push({ type: "-", line });
-    for (const line of b) out.push({ type: "+", line });
-    return out;
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix] === b[prefix]) {
+    prefix += 1;
   }
 
-  const max = n + m;
-  const offset = max;
-  let v = new Int32Array(2 * max + 1);
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+  const n = midA.length;
+  const m = midB.length;
+
+  const wrapResult = (midEdits) => {
+    const out = [];
+    for (let i = 0; i < prefix; i += 1) out.push({ type: "=", line: a[i] });
+    for (const e of midEdits) out.push(e);
+    for (let i = a.length - suffix; i < a.length; i += 1) out.push({ type: "=", line: a[i] });
+    return out;
+  };
+
+  if (n === 0 && m === 0) return wrapResult([]);
+  if (n === 0) return wrapResult(midB.map((line) => ({ type: "+", line })));
+  if (m === 0) return wrapResult(midA.map((line) => ({ type: "-", line })));
+
+  const fallback = () => {
+    const out = [];
+    for (const line of midA) out.push({ type: "-", line });
+    for (const line of midB) out.push({ type: "+", line });
+    return wrapResult(out);
+  };
+
+  const maxD = Math.min(n + m, MAX_MYERS_D);
+  const offset = maxD;
+  const v = new Int32Array(2 * maxD + 1);
   const trace = [];
 
   let found = false;
-  for (let d = 0; d <= max; d += 1) {
+  for (let d = 0; d <= maxD; d += 1) {
     trace.push(v.slice());
     for (let k = -d; k <= d; k += 2) {
       let x;
@@ -355,7 +398,7 @@ function diffLines(a, b) {
         x = v[k - 1 + offset] + 1;
       }
       let y = x - k;
-      while (x < n && y < m && a[x] === b[y]) {
+      while (x < n && y < m && midA[x] === midB[y]) {
         x += 1;
         y += 1;
       }
@@ -366,6 +409,10 @@ function diffLines(a, b) {
       }
     }
     if (found) break;
+  }
+
+  if (!found) {
+    return fallback();
   }
 
   const edits = [];
@@ -384,25 +431,25 @@ function diffLines(a, b) {
     const prevY = prevX - prevK;
 
     while (x > prevX && y > prevY) {
-      edits.push({ type: "=", line: a[x - 1] });
+      edits.push({ type: "=", line: midA[x - 1] });
       x -= 1;
       y -= 1;
     }
     if (x === prevX) {
-      edits.push({ type: "+", line: b[y - 1] });
+      edits.push({ type: "+", line: midB[y - 1] });
       y -= 1;
     } else {
-      edits.push({ type: "-", line: a[x - 1] });
+      edits.push({ type: "-", line: midA[x - 1] });
       x -= 1;
     }
   }
   while (x > 0 && y > 0) {
-    edits.push({ type: "=", line: a[x - 1] });
+    edits.push({ type: "=", line: midA[x - 1] });
     x -= 1;
     y -= 1;
   }
   edits.reverse();
-  return edits;
+  return wrapResult(edits);
 }
 
 export function makeUnifiedDiff(

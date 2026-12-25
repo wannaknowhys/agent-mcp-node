@@ -276,6 +276,11 @@ export function editTool(workspace, config, { path: rawPath, oldString, newStrin
   }
 
   const decoded = decodeText(raw);
+  if (decoded.encoding === "latin1") {
+    throw new ToolError(
+      `Refusing to edit non-UTF-8 file '${disp}' (convert to UTF-8 or UTF-16 first to prevent encoding corruption).`,
+    );
+  }
   const textNorm = normalizeNewlines(decoded.text);
   const oldNorm = normalizeNewlines(oldString);
   const newNorm = normalizeNewlines(newString);

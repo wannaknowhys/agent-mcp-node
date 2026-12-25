@@ -103,11 +103,18 @@ export class ControllerManager {
     }
 
     let proc;
+    let spawnError = null;
     try {
       proc = spawn(this.exePath, ["--port", String(this.port)], {
         detached: true,
         windowsHide: true,
         stdio: "ignore",
+      });
+      proc.on("error", (err) => {
+        spawnError = err;
+        if (this._proc === proc) {
+          this._proc = null;
+        }
       });
       proc.unref();
     } catch (err) {
@@ -118,6 +125,12 @@ export class ControllerManager {
     const deadline = Date.now() + 15_000;
     let lastError = null;
     while (Date.now() < deadline) {
+      if (spawnError) {
+        throw new ControllerError(`could not start controller (${spawnError.message})`);
+      }
+      if (proc.exitCode !== null && proc.exitCode !== 0) {
+        throw new ControllerError(`controller exited immediately with code ${proc.exitCode}`);
+      }
       try {
         await this.rpc("ping", {}, 2000);
         return { pid: proc.pid ?? null, started: true };
@@ -125,6 +138,9 @@ export class ControllerManager {
         lastError = err;
         await new Promise((r) => setTimeout(r, 500));
       }
+    }
+    if (spawnError) {
+      throw new ControllerError(`could not start controller (${spawnError.message})`);
     }
     throw new ControllerError(`controller did not answer after start: ${lastError?.message ?? lastError}`);
   }

@@ -1,6 +1,7 @@
 // Append-only JSONL audit logger with automatic secret/token redaction
 // and size + daily UTC rotation with retention pruning.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -9,6 +10,57 @@ const MAX_STRING_LEN = 500;
 
 export const DEFAULT_AUDIT_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const DEFAULT_AUDIT_MAX_FILES = 14;
+
+export function summarizeTextForAudit(text) {
+  if (typeof text !== "string") return text;
+  const bytes = Buffer.byteLength(text, "utf8");
+  const digest = crypto.createHash("sha256").update(text, "utf8").digest("hex").slice(0, 12);
+  return `[redacted text: ${bytes} bytes, sha256=${digest}]`;
+}
+
+export function redactInlineSecrets(text) {
+  if (typeof text !== "string") return text;
+  let out = text;
+  // Authorization header values (Bearer / Basic)
+  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]");
+  // JWT tokens (three base64url segments starting with eyJ)
+  out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted:jwt]");
+  // Well-known API token prefixes
+  out = out.replace(/\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[redacted:key]");
+  // Inline key=value secret assignments
+  out = out.replace(
+    /\b(password|passwd|secret|token|api[_-]?key|client[_-]?secret)\s*([=:])\s*(['"]?)[^\s'"]{6,}\3/gi,
+    "$1$2[redacted]",
+  );
+  return out;
+}
+
+/**
+ * Redact high-risk tool argument bodies before writing to audit log.
+ */
+export function sanitizeToolArgsForAudit(toolName, args) {
+  if (!args || typeof args !== "object") return args;
+  const copy = { ...args };
+  if (toolName === "write" && typeof copy.content === "string") {
+    copy.content = summarizeTextForAudit(copy.content);
+  } else if (toolName === "edit") {
+    if (typeof copy.oldString === "string") copy.oldString = summarizeTextForAudit(copy.oldString);
+    if (typeof copy.newString === "string") copy.newString = summarizeTextForAudit(copy.newString);
+  } else if (toolName === "patch" && typeof copy.patchText === "string") {
+    copy.patchText = summarizeTextForAudit(copy.patchText);
+  } else if (toolName === "shell" && typeof copy.command === "string") {
+    copy.command = redactInlineSecrets(copy.command);
+  } else if (
+    toolName === "computer" &&
+    (copy.op === "key-type" || copy.op === "clipboard-set") &&
+    copy.params &&
+    typeof copy.params === "object" &&
+    typeof copy.params.text === "string"
+  ) {
+    copy.params = { ...copy.params, text: summarizeTextForAudit(copy.params.text) };
+  }
+  return copy;
+}
 
 function utcDateKey(date) {
   return date.toISOString().slice(0, 10);

@@ -1,0 +1,234 @@
+// Phase 6 deep audit hardening regression suite.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+
+import { loadConfig } from "../src/config.mjs";
+import { sanitizeToolArgsForAudit } from "../src/audit.mjs";
+import { verifyPkceS256 } from "../src/auth/crypto.mjs";
+import { AuthStore } from "../src/auth/store.mjs";
+import { isPrivateIp, decompressBody } from "../src/tools/web.mjs";
+import { Workspace, makeUnifiedDiff } from "../src/tools/workspace.mjs";
+import { editTool } from "../src/tools/files.mjs";
+import { applyPatch } from "../src/tools/patch.mjs";
+import { TransferStore } from "../src/tools/transfer.mjs";
+import { ControllerManager } from "../src/tools/computer.mjs";
+import { runInitConfig } from "../scripts/init-config.mjs";
+
+const LOOPBACK = ["127", "0", "0", "1"].join(".");
+
+function makeTempDir(prefix = "agent-mcp-p6-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test("isPrivateIp blocks legacy IPv4-compatible, 6to4 private, and Teredo addresses", () => {
+  assert.equal(isPrivateIp(`::${LOOPBACK}`), true);
+  assert.equal(isPrivateIp("2002:7f00:1::"), true);
+  assert.equal(isPrivateIp("2002:0a00:0001::"), true);
+  assert.equal(isPrivateIp("2002:c0a8:0101::1"), true);
+  assert.equal(isPrivateIp("2001:0::1"), true);
+  // Public 6to4 (1.1.1.1 -> 0101:0101) remains allowed
+  assert.equal(isPrivateIp("2002:0101:0101::1"), false);
+});
+
+test("decompressBody rejects decompression bombs exceeding maxOutputLength", () => {
+  const big = Buffer.alloc(256 * 1024, 0x41);
+  const gz = zlib.gzipSync(big);
+  assert.throws(
+    () => decompressBody(gz, "gzip", 32 * 1024),
+    /Decompressed response exceeds/,
+  );
+  const ok = decompressBody(gz, "gzip", 512 * 1024);
+  assert.equal(ok.length, big.length);
+});
+
+test("sanitizeToolArgsForAudit summarizes file write/edit/patch bodies and redacts shell secrets", () => {
+  const writeSan = sanitizeToolArgsForAudit("write", { path: "a.txt", content: "SUPER_SECRET_BODY" });
+  assert.match(writeSan.content, /^\[redacted text: \d+ bytes, sha256=[0-9a-f]{12}\]$/);
+  assert.equal(writeSan.content.includes("SUPER_SECRET_BODY"), false);
+
+  const editSan = sanitizeToolArgsForAudit("edit", { path: "a.txt", oldString: "old", newString: "secret123" });
+  assert.match(editSan.oldString, /^\[redacted text:/);
+  assert.match(editSan.newString, /^\[redacted text:/);
+
+  const patchSan = sanitizeToolArgsForAudit("patch", { patchText: "*** Begin Patch\n+TOKEN=abc\n*** End Patch" });
+  assert.match(patchSan.patchText, /^\[redacted text:/);
+
+  const shellSan = sanitizeToolArgsForAudit("shell", {
+    command: "curl -H 'Authorization: Bearer my-super-secret-token-12345' -d 'password=mysecretpass' https://example.com",
+  });
+  assert.equal(shellSan.command.includes("my-super-secret-token-12345"), false);
+  assert.equal(shellSan.command.includes("mysecretpass"), false);
+  assert.ok(shellSan.command.includes("Bearer [redacted]"));
+  assert.ok(shellSan.command.includes("password=[redacted]"));
+});
+
+test("Workspace.isWithin allows '..foo' filenames and makeUnifiedDiff bounds large disjoint diffs", () => {
+  const workDir = makeTempDir("agent-mcp-p6-ws-");
+  try {
+    const ws = new Workspace(workDir, false);
+    const dotDotFile = path.join(workDir, "..foo");
+    assert.equal(ws.isWithin(dotDotFile), true);
+    assert.equal(ws.isWithin(path.join(workDir, "..", "outside")), false);
+
+    // 4000 completely different lines should complete quickly without OOM via fallback.
+    const a = Array.from({ length: 4000 }, (_, i) => `old_line_${i}`).join("\n");
+    const b = Array.from({ length: 4000 }, (_, i) => `new_line_${i}`).join("\n");
+    const diff = makeUnifiedDiff(a, b, "a/big", "b/big");
+    assert.ok(diff.includes("--- a/big"));
+    assert.ok(diff.includes("+++ b/big"));
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("editTool and applyPatch reject non-UTF-8 (GBK/latin1) files to prevent corruption", () => {
+  const workDir = makeTempDir("agent-mcp-p6-enc-");
+  try {
+    // GBK bytes for "你好" (invalid UTF-8 sequence)
+    const gbkBytes = Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x0a]);
+    fs.writeFileSync(path.join(workDir, "gbk.txt"), gbkBytes);
+    const ws = new Workspace(workDir, false);
+
+    assert.throws(
+      () => editTool(ws, { max_read_bytes: 1024 * 1024 }, { path: "gbk.txt", oldString: "a", newString: "b" }),
+      /Refusing to edit non-UTF-8 file/,
+    );
+    assert.throws(
+      () =>
+        applyPatch(
+          ws,
+          { max_read_bytes: 1024 * 1024 },
+          "*** Begin Patch\n*** Update File: gbk.txt\n@@\n-a\n+b\n*** End Patch",
+        ),
+      /Refusing to patch non-UTF-8 file/,
+    );
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("applyPatch rejects duplicate target paths within the same patch", () => {
+  const workDir = makeTempDir("agent-mcp-p6-dup-");
+  try {
+    fs.writeFileSync(path.join(workDir, "a.txt"), "one\ntwo\n", "utf8");
+    const ws = new Workspace(workDir, false);
+    assert.throws(
+      () =>
+        applyPatch(
+          ws,
+          { max_read_bytes: 1024 * 1024 },
+          [
+            "*** Begin Patch",
+            "*** Update File: a.txt",
+            "@@",
+            "-one",
+            "+ONE",
+            "*** Update File: a.txt",
+            "@@",
+            "-two",
+            "+TWO",
+            "*** End Patch",
+          ].join("\n"),
+        ),
+      /Duplicate path in patch/,
+    );
+    // Original file remains untouched.
+    assert.equal(fs.readFileSync(path.join(workDir, "a.txt"), "utf8"), "one\ntwo\n");
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("TransferStore prunes orphan .transfer-* staging directories on startup", () => {
+  const workDir = makeTempDir("agent-mcp-p6-tr-ws-");
+  const stagingRoot = makeTempDir("agent-mcp-p6-tr-st-");
+  try {
+    const orphan = path.join(stagingRoot, ".transfer-orphan-deadbeef");
+    fs.mkdirSync(orphan, { recursive: true });
+    fs.writeFileSync(path.join(orphan, "part.bin"), "leftover");
+
+    const ws = new Workspace(workDir, false);
+    const store = new TransferStore(ws, stagingRoot);
+    store.close();
+    assert.equal(fs.existsSync(orphan), false);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(stagingRoot, { recursive: true, force: true });
+  }
+});
+
+test("verifyPkceS256 rejects non-RFC-7636 characters and AuthStore caps pendingCsrf", async () => {
+  const nonAscii = "é".repeat(45);
+  const challenge = crypto.createHash("sha256").update(nonAscii, "ascii").digest("base64url");
+  assert.equal(verifyPkceS256(nonAscii, challenge), false);
+
+  const rootDir = makeTempDir("agent-mcp-p6-oauth-");
+  try {
+    await runInitConfig([
+      "--root-dir",
+      rootDir,
+      "--non-interactive",
+      "--port",
+      "8766",
+      "--password",
+      "Phase6-Admin-Pass!",
+      "--client-name",
+      "Test",
+      "--redirect-uri",
+      "https://example.test/cb",
+    ]);
+    const cfg = loadConfig({ rootDir, argv: [], env: {} });
+    const store = new AuthStore({
+      authFile: cfg.authFile,
+      oauthClientsFile: cfg.oauthClientsFile,
+      oauthTokensFile: cfg.oauthTokensFile,
+    });
+    for (let i = 0; i < 300; i += 1) {
+      store.createPendingAuthorization({ clientId: "c", redirectUri: "https://example.test/cb" });
+    }
+    assert.ok(store.pendingCsrf.size <= 256);
+
+    // GET /authorize rate limit triggers after 30 hits in 60s.
+    const now = Date.now();
+    for (let i = 0; i < 30; i += 1) {
+      assert.equal(store.checkAuthorizeGetLimit("203.0.113.10", now).allowed, true);
+    }
+    assert.equal(store.checkAuthorizeGetLimit("203.0.113.10", now).allowed, false);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig rejects invalid numeric fields instead of silently producing NaN", () => {
+  const rootDir = makeTempDir("agent-mcp-p6-cfg-");
+  try {
+    fs.mkdirSync(path.join(rootDir, "config"), { recursive: true });
+    fs.writeFileSync(
+      path.join(rootDir, "config", "server.json"),
+      JSON.stringify({ max_read_bytes: "oops" }),
+      "utf8",
+    );
+    assert.throws(() => loadConfig({ rootDir, argv: [], env: {} }), /Invalid max_read_bytes/);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("ControllerManager handles spawn failure without crashing the process", async () => {
+  if (process.platform !== "win32") return;
+  const dir = makeTempDir("agent-mcp-p6-ctrl-");
+  const badExe = path.join(dir, "not-a-valid-exe.exe");
+  try {
+    fs.writeFileSync(badExe, "not-an-exe");
+    const mgr = new ControllerManager(badExe, { host: LOOPBACK, port: 31999 });
+    await assert.rejects(() => mgr.ensure(), /could not start controller|did not answer|exited/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

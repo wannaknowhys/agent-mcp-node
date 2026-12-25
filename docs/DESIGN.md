@@ -73,7 +73,9 @@ Every request to `/mcp` extracts `Authorization: Bearer <token>`:
 1. Compute `SHA-256(token)` and check against `static_bearer_hashes`.
 2. If not matched, check against active non-expired OAuth `access_token` hashes.
 3. If neither matches, respond `401 Unauthorized` with
-   `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp"`.
+   `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource"`
+   (both `/.well-known/oauth-protected-resource` and
+   `/.well-known/oauth-protected-resource/mcp` are served).
 
 ### 3.3 Static OAuth 2.0 Endpoints (DCR Disabled)
 - `GET /.well-known/oauth-protected-resource` and
@@ -101,17 +103,29 @@ Every request to `/mcp` extracts `Authorization: Bearer <token>`:
     (no forced rotation) for compatibility with clients such as Gemini Web that
     expect stable refresh tokens.
 
-## 4. Failure Modes & Dispositions
+## 4. Failure Modes, Trust Boundary & Dispositions
 
+- **Host-shell trust boundary**: `agent-mcp-node` is an authenticated personal
+  host-operations MCP server. `work_dir` / `allow_outside_root: false` acts as
+  a guardrail against accidental file-tool mistakes, **not** an OS sandbox—the
+  `shell` tool executes commands as the server OS user with full host access.
+  The real security boundary is the TLS reverse proxy + Bearer/OAuth
+  authentication layer.
 - **Missing or invalid config/secrets at startup**: Abort immediately with an
   actionable message directing the operator to run `npm run init-config`.
+  Numeric config fields are strictly validated (never silently coerced to `NaN`).
   Never start in an unauthenticated state.
-- **Brute-force attempts on `/authorize`**: Sliding-window rate limiter per
-  client IP and globally; returns `429 Too Many Requests` with `Retry-After`.
+- **Brute-force & flood attempts on `/authorize`**: Sliding-window rate limiter
+  on both `GET /authorize` and failed `POST /authorize` attempts (per client IP
+  resolved via `trusted_proxies`, plus global cap and bounded `pendingCsrf`
+  map); returns `429 Too Many Requests` with `Retry-After`.
 - **Audit logging**: Logs timestamp, auth mode (`static_bearer` vs `oauth`),
   client id, tool name, redacted arguments (keys matching `token`, `bearer`,
-  `secret`, `password`, `authorization`, `key`), duration, and outcome. Never
-  logs tool output bytes or raw secrets.
+  `secret`, `password`, `authorization`, `key`; body summaries for
+  `write`/`edit`/`patch`/`key-type`/`clipboard-set`; inline secret pattern
+  redaction for `shell.command`), duration, and outcome. Supports size + daily
+  UTC rotation with retention pruning (`audit_max_bytes`, `audit_rotate_daily`,
+  `audit_max_files`). Never logs tool output bytes or raw secrets.
 
 ## 5. Phased Delivery Plan
 
@@ -122,5 +136,15 @@ Every request to `/mcp` extracts `Authorization: Bearer <token>`:
 - **Phase 3**: Binary transfer (`transfer_issue` + streamed `/transfer/:tid/:fid`
   with per-session temporary bearer), `computer` (TCP JSON-RPC to local desktop
   controller), `webfetch` (`defuddle` + SSRF protection), and `websearch`.
-- **Phase 4**: Full regression verification on isolated test port before
+- **Phase 4**: Full regression verification on isolated test port and
   production cutover.
+- **Phase 5**: Security & operational hardening (`trusted_proxies`, tightened
+  default CORS & CSP `form-action`, canonical IPv6 SSRF checks, RFC 5987
+  `Content-Disposition`, rolling head+tail shell collector, `controller.exe`
+  auto-discovery, and size/daily audit log rotation).
+- **Phase 6**: Deep audit robustness (spawn error guards, audit body summaries
+  & inline secret redaction, `webfetch` decompression cap + legacy/tunnel IPv6
+  SSRF + total timeout, bounded Myers diff, non-UTF-8 edit rejection, patch
+  duplicate-path check & move rollback fix, atomic `EXDEV` transfer commit &
+  disconnect cleanup, `GET /authorize` rate limit & `pendingCsrf` cap, strict
+  numeric config validation).

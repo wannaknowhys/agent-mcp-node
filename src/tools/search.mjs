@@ -3,6 +3,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { ToolError, decodeText, looksBinary, normalizeNewlines } from "./workspace.mjs";
 
 const DEFAULT_LIMIT = 100;
@@ -370,9 +371,12 @@ function runRipgrep(workspace, targetPath, { pattern, include, caseSensitive, li
       }
     };
 
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+
     child.stdout.on("data", (chunk) => {
       if (capped) return;
-      const text = carry + chunk.toString("utf8");
+      const text = carry + stdoutDecoder.write(chunk);
       const lines = text.split(/\r?\n/);
       carry = lines.pop() ?? "";
       for (const line of lines) {
@@ -382,7 +386,7 @@ function runRipgrep(workspace, targetPath, { pattern, include, caseSensitive, li
     });
 
     child.stderr.on("data", (chunk) => {
-      if (stderr.length < 4096) stderr += chunk.toString("utf8");
+      if (stderr.length < 4096) stderr += stderrDecoder.write(chunk);
     });
 
     child.on("error", (err) => {
@@ -392,6 +396,9 @@ function runRipgrep(workspace, targetPath, { pattern, include, caseSensitive, li
 
     child.on("close", (code) => {
       clearTimeout(timer);
+      const rest = stdoutDecoder.end();
+      if (rest) carry += rest;
+      stderr += stderrDecoder.end();
       if (carry && !capped) processLine(carry);
       // rg exit codes: 0 = matches, 1 = no matches, 2 = error (unless killed by us on cap/timeout).
       if (code === 2 && !capped && !timedOut && matches.length === 0) {

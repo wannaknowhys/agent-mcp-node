@@ -109,6 +109,8 @@ export function randomToken(bytes = 32) {
   return crypto.randomBytes(bytes).toString("base64url");
 }
 
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
+
 /**
  * Verify PKCE S256 code_verifier against stored code_challenge.
  */
@@ -116,7 +118,7 @@ export function verifyPkceS256(codeVerifier, codeChallenge) {
   if (typeof codeVerifier !== "string" || typeof codeChallenge !== "string") {
     return false;
   }
-  if (codeVerifier.length < 43 || codeVerifier.length > 128) {
+  if (!PKCE_VERIFIER_RE.test(codeVerifier)) {
     return false;
   }
   const computed = crypto

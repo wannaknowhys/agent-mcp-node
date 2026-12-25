@@ -19,6 +19,9 @@ const REFRESH_TOKEN_TTL_S = 30 * 24 * 3600; // 30 days
 const RATE_WINDOW_MS = 5 * 60 * 1000;
 const RATE_MAX_FAILURES_PER_IP = 5;
 const RATE_MAX_FAILURES_GLOBAL = 20;
+const AUTHORIZE_GET_WINDOW_MS = 60 * 1000;
+const AUTHORIZE_GET_MAX_PER_IP = 30;
+const MAX_PENDING_CSRF = 256;
 
 function readJsonStrict(filePath, label) {
   if (!fs.existsSync(filePath)) return null;
@@ -60,6 +63,7 @@ export class AuthStore {
     // Sliding-window failed login timestamps
     this.ipFailures = new Map();
     this.globalFailures = [];
+    this.authorizeGetHits = new Map();
 
     this._loadSecrets();
     this._loadPersistedTokens();
@@ -284,10 +288,35 @@ export class AuthStore {
     return verifyPasswordScrypt(password, this.adminPasswordHash);
   }
 
+  checkAuthorizeGetLimit(ip, now = Date.now()) {
+    const cutoff = now - AUTHORIZE_GET_WINDOW_MS;
+    for (const [key, timestamps] of this.authorizeGetHits.entries()) {
+      const kept = timestamps.filter((ts) => ts > cutoff);
+      if (kept.length === 0) {
+        this.authorizeGetHits.delete(key);
+      } else {
+        this.authorizeGetHits.set(key, kept);
+      }
+    }
+    const list = this.authorizeGetHits.get(ip) || [];
+    if (list.length >= AUTHORIZE_GET_MAX_PER_IP) {
+      const retryAfterS = Math.ceil((list[0] + AUTHORIZE_GET_WINDOW_MS - now) / 1000);
+      return { allowed: false, retryAfterS: Math.max(1, retryAfterS) };
+    }
+    list.push(now);
+    this.authorizeGetHits.set(ip, list);
+    return { allowed: true, retryAfterS: 0 };
+  }
+
   // --- Ephemeral CSRF & authorization code management ---
 
   createPendingAuthorization(payload) {
     this._pruneEphemeral();
+    while (this.pendingCsrf.size >= MAX_PENDING_CSRF) {
+      const oldestKey = this.pendingCsrf.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingCsrf.delete(oldestKey);
+    }
     const csrfToken = randomToken(24);
     this.pendingCsrf.set(csrfToken, {
       ...payload,

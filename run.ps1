@@ -65,6 +65,10 @@ $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if (-not $nodeCmd) {
   throw "Node.js not found on PATH. Install Node.js >= 22 and retry."
 }
+$nodeVerRaw = (& $nodeCmd.Source -v 2>$null).Trim()
+if ($nodeVerRaw -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 22) {
+  throw "Node.js >= 22 is required (found '$nodeVerRaw'). Upgrade Node.js and retry."
+}
 
 $entry = Join-Path $InstallDir 'src\index.mjs'
 if (-not (Test-Path $entry)) {
