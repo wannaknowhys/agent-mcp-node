@@ -94,6 +94,12 @@ if ($PublicUrl) { $nodeArgs += @('--public-url', $PublicUrl) }
 if ($AllowOutsideRoot) { $nodeArgs += @('--allow-outside-root', $AllowOutsideRoot) }
 if ($ComputerController) { $nodeArgs += @('--computer-controller', $ComputerController) }
 
+# Isolate child-process temporary files under data\temp (process-local only).
+$TempDir = Join-Path $InstallDir 'data\temp'
+New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
+$env:TEMP = $TempDir
+$env:TMP = $TempDir
+
 $elevTag = if (Test-IsAdmin) { '[ADMIN]' } else { '[USER]' }
 Write-Host "Starting agent-mcp-node $elevTag in $InstallDir ..." -ForegroundColor Green
 & $nodeCmd.Source @nodeArgs
