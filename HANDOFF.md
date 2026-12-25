@@ -4,6 +4,12 @@
 
 **Muse、Gemini、ChatGPT 接手必读。用户只批准 agent-mcp-node。每个新项目必须先询问用户，未经逐项批准不得扩展范围、改项目根或借 shell 代为派单。** 不自动合并、推送、部署或重启。用户特批本次功能测试通过后本地合并和重启 8765，不是长期发布许可。任何本项目改动都要同步更新 HANDOFF.md 并一同提交。下方旧日志是历史背景。
 
+### 上线复核（2026-12-25 17:48 CST）
+
+- 功能提交 5376e50 已快进合并至本机 feature/google-owner-oauth，未推送。回退分支 backup/pre-collab-5376e50，原配置备份 data/pre-collab-5376e50.json（本机私有，严禁输出或提交）。已启用 collaboration。再次部署时不要依赖 MCP 自身后台 shell 在停止宿主后完成重启，本次曾遇到 502，由用户在本机启动原计划任务后恢复。
+- ChatGPT 通过现有生产 OAuth 验证 health 返回 collaboration=agent-mcp-node，8765 正常监听，控制器 private-pipe ping=pong，任务库已创建。独立回环 OAuth 实例 tools/list 共 18 项，6 项 collab_*，collab_board 和 collab_models 可调用，CLI 目录返回 9 个模型。原聊天的工具列表仍是旧版，需要在各客户端刷新连接并新开会话。不能视为三个网页已联调成功。
+- 两个不同分支若都要修改本文件，各自在顶部写独立交接小节，集成时保留双方记录。不要把任务正文、凭据、私有配置写入 Git。
+
 ### 网页 AI 工作流程
 
 1. 单次查询、截图、普通非开发任务直接用 MCP。开发先读 collab_board，查看自己的 you 标识和重叠任务。默认每页 25 条，用 offset 翻页。请勿同时直接编辑生产目录。任务板按 OAuth client_id 派生身份区分，不能把 User-Agent 当作身份。不同网页共用同一 OAuth 客户端时视为同一领取人。
