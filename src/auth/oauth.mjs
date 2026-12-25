@@ -304,7 +304,6 @@ export async function handleOAuthRequest(req, res, url, { config, authStore, aud
 
     const slot = authStore.reserveLoginSlot(ip);
     if (!slot.allowed) {
-      // Restore CSRF token so a legitimately rate-limited user doesn't lose state unnecessarily.
       audit.log({ event: "oauth_authorize_rate_limited", ip });
       sendJson(
         res,

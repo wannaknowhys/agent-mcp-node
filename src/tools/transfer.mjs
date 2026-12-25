@@ -135,7 +135,11 @@ function commitStagingFile(stagingPath, targetPath) {
         }
         throw copyErr;
       }
-      fs.unlinkSync(stagingPath);
+      try {
+        fs.unlinkSync(stagingPath);
+      } catch {
+        // Best-effort staging cleanup after atomic rename already committed targetPath.
+      }
     } else {
       throw err;
     }
@@ -545,7 +549,8 @@ export class TransferStore {
         resolve();
       };
 
-      stream.on("error", () => {
+      stream.on("error", (err) => {
+        this._failGrant(session, grant, `download stream error: ${err?.message ?? err}`);
         if (!res.writableEnded) res.destroy();
         finish();
       });

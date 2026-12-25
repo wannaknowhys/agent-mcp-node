@@ -246,6 +246,11 @@ export function writeTool(workspace, config, { path: rawPath, content }) {
       throw new ToolError(`Refusing to overwrite binary file: ${disp}`);
     }
     const decoded = decodeText(existing);
+    if (decoded.encoding === "latin1") {
+      throw new ToolError(
+        `Refusing to overwrite non-UTF-8 file '${disp}' (convert to UTF-8 or UTF-16 first to prevent encoding corruption).`,
+      );
+    }
     bom = decoded.bom;
     encoding = decoded.encoding;
   }

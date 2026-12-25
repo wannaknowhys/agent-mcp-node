@@ -13,6 +13,7 @@
   "audit_rotate_daily": true,
   "audit_max_files": 14,
   "allow_outside_root": false,
+  "allow_private_web": false,
   "max_read_bytes": 10485760,
   "transfer_max_file_bytes": 1073741824,
   "transfer_max_bundle_bytes": 5368709120,

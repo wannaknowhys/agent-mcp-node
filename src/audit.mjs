@@ -18,18 +18,42 @@ export function summarizeTextForAudit(text) {
   return `[redacted text: ${bytes} bytes, sha256=${digest}]`;
 }
 
+const URL_SENSITIVE_PARAM_RE = /(token|bearer|secret|password|passwd|auth|cookie|key|credential|sig|signature|jwt)/i;
+
+export function redactUrlSecrets(rawUrl) {
+  if (typeof rawUrl !== "string") return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username) parsed.username = "redacted";
+    if (parsed.password) parsed.password = "redacted";
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (URL_SENSITIVE_PARAM_RE.test(key)) {
+        parsed.searchParams.set(key, "[redacted]");
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return redactInlineSecrets(rawUrl);
+  }
+}
+
 export function redactInlineSecrets(text) {
   if (typeof text !== "string") return text;
   let out = text;
   // Authorization header values (Bearer / Basic)
-  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]");
+  out = out.replace(/\b(Bearer|Basic)\s+[^\s'"]{8,}/gi, "$1 [redacted]");
   // JWT tokens (three base64url segments starting with eyJ)
   out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted:jwt]");
   // Well-known API token prefixes
   out = out.replace(/\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[redacted:key]");
-  // Inline key=value secret assignments
+  // Sensitive URL query parameters (e.g. ?token=... or &api_key=...)
   out = out.replace(
-    /\b(password|passwd|secret|token|api[_-]?key|client[_-]?secret)\s*([=:])\s*(['"]?)[^\s'"]{6,}\3/gi,
+    /([?&])([A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|key|auth|sig|signature|jwt)[A-Za-z0-9_.-]*)=([^&\s'"]+)/gi,
+    "$1$2=[redacted]",
+  );
+  // Inline key=value secret assignments (stop at '&' so adjacent URL query params are preserved)
+  out = out.replace(
+    /\b(password|passwd|secret|token|api[_-]?key|client[_-]?secret)\s*([=:])\s*(['"]?)[^\s'"&]{6,}\3/gi,
     "$1$2[redacted]",
   );
   return out;
@@ -50,6 +74,10 @@ export function sanitizeToolArgsForAudit(toolName, args) {
     copy.patchText = summarizeTextForAudit(copy.patchText);
   } else if (toolName === "shell" && typeof copy.command === "string") {
     copy.command = redactInlineSecrets(copy.command);
+  } else if (toolName === "webfetch" && typeof copy.url === "string") {
+    copy.url = redactUrlSecrets(copy.url);
+  } else if (toolName === "websearch" && typeof copy.query === "string") {
+    copy.query = redactInlineSecrets(copy.query);
   } else if (
     toolName === "computer" &&
     (copy.op === "key-type" || copy.op === "clipboard-set") &&

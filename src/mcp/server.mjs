@@ -2,11 +2,11 @@
 
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { sanitizeToolArgsForAudit } from "../audit.mjs";
+import { redactInlineSecrets, sanitizeToolArgsForAudit } from "../audit.mjs";
 import { registerAllTools } from "../tools/index.mjs";
 
 export const SERVER_NAME = "agent-mcp-node";
-export const SERVER_VERSION = "0.3.2";
+export const SERVER_VERSION = "0.3.3";
 
 /**
  * Register a tool with automatic timing and redacted JSONL audit logging.
@@ -45,7 +45,7 @@ export function registerAuditedTool(server, audit, { name, description, inputSch
           client_id: clientId,
           auth_mode: authMode,
           args: sanitizeToolArgsForAudit(name, args ?? {}),
-          error: err?.message ?? String(err),
+          error: redactInlineSecrets(err?.message ?? String(err)),
         });
         return {
           isError: true,

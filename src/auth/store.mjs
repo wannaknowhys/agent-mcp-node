@@ -26,6 +26,7 @@ const AUTHORIZE_GET_MAX_PER_IP = 30;
 const TOKEN_RATE_WINDOW_MS = 60 * 1000;
 const TOKEN_RATE_MAX_PER_IP = 30;
 const MAX_PENDING_CSRF = 256;
+const MAX_RATE_MAP_ENTRIES = 1024;
 
 function readJsonStrict(filePath, label) {
   if (!fs.existsSync(filePath)) return null;
@@ -334,24 +335,44 @@ export class AuthStore {
     };
   }
 
-  checkTokenRateLimit(ip, now = Date.now()) {
-    const cutoff = now - TOKEN_RATE_WINDOW_MS;
-    for (const [key, timestamps] of this.tokenHits.entries()) {
-      const kept = timestamps.filter((ts) => ts > cutoff);
-      if (kept.length === 0) {
-        this.tokenHits.delete(key);
-      } else {
-        this.tokenHits.set(key, kept);
+  _checkSlidingWindowMap(map, ip, windowMs, maxPerIp, now) {
+    const cutoff = now - windowMs;
+    if (map.size > 64) {
+      for (const [key, timestamps] of map.entries()) {
+        const kept = timestamps.filter((ts) => ts > cutoff);
+        if (kept.length === 0) {
+          map.delete(key);
+        } else if (kept.length !== timestamps.length) {
+          map.set(key, kept);
+        }
       }
     }
-    const list = this.tokenHits.get(ip) || [];
-    if (list.length >= TOKEN_RATE_MAX_PER_IP) {
-      const retryAfterS = Math.ceil((list[0] + TOKEN_RATE_WINDOW_MS - now) / 1000);
+    const list = (map.get(ip) || []).filter((ts) => ts > cutoff);
+    if (list.length >= maxPerIp) {
+      map.set(ip, list);
+      const retryAfterS = Math.ceil((list[0] + windowMs - now) / 1000);
       return { allowed: false, retryAfterS: Math.max(1, retryAfterS) };
     }
+    if (!map.has(ip)) {
+      while (map.size >= MAX_RATE_MAP_ENTRIES) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) break;
+        map.delete(oldestKey);
+      }
+    }
     list.push(now);
-    this.tokenHits.set(ip, list);
+    map.set(ip, list);
     return { allowed: true, retryAfterS: 0 };
+  }
+
+  checkTokenRateLimit(ip, now = Date.now()) {
+    return this._checkSlidingWindowMap(
+      this.tokenHits,
+      ip,
+      TOKEN_RATE_WINDOW_MS,
+      TOKEN_RATE_MAX_PER_IP,
+      now,
+    );
   }
 
   async verifyAdminPassword(password) {
@@ -360,23 +381,13 @@ export class AuthStore {
   }
 
   checkAuthorizeGetLimit(ip, now = Date.now()) {
-    const cutoff = now - AUTHORIZE_GET_WINDOW_MS;
-    for (const [key, timestamps] of this.authorizeGetHits.entries()) {
-      const kept = timestamps.filter((ts) => ts > cutoff);
-      if (kept.length === 0) {
-        this.authorizeGetHits.delete(key);
-      } else {
-        this.authorizeGetHits.set(key, kept);
-      }
-    }
-    const list = this.authorizeGetHits.get(ip) || [];
-    if (list.length >= AUTHORIZE_GET_MAX_PER_IP) {
-      const retryAfterS = Math.ceil((list[0] + AUTHORIZE_GET_WINDOW_MS - now) / 1000);
-      return { allowed: false, retryAfterS: Math.max(1, retryAfterS) };
-    }
-    list.push(now);
-    this.authorizeGetHits.set(ip, list);
-    return { allowed: true, retryAfterS: 0 };
+    return this._checkSlidingWindowMap(
+      this.authorizeGetHits,
+      ip,
+      AUTHORIZE_GET_WINDOW_MS,
+      AUTHORIZE_GET_MAX_PER_IP,
+      now,
+    );
   }
 
   // --- Ephemeral CSRF & authorization code management ---

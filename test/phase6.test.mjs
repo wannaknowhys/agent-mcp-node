@@ -9,12 +9,12 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 import { loadConfig } from "../src/config.mjs";
-import { sanitizeToolArgsForAudit } from "../src/audit.mjs";
+import { redactInlineSecrets, sanitizeToolArgsForAudit } from "../src/audit.mjs";
 import { verifyPkceS256 } from "../src/auth/crypto.mjs";
 import { AuthStore } from "../src/auth/store.mjs";
 import { isPrivateIp, decompressBody, isBlockedPort, assertHtmlParseSize } from "../src/tools/web.mjs";
 import { Workspace, makeUnifiedDiff } from "../src/tools/workspace.mjs";
-import { editTool } from "../src/tools/files.mjs";
+import { editTool, writeTool } from "../src/tools/files.mjs";
 import { applyPatch } from "../src/tools/patch.mjs";
 import { globTool } from "../src/tools/search.mjs";
 import { TransferStore } from "../src/tools/transfer.mjs";
@@ -309,5 +309,78 @@ test("globTool stops cleanly when maxEntries scan cap is reached", () => {
     assert.match(text, /scan stopped after 5 entries/);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("writeTool rejects overwriting non-UTF-8 (GBK/latin1) files without corrupting them", () => {
+  const workDir = makeTempDir("agent-mcp-p6-write-enc-");
+  try {
+    const gbkPath = path.join(workDir, "gbk.txt");
+    const gbkBytes = Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0x0a]);
+    fs.writeFileSync(gbkPath, gbkBytes);
+    const ws = new Workspace(workDir, false);
+
+    assert.throws(
+      () => writeTool(ws, { max_read_bytes: 1024 * 1024 }, { path: "gbk.txt", content: "你好\n" }),
+      /Refusing to overwrite non-UTF-8 file/,
+    );
+    assert.equal(fs.readFileSync(gbkPath).equals(gbkBytes), true);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("audit redaction covers webfetch URL secrets, punctuated Bearer tokens, and error messages", () => {
+  const wf = sanitizeToolArgsForAudit("webfetch", {
+    url: "https://alice:topsecret@x.test/path?token=supersecretvalue123&page=2",
+  });
+  assert.equal(wf.url.includes("supersecretvalue123"), false);
+  assert.equal(wf.url.includes("topsecret"), false);
+  assert.ok(wf.url.includes("page=2"));
+
+  const sh = sanitizeToolArgsForAudit("shell", {
+    command: "curl -H 'Authorization: Bearer abcdefgh!TRAILINGSECRET' https://example.com",
+  });
+  assert.equal(sh.command.includes("TRAILINGSECRET"), false);
+  assert.ok(sh.command.includes("Bearer [redacted]"));
+
+  const errMsg = redactInlineSecrets("HTTP 403 fetching https://x.test/api?api_key=leakme9999&ok=1");
+  assert.equal(errMsg.includes("leakme9999"), false);
+  assert.ok(errMsg.includes("api_key=[redacted]"));
+  assert.ok(errMsg.includes("ok=1"));
+});
+
+test("AuthStore caps authorizeGetHits and tokenHits map size under multi-IP flood", async () => {
+  const rootDir = makeTempDir("agent-mcp-p6-mapcap-");
+  try {
+    await runInitConfig([
+      "--root-dir",
+      rootDir,
+      "--non-interactive",
+      "--port",
+      "8766",
+      "--password",
+      "Phase6-Admin-Pass!",
+      "--client-name",
+      "Test",
+      "--redirect-uri",
+      "https://example.test/cb",
+    ]);
+    const cfg = loadConfig({ rootDir, argv: [], env: {} });
+    const store = new AuthStore({
+      authFile: cfg.authFile,
+      oauthClientsFile: cfg.oauthClientsFile,
+      oauthTokensFile: cfg.oauthTokensFile,
+    });
+    const now = Date.now();
+    for (let i = 0; i < 1200; i += 1) {
+      const ip = `198.51.${Math.floor(i / 256)}.${i % 256}`;
+      store.checkAuthorizeGetLimit(ip, now);
+      store.checkTokenRateLimit(ip, now);
+    }
+    assert.ok(store.authorizeGetHits.size <= 1024);
+    assert.ok(store.tokenHits.size <= 1024);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });

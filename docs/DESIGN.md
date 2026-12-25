@@ -120,12 +120,13 @@ Every request to `/mcp` extracts `Authorization: Bearer <token>`:
   resolved via `trusted_proxies`, plus global cap and bounded `pendingCsrf`
   map); returns `429 Too Many Requests` with `Retry-After`.
 - **Audit logging**: Logs timestamp, auth mode (`static_bearer` vs `oauth`),
-  client id, tool name, redacted arguments (keys matching `token`, `bearer`,
-  `secret`, `password`, `authorization`, `key`; body summaries for
-  `write`/`edit`/`patch`/`key-type`/`clipboard-set`; inline secret pattern
-  redaction for `shell.command`), duration, and outcome. Supports size + daily
-  UTC rotation with retention pruning (`audit_max_bytes`, `audit_rotate_daily`,
-  `audit_max_files`). Never logs tool output bytes or raw secrets.
+  client id, tool name, best-effort redacted arguments (keys matching `token`,
+  `bearer`, `secret`, `password`, `authorization`, `key`; body summaries for
+  `write`/`edit`/`patch`/`key-type`/`clipboard-set`; URL userinfo & sensitive
+  query parameter redaction for `webfetch`; inline secret pattern redaction for
+  `shell.command`, `websearch.query`, and error strings), duration, and outcome.
+  Supports size + daily UTC rotation with retention pruning (`audit_max_bytes`,
+  `audit_rotate_daily`, `audit_max_files`). Never logs tool output bytes.
 
 ## 5. Phased Delivery Plan
 
