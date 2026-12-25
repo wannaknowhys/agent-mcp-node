@@ -22,7 +22,8 @@
 - [x] `websearch` (DuckDuckGo HTML/Lite compatibility, zero extra dependencies)
 - [x] Automated end-to-end regression tests (`test/phase3.test.mjs`)
 
-## Phase 4: Production Cutover
-- [ ] Full 11-tool regression pass across both static Bearer and OAuth 2.0 clients
-- [ ] Windows launch scripts (`run.bat`, `run.ps1`, `run_uac.bat`)
-- [ ] Cutover from legacy server port
+## Phase 4: Production Cutover Preparation
+- [x] Full 11-tool regression pass across both static Bearer and OAuth 2.0 PKCE clients (`test/phase4.test.mjs`)
+- [x] Windows launch scripts (`run.bat`, `run.ps1`, `run_uac.bat`)
+- [x] Live `host.py` client compatibility verification on isolated test port
+- [ ] User-controlled cutover from legacy server port (when ready)
