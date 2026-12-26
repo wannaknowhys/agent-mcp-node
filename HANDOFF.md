@@ -1,6 +1,18 @@
 # Personal Agent MCP 交接记录
 
 
+## 2026-12-25 | P1 review and integration (01 + 02 + 03)
+
+- Reviewed the three board tasks (all done; clean task worktrees) against the P0 integration base f993536 on feature/google-owner-oauth. Source commits P1-01 0e044f5, P1-02 9abe707, P1-03 fa19785 were cherry-picked into integration/p1-20261225 as f8a5f36, a9e7a6e and f1042c6. Original worktrees retained. Resolved integration.mjs and lease-guard.mjs overlaps; all changes local, without routing coding through MCP.
+- P1-01: content fingerprints include staged/working-tree evidence, incomplete inspections report unknown rather than false deletion/unchanged, special filenames are safe and token-like keys are redacted. Async recovery scans share a process snapshot and use bounded concurrency; cursor v2 uses immutable task IDs so heartbeats cannot move unvisited rows behind the cursor. Live changes still require a fresh scan.
+- P1-02: quota recovery uses the Codex app-server authenticated account and ordinaryUsageAllowed observation, never reset timestamps/model catalog/credits alone, and retains quota gates on unknown readings. Ordinary app-server startup could not be verified against the actual local account in the restricted execution environment; RPC simulations and fallback regressions pass. Verify a real read-only observation in deployment environment before relying on auto-resume.
+- P1-03: OAuth grant-family sessions bind leases; expired legacy unbound Web leases require owner approval when a new grant is presented. Cross-session Web takeover requires a short-lived, task/rev/generation/target-bound local approval file; in-flight operation or pending dispatch blocks takeover; old session cannot poll/cancel/reconcile the new queue. Canonical local approval path is checked; ordinary write/upload/explicit shell paths are protected. This is controlled MCP operation isolation, not OS-level isolation from unrestricted administrator shell access. Full-permission default and general dangerous confirmation policy unchanged.
+- Integration fixes are included in f1042c6 and 399a9de. The latter also fixes conservative stop-proof classification, verifies worktree before takeover, and updates the same-session test fixture to bind the OAuth grant without weakening assertions. Additional regression tests cover unstable cursor order, incomplete checkpoint evidence, special filenames, old session queue operations, local approval path and legacy claims.
+- Verification: final full npm test: 164 total, 161 passed, 3 failed, 0 skipped (45.6 s); the same pre-existing sandbox-only failures as P0: symlink creation EPERM in collab-inflight and collab-security, and real OS process creation-time unavailable via CIM in collab-security. All P1 tests pass; no assertion removed or skipped to conceal failures. New combined recovery/takeover targeted run 21/21. Synthetic recovery test: sync max event-loop lag 2248.7 ms vs async 47.6 ms; heartbeat timer latency 20.5 ms (not production HTTP latency). Three Windows failures still need a privileged isolated rerun.
+- No push, deployment, live restart, or production binary replacement; existing P0 first-rollout constraints still apply.
+
+
+
 ## 2026-12-25 | P0 integration (01 + 02 + 04)
 
 - Base a0c925a on feature/google-owner-oauth. All three tasks marked done; their worktrees were clean. Source commits: P0-01 718bb31 / 9df5328, P0-02 669aaa2, P0-04 1f97093. Cherry-picked to an isolated integration worktree before integrating into feature/google-owner-oauth. Overlaps in Board/HTTP server were reconciled so the directory lock precedes DB access, readiness follows recovery, and the same guard binds in-flight operations.
