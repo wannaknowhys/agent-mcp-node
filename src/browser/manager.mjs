@@ -17,6 +17,12 @@ import {
   validateNavigationUrl,
   withTimeout,
 } from "./lifecycle.mjs";
+import {
+  DEFAULT_CDP_TIMEOUT_MS,
+  connectConfiguredChromium,
+  resolveCdpEndpointConfig,
+  validateCdpEndpointId,
+} from "./cdp.mjs";
 import { defaultRefRegistry } from "./refs.mjs";
 import { BrowserSession } from "./session.mjs";
 import { TabRegistry } from "./tab-registry.mjs";
@@ -30,6 +36,7 @@ export class BrowserManager {
     config = {},
     audit = null,
     playwright = null,
+    connectCdp = null,
     identityValidator = null,
     diagnostics = null,
     refRegistry = defaultRefRegistry,
@@ -39,6 +46,14 @@ export class BrowserManager {
     platform = process.platform,
   } = {}) {
     this.config = resolveBrowserConfig(config);
+    const nested = config?.browser && typeof config.browser === "object" ? config.browser : {};
+    this.cdpEndpoints = resolveCdpEndpointConfig(nested.cdpEndpoints ?? config?.browser_cdp_endpoints);
+    this.cdpTimeoutMs = normalizeTimeoutMs(
+      nested.cdpTimeoutMs ?? config?.browser_cdp_timeout_ms,
+      DEFAULT_CDP_TIMEOUT_MS,
+      { max: 300_000, name: "cdpTimeoutMs" },
+    );
+    this.connectCdp = typeof connectCdp === "function" ? connectCdp : connectConfiguredChromium;
     this.audit = audit;
     this.injectedPlaywright = playwright;
     this.playwrightModule = playwright;
@@ -250,6 +265,18 @@ export class BrowserManager {
     });
   }
 
+  _enrichTabSummary(summary) {
+    if (!summary) return summary;
+    const session = this.sessions.get(summary.sessionId);
+    const isExternalTab = Boolean(session?.isExternalTab(summary.tabId));
+    const ownership = session?.isExternal ? (isExternalTab ? "external" : "cdp-owned") : "owned";
+    return {
+      ...summary,
+      external: isExternalTab,
+      ownership,
+    };
+  }
+
   _adoptPage(session, page, {
     url = undefined,
     title = "",
@@ -258,6 +285,7 @@ export class BrowserManager {
     ownerSessionKey = null,
     leaseGeneration = null,
     source = "initial",
+    external = false,
   } = {}) {
     if (!page) return null;
     const existing = this.tabRegistry.findByPage(page);
@@ -265,8 +293,11 @@ export class BrowserManager {
 
     const currentCount = this.tabRegistry.countForSession(session.sessionId) + this._reservedTabsFor(session.sessionId);
     if (this.draining || session.closed || currentCount >= this.config.limits.maxTabsPerSession) {
-      this._safeClosePage(page).catch(() => {});
-      this._logAudit("browser_popup_rolled_back", {
+      // Never close pages in externally attached CDP browsers.
+      if (!session.isExternal) {
+        this._safeClosePage(page).catch(() => {});
+      }
+      this._logAudit(session.isExternal ? "browser_external_tab_skipped" : "browser_popup_rolled_back", {
         sessionId: session.sessionId,
         source,
         reason: this.draining ? "draining" : session.closed ? "session_closed" : "tab_limit",
@@ -293,6 +324,9 @@ export class BrowserManager {
       ownerSessionKey,
       leaseGeneration,
     });
+    if (external) {
+      session.markExternalTab(entry.tabId);
+    }
     const dispose = this._attachDiagnosticsIfConfigured(page, {
       tabId: entry.tabId,
       sessionId: session.sessionId,
@@ -388,7 +422,7 @@ export class BrowserManager {
       sessionList.push(session.summarize(this.tabRegistry.countForSession(session.sessionId)));
     }
 
-    const tabs = this.tabRegistry.list(sessionId ? { sessionId } : {});
+    const tabs = this.tabRegistry.list(sessionId ? { sessionId } : {}).map((t) => this._enrichTabSummary(t));
     return {
       state: this.state,
       enabled: this.config.enabled,
@@ -396,7 +430,13 @@ export class BrowserManager {
       defaultMode: this.config.defaultMode,
       defaultHeadless: this.config.defaultHeadless,
       version: this.playwrightModule?.version ?? null,
-      capabilities,
+      capabilities: {
+        ...capabilities,
+        cdp: {
+          configuredEndpoints: Object.keys(this.cdpEndpoints),
+          timeoutMs: this.cdpTimeoutMs,
+        },
+      },
       sessions: sessionList,
       sessionCount: sessionList.length,
       tabs,
@@ -583,6 +623,158 @@ export class BrowserManager {
     return { session, reused: false };
   }
 
+  async _connectCdpSession({ endpointId, timeoutMs }, callContext = {}) {
+    const id = validateCdpEndpointId(endpointId);
+    const endpoint = this.cdpEndpoints[id];
+    if (!endpoint) {
+      const configured = Object.keys(this.cdpEndpoints);
+      const hint = configured.length > 0
+        ? `Configured endpoints: ${configured.join(", ")}.`
+        : "No CDP endpoints are configured in browser_cdp_endpoints.";
+      throw new BrowserError(
+        ERROR_CODES.INVALID_ARGUMENT,
+        `Unknown CDP endpointId "${id}". ${hint}`,
+      );
+    }
+
+    const compatKey = `cdp|${id}`;
+    const existing = this._findCompatibleSession(compatKey);
+    if (existing) {
+      const tabs = this.tabRegistry.list({ sessionId: existing.sessionId }).map((t) => this._enrichTabSummary(t));
+      return { session: existing, reused: true, tabs, unadoptedExternalTabs: 0 };
+    }
+
+    if (this.launchingByKey.has(compatKey)) {
+      const session = await this.launchingByKey.get(compatKey);
+      const tabs = this.tabRegistry.list({ sessionId: session.sessionId }).map((t) => this._enrichTabSummary(t));
+      return { session, reused: true, tabs, unadoptedExternalTabs: 0 };
+    }
+
+    const activeCount = Array.from(this.sessions.values()).filter(
+      (s) => !s.closed && s.state !== BROWSER_STATES.DEGRADED,
+    ).length;
+    if (activeCount + this.launchingByKey.size >= this.config.limits.maxSessions) {
+      throw new BrowserError(
+        ERROR_CODES.RESOURCE_LIMIT,
+        `Session limit reached (maxSessions=${this.config.limits.maxSessions}). Close an unused session first.`,
+      );
+    }
+
+    const boundedTimeout = normalizeTimeoutMs(timeoutMs, this.cdpTimeoutMs, {
+      max: 300_000,
+      name: "timeoutMs",
+    });
+
+    let unadoptedExternalTabs = 0;
+    const promise = (async () => {
+      this.launchingCount += 1;
+      this._recomputeState();
+      let conn = null;
+      try {
+        const playwright = await this._loadPlaywright();
+        if (this.draining) {
+          throw new BrowserError(ERROR_CODES.DRAINING, "BrowserManager began draining before CDP connect.");
+        }
+
+        conn = await this.connectCdp(endpoint, {
+          playwright,
+          timeoutMs: boundedTimeout,
+          signal: callContext?.signal ?? null,
+        });
+
+        if (this.draining) {
+          await conn.disconnect?.({ timeoutMs: this.config.limits.closeTimeoutMs }).catch(() => {});
+          conn = null;
+          throw new BrowserError(
+            ERROR_CODES.DRAINING,
+            "BrowserManager drained while CDP connect was in progress; connection was cleanly disconnected.",
+          );
+        }
+
+        const session = new BrowserSession({
+          mode: "cdp",
+          profile: id,
+          profileDir: null,
+          channel: conn.channel ?? endpoint.channel ?? undefined,
+          headless: false,
+          compatKey,
+          browser: conn.browser,
+          context: conn.context,
+          ownership: "cdp",
+          endpointId: id,
+          endpointUrl: conn.endpointUrl,
+          disconnectFn: conn.disconnect,
+          now: this.now,
+        });
+
+        this.sessions.set(session.sessionId, session);
+
+        // Adopt pre-existing external tabs without ever closing extras.
+        for (const page of session.getPages()) {
+          const adopted = this._adoptPage(session, page, { source: "external", external: true });
+          if (!adopted) {
+            unadoptedExternalTabs += 1;
+          } else {
+            let title = "";
+            try {
+              if (typeof page.title === "function") title = await page.title();
+            } catch {
+              // ignore unreadable title on external tab
+            }
+            if (title) this.tabRegistry.syncMetadata(adopted.tabId, { title });
+          }
+        }
+
+        if (typeof conn.context?.on === "function") {
+          conn.context.on("page", (popupPage) => {
+            if (session.closed) return;
+            const handlePopup = () => {
+              if (session.closed || this.tabRegistry.findByPage(popupPage)) return;
+              this._adoptPage(session, popupPage, { source: "external-popup", external: true });
+              if (!session.closed) this._persistSession(session);
+            };
+            if (this._reservedTabsFor(session.sessionId) > 0) {
+              setImmediate(handlePopup);
+            } else {
+              handlePopup();
+            }
+          });
+        }
+        if (typeof conn.browser?.on === "function") {
+          conn.browser.on("disconnected", () => {
+            if (!session.closed) {
+              this._handleSessionDisconnect(session, `CDP endpoint "${id}" disconnected.`);
+            }
+          });
+        }
+
+        this._persistSession(session, { status: BROWSER_STATES.READY });
+        this._logAudit("browser_cdp_connected", {
+          sessionId: session.sessionId,
+          endpointId: id,
+          endpointUrl: conn.endpointUrl,
+          externalTabCount: session.externalTabIds.size,
+          unadoptedExternalTabs,
+        });
+        return session;
+      } catch (err) {
+        if (conn?.disconnect) {
+          await conn.disconnect({ timeoutMs: this.config.limits.closeTimeoutMs }).catch(() => {});
+        }
+        throw err;
+      } finally {
+        this.launchingCount = Math.max(0, this.launchingCount - 1);
+        this.launchingByKey.delete(compatKey);
+        this._recomputeState();
+      }
+    })();
+
+    this.launchingByKey.set(compatKey, promise);
+    const session = await promise;
+    const tabs = this.tabRegistry.list({ sessionId: session.sessionId }).map((t) => this._enrichTabSummary(t));
+    return { session, reused: false, tabs, unadoptedExternalTabs };
+  }
+
   async _closeSession(sessionId) {
     const session = this.sessions.get(sessionId);
     if (!session) {
@@ -632,6 +824,25 @@ export class BrowserManager {
         };
       }
 
+      case "connect": {
+        const { session, reused, tabs, unadoptedExternalTabs } = await this._connectCdpSession(
+          { endpointId: params?.endpointId, timeoutMs: params?.timeoutMs },
+          callContext,
+        );
+        return {
+          sessionId: session.sessionId,
+          endpointId: session.endpointId,
+          endpointUrl: session.endpointUrl,
+          reused,
+          external: true,
+          ownership: "cdp",
+          state: this.state,
+          session: session.summarize(this.tabRegistry.countForSession(session.sessionId)),
+          tabs,
+          unadoptedExternalTabs,
+        };
+      }
+
       case "close": {
         if (!params?.sessionId || typeof params.sessionId !== "string") {
           throw new BrowserError(ERROR_CODES.INVALID_ARGUMENT, "close requires explicit sessionId.");
@@ -641,7 +852,9 @@ export class BrowserManager {
 
       case "tabs": {
         return {
-          tabs: this.tabRegistry.list(params?.sessionId ? { sessionId: params.sessionId } : {}),
+          tabs: this.tabRegistry
+            .list(params?.sessionId ? { sessionId: params.sessionId } : {})
+            .map((t) => this._enrichTabSummary(t)),
         };
       }
 
@@ -739,7 +952,7 @@ export class BrowserManager {
           if (!session.closed) {
             this._persistSession(session);
           }
-          return this.tabRegistry.summarize(entry);
+          return this._enrichTabSummary(this.tabRegistry.summarize(entry));
         } catch (err) {
           if (entry) {
             this.tabRegistry.remove(entry.tabId);
@@ -765,7 +978,7 @@ export class BrowserManager {
             // non-fatal for headless/fake pages
           }
         }
-        return this.tabRegistry.summarize(entry);
+        return this._enrichTabSummary(this.tabRegistry.summarize(entry));
       }
 
       case "close-tab": {
@@ -773,7 +986,15 @@ export class BrowserManager {
         return this.tabRegistry.enqueue(existing.tabId, callContext?.signal, async (entry) => {
           this._validateOwnership(entry, callContext);
           const session = this.sessions.get(entry.sessionId);
+          if (session?.isExternalTab(entry.tabId)) {
+            throw new BrowserError(
+              ERROR_CODES.UNSUPPORTED,
+              `Refusing to close pre-existing external browser tab "${entry.tabId}"; disconnect the CDP session with op="close" instead.`,
+              { tabId: entry.tabId, sessionId: entry.sessionId, generation: entry.generation },
+            );
+          }
           this.tabRegistry.remove(entry.tabId);
+          session?.removeTabOwnership?.(entry.tabId);
           await this._safeClosePage(entry.page);
           if (session && !session.closed) {
             this._persistSession(session);
@@ -797,7 +1018,7 @@ export class BrowserManager {
           if (session && !session.closed) {
             this._persistSession(session);
           }
-          return updated;
+          return this._enrichTabSummary(updated);
         });
       }
 

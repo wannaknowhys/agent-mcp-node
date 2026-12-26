@@ -62,3 +62,15 @@ health/readyz 也绝不启动浏览器，按需启动。
 `staging/`）、会话/tab/在途上限与超时、`browser_max_download_bytes`
 （0 = 继承 `transfer_max_file_bytes`）。上传/下载经工作区与协作
 lease/in-flight 守卫，绝不覆盖已有目标文件。
+
+可选 CDP 连接（`browser` `op="connect"`，PW-05）：在 `config/server.json` 中通过
+`browser_cdp_endpoints`（例如 `{"dev-chrome": "http://127.0.0.1:9222"}`）和
+`browser_cdp_timeout_ms`（默认 `10000`）显式配置本机 loopback 调试端点。仅接受
+`127.0.0.1`、`localhost` 或 `::1` 且不含内嵌凭据的 URL。服务绝不自动开启调试端口，
+绝不读取/复制/修改用户默认 profile，拒绝用 `close-tab` 关闭外部已有标签页，且在
+`close`/服务关闭时仅断开 CDP 连接，绝不终止外部浏览器或关闭用户标签页。Chrome 136+
+（及基于 Chromium 的 Edge）会忽略默认 user data directory 上的
+`--remote-debugging-port`，因此必须显式指定独立的非默认 `--user-data-dir`，例如：
+`chrome.exe --remote-debugging-port=9222 --user-data-dir=C:\temp\cdp-profile`。
+CDP 不可用或连接失败时，原生 `persistent`/`ephemeral` 模式仍正常工作。本机已验证
+Chrome `159.0.8154.113`（Edge `159.0.4402.78` 已安装；托管 Chromium 未安装）。

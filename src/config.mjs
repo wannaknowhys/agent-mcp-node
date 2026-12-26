@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { resolveCdpEndpointConfig } from "./browser/cdp.mjs";
 
 export const DEFAULT_CONFIG = Object.freeze({
   work_dir: ".",
@@ -45,6 +46,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   browser_nav_timeout_ms: 45000,
   browser_drain_timeout_ms: 15000,
   browser_max_download_bytes: 0,
+  browser_cdp_endpoints: {},
+  browser_cdp_timeout_ms: 10000,
   dangerous_confirm: false,
   dangerous_confirm_popup: false,
 });
@@ -63,6 +66,8 @@ const BROWSER_ALIASES = {
   browser_nav_timeout_ms: "navTimeoutMs",
   browser_drain_timeout_ms: "drainTimeoutMs",
   browser_max_download_bytes: "maxDownloadBytes",
+  browser_cdp_endpoints: "cdpEndpoints",
+  browser_cdp_timeout_ms: "cdpTimeoutMs",
 };
 const FILE_KEYS = new Set([...Object.keys(DEFAULT_CONFIG), "owner_file", "browser"]);
 const BROWSER_KEYS = new Set(Object.values(BROWSER_ALIASES));
@@ -298,6 +303,26 @@ export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
     throw new Error("Invalid browser_profile: expected a 1–64 character profile name without path separators or traversal.");
   }
   const browserDataDir = str("browser_data_dir", "BROWSER_DATA_DIR").trim();
+  const rawCdpEndpoints = pick("browser_cdp_endpoints", "BROWSER_CDP_ENDPOINTS");
+  let parsedCdpEndpoints = rawCdpEndpoints;
+  if (typeof rawCdpEndpoints === "string") {
+    const trimmed = rawCdpEndpoints.trim();
+    if (!trimmed) {
+      parsedCdpEndpoints = {};
+    } else {
+      try {
+        parsedCdpEndpoints = JSON.parse(trimmed);
+      } catch {
+        throw new Error("Invalid browser_cdp_endpoints: expected a JSON object mapping endpointId to a loopback URL.");
+      }
+    }
+  }
+  let browserCdpEndpoints;
+  try {
+    browserCdpEndpoints = resolveCdpEndpointConfig(parsedCdpEndpoints);
+  } catch (err) {
+    throw new Error(`Invalid browser_cdp_endpoints: ${err?.message || String(err)}`);
+  }
   const ownerFile = pick("owner_file", "MCP_OWNER_FILE");
   const stateless = bool("stateless", "STATELESS");
   const trustedProxies = list("trusted_proxies", "TRUSTED_PROXIES");
@@ -350,6 +375,8 @@ export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
     browser_drain_timeout_ms: int("browser_drain_timeout_ms", "BROWSER_DRAIN_TIMEOUT_MS", 1, MAX_TIMEOUT_MS),
     // 0 = inherit transfer_max_file_bytes at the integration layer.
     browser_max_download_bytes: int("browser_max_download_bytes", "BROWSER_MAX_DOWNLOAD_BYTES", 0),
+    browser_cdp_endpoints: browserCdpEndpoints,
+    browser_cdp_timeout_ms: int("browser_cdp_timeout_ms", "BROWSER_CDP_TIMEOUT_MS", 1, MAX_TIMEOUT_MS),
     dangerous_confirm: bool("dangerous_confirm", "DANGEROUS_CONFIRM"),
     dangerous_confirm_popup: bool("dangerous_confirm_popup", "DANGEROUS_CONFIRM_POPUP"),
   };

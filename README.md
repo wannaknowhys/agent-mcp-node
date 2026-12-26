@@ -66,3 +66,20 @@ Configuration (`config/server.json`, see `config/server.example.json`):
 `browser_max_download_bytes` (0 = inherit `transfer_max_file_bytes`).
 Downloads/uploads go through the workspace and collaboration lease/in-flight
 guards and never overwrite an existing destination.
+
+Optional CDP attach (`browser` `op="connect"`, PW-05): configure explicit
+loopback-only debugging endpoints in `config/server.json` via
+`browser_cdp_endpoints` (e.g. `{"dev-chrome": "http://127.0.0.1:9222"}`) and
+`browser_cdp_timeout_ms` (default `10000`). Only `127.0.0.1`, `localhost`, or
+`::1` URLs without embedded credentials are accepted. The server never
+auto-opens debugging ports, never reads/copies/modifies your default profile,
+refuses `close-tab` on pre-existing external tabs, and disconnects cleanly on
+`close`/shutdown without terminating the external browser or closing user tabs.
+On Chrome 136+ (and Chromium-based Edge), `--remote-debugging-port` is ignored
+on the default user data directory, so start the browser explicitly with a
+dedicated non-default `--user-data-dir`, e.g.:
+`chrome.exe --remote-debugging-port=9222 --user-data-dir=C:\temp\cdp-profile`.
+If CDP is unavailable or fails to connect, native `persistent`/`ephemeral`
+browser modes keep working normally. Verified locally with Chrome
+`159.0.8154.113` (Edge `159.0.4402.78` installed; managed Chromium not
+installed).

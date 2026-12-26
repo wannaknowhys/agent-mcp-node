@@ -13,6 +13,10 @@ export class BrowserSession {
     compatKey,
     browser = null,
     context,
+    ownership = "owned",
+    endpointId = null,
+    endpointUrl = null,
+    disconnectFn = null,
     now = () => Date.now(),
   }) {
     this.sessionId = sessionId;
@@ -24,6 +28,11 @@ export class BrowserSession {
     this.compatKey = compatKey;
     this.ownedBrowser = browser;
     this.ownedContext = context;
+    this.ownership = ownership === "cdp" ? "cdp" : "owned";
+    this.endpointId = endpointId || null;
+    this.endpointUrl = endpointUrl || null;
+    this.disconnectFn = typeof disconnectFn === "function" ? disconnectFn : null;
+    this.externalTabIds = new Set();
     this.state = BROWSER_STATES.READY;
     this.createdAt = new Date(now()).toISOString();
     this.updatedAt = this.createdAt;
@@ -31,6 +40,22 @@ export class BrowserSession {
     this.lastError = null;
     this.closed = false;
     this.now = now;
+  }
+
+  get isExternal() {
+    return this.ownership === "cdp";
+  }
+
+  markExternalTab(tabId) {
+    if (tabId) this.externalTabIds.add(tabId);
+  }
+
+  isExternalTab(tabId) {
+    return Boolean(tabId) && this.externalTabIds.has(tabId);
+  }
+
+  removeTabOwnership(tabId) {
+    if (tabId) this.externalTabIds.delete(tabId);
   }
 
   isCompatible({ compatKey }) {
@@ -69,6 +94,28 @@ export class BrowserSession {
     const errors = [];
     const boundMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_BROWSER_LIMITS.closeTimeoutMs;
 
+    // For externally attached CDP browsers, ONLY disconnect the CDP transport.
+    // Never call context.close() or browser.close() directly on external browsers
+    // or close pre-existing user tabs.
+    if (this.isExternal) {
+      if (this.disconnectFn) {
+        try {
+          const res = await withTimeout(() => this.disconnectFn({ timeoutMs: boundMs }), {
+            timeoutMs: boundMs,
+            message: `cdp.disconnect timed out after ${boundMs}ms`,
+            sessionId: this.sessionId,
+          });
+          if (res && Array.isArray(res.errors) && res.errors.length > 0) {
+            errors.push(...res.errors);
+          }
+        } catch (err) {
+          errors.push(`cdp.disconnect: ${err?.message || String(err)}`);
+        }
+      }
+      this.updatedAt = new Date(this.now()).toISOString();
+      return { ok: errors.length === 0, disconnected: true, external: true, errors };
+    }
+
     if (this.ownedContext && typeof this.ownedContext.close === "function") {
       try {
         await withTimeout(() => this.ownedContext.close(), {
@@ -101,11 +148,20 @@ export class BrowserSession {
     return {
       sessionId: this.sessionId,
       mode: this.mode,
+      ownership: this.ownership,
+      external: this.isExternal,
       profile: this.profile,
       channel: this.channel ?? "chromium",
       headless: this.headless,
       state: this.state,
       tabCount,
+      ...(this.isExternal
+        ? {
+            endpointId: this.endpointId,
+            endpointUrl: this.endpointUrl,
+            externalTabCount: this.externalTabIds.size,
+          }
+        : {}),
       createdAt: this.createdAt,
       updatedAt: this.updatedAt,
       lastCrashAt: this.lastCrashAt,

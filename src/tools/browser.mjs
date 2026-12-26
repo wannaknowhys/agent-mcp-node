@@ -28,16 +28,13 @@ import { leaseState, sessionIdentity } from "../collab/lease.mjs";
 import { convertPngToGeminiJpeg, isGeminiUserAgent } from "./computer.mjs";
 
 export const LIFECYCLE_OPS = Object.freeze([
-  "launch", "status", "close", "tabs", "new-tab", "switch-tab", "close-tab", "handoff-tab",
+  "launch", "connect", "status", "close", "tabs", "new-tab", "switch-tab", "close-tab", "handoff-tab",
 ]);
 
-// "connect" is the P1 CDP adapter (PW-05): listed so callers get a structured
-// UNSUPPORTED instead of a schema error, never silently routed elsewhere.
 export const BROWSER_OPS = Object.freeze([
   ...LIFECYCLE_OPS,
   ...PAGE_ACTION_OPS,
   ...ARTIFACT_OPS,
-  "connect",
 ]);
 
 const KNOWN_CODES = new Set([
@@ -115,6 +112,8 @@ function browserConfigFrom(config = {}) {
     navTimeoutMs: config.browser_nav_timeout_ms ?? nested.navTimeoutMs,
     drainTimeoutMs: config.browser_drain_timeout_ms ?? nested.drainTimeoutMs,
     closeTimeoutMs: config.browser_close_timeout_ms ?? nested.closeTimeoutMs,
+    cdpEndpoints: config.browser_cdp_endpoints ?? nested.cdpEndpoints,
+    cdpTimeoutMs: config.browser_cdp_timeout_ms ?? nested.cdpTimeoutMs,
   };
 }
 
@@ -466,12 +465,6 @@ export function createBrowserRuntime({
   async function handle(op, params = {}, callContext = {}) {
     if (params === null || params === undefined) params = {};
     if (typeof params !== "object" || Array.isArray(params)) throw invalidArgument("params must be an object");
-    if (op === "connect") {
-      throw new BrowserToolError(
-        "UNSUPPORTED",
-        "CDP connect is the P1 adapter (PW-05) and is not part of the P0 browser tool; use launch/new-tab.",
-      );
-    }
     if (closed && op !== "status") {
       throw new BrowserToolError("DRAINING", "Browser runtime is closed/draining and rejects new operations.");
     }
@@ -599,6 +592,7 @@ export function registerBrowserTool(server, registerAuditedTool, {
       "Playwright browser automation in an isolated dedicated profile (never the user's own browser). " +
       "Prefer snapshot + ref/selector ({role,name}|{label}|{placeholder}|{text}|{testId}|{css}, optional frame) over coordinates. " +
       "Lifecycle: launch {mode?:persistent|ephemeral,profile?,channel?:chrome|msedge,headless?} -> sessionId; " +
+      "connect {endpointId,timeoutMs?} (explicitly configured loopback CDP endpoint only; disconnect never kills external browser or closes user tabs); " +
       "new-tab {sessionId,url?,taskId?} -> tabId; tabs/status/switch-tab/close-tab/handoff-tab {tabId,targetTaskId?}/close {sessionId}. " +
       "Page ops require explicit tabId: navigate/back/forward/reload, snapshot, find, extract, click, fill, type, press, select, hover, scroll, wait, check, uncheck, batch (<=12 same-tab steps). " +
       "Artifact ops require explicit tabId: screenshot (image/resource + JSON metadata), upload {paths}, download {ref|selector,destination?}, console, network, evaluate, trace-start, trace-stop. " +

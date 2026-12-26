@@ -41,6 +41,8 @@
   "browser_nav_timeout_ms": 45000,
   "browser_drain_timeout_ms": 15000,
   "browser_max_download_bytes": 0,
+  "browser_cdp_endpoints": {},
+  "browser_cdp_timeout_ms": 10000,
   "dangerous_confirm": false,
   "dangerous_confirm_popup": false
 }
