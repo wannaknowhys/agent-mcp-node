@@ -70,6 +70,44 @@ function checkDesktop({ config, controllerManager, adminDesktopExpected = false 
   }
 }
 
+function checkBrowser({ config, browserRuntime, browserManager }) {
+  const runtime = browserRuntime ?? null;
+  const manager = browserManager ?? runtime?.manager ?? null;
+  if (!runtime && !manager) {
+    // Reporter not wired with a browser runtime (unit tests): not a failure.
+    return { enabled: false, ready: true, status: "disabled" };
+  }
+  // Status probe only: readiness never launches the browser, and an idle
+  // (not-yet-launched) browser does not make the MCP unready (design §2).
+  let summary;
+  try {
+    summary = runtime
+      ? runtime.statusSummary()
+      : (() => {
+          const s = manager.status();
+          return {
+            enabled: s.enabled, state: s.state, draining: s.draining,
+            sessionCount: s.sessionCount, tabCount: s.tabCount, inFlight: s.inFlight,
+          };
+        })();
+  } catch {
+    return { enabled: true, ready: true, status: "degraded", state: "degraded" };
+  }
+  if (!summary.enabled || config?.browser_enabled === false) {
+    return { enabled: false, ready: true, status: "disabled", state: "disabled" };
+  }
+  const closing = summary.draining || summary.state === "closing";
+  return {
+    enabled: true,
+    ready: !closing,
+    status: closing ? "draining" : summary.state,
+    state: summary.state,
+    sessionCount: summary.sessionCount ?? 0,
+    tabCount: summary.tabCount ?? 0,
+    inFlight: summary.inFlight ?? 0,
+  };
+}
+
 export function createReadinessReporter({
   instanceId = resolveInstanceId(),
   pid = process.pid,
@@ -78,6 +116,8 @@ export function createReadinessReporter({
   authStore,
   board,
   controllerManager,
+  browserRuntime = null,
+  browserManager = null,
   adminDesktopExpected = false,
   isDraining = () => false,
   inFlightCount = () => 0,
@@ -87,6 +127,7 @@ export function createReadinessReporter({
     const oauth = checkOAuth({ config, authStore });
     const collaboration = checkCollaboration({ config, board });
     const desktop = desktopProbe ?? checkDesktop({ config, controllerManager, adminDesktopExpected });
+    const browser = checkBrowser({ config, browserRuntime, browserManager });
     const httpComponent = {
       enabled: true,
       ready: !draining,
@@ -94,7 +135,7 @@ export function createReadinessReporter({
       inFlight: Math.max(0, Number(inFlightCount()) || 0),
     };
 
-    const enabledChecks = [httpComponent, oauth, collaboration, desktop].filter((c) => c.enabled);
+    const enabledChecks = [httpComponent, oauth, collaboration, desktop, browser].filter((c) => c.enabled);
     const allEnabledReady = enabledChecks.every((c) => c.ready);
     const status = draining ? "draining" : allEnabledReady ? "ok" : "degraded";
     const ready = !draining && allEnabledReady;
@@ -115,6 +156,7 @@ export function createReadinessReporter({
         oauth,
         collaboration,
         desktop,
+        browser,
       },
     };
   }

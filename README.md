@@ -38,3 +38,31 @@ The only root BAT launcher is `Start-Muse-Desktop.bat`. The existing elevated `M
 - FRP target: `powershell.exe -NoProfile -File scripts/Show-FrpTarget.ps1`
 
 See [docs/DESIGN.md](docs/DESIGN.md) for architecture and security details, and [TODO.md](TODO.md) for phased progress.
+
+## Browser automation (Playwright, optional)
+
+The single `browser` MCP tool drives a dedicated Playwright Chromium profile
+(never your own browser/profile) with semantic snapshot/ref actions:
+`launch`/`new-tab` return explicit `sessionId`/`tabId`; page and artifact ops
+(`snapshot`, `click`, `fill`, `screenshot`, `upload`, `download`, `console`,
+`network`, `evaluate`, `trace-start`/`trace-stop`, `batch`, ...) require an
+explicit `tabId`. Results are structured JSON; write targets must resolve
+uniquely. See [PLAYWRIGHT_DESIGN.md](PLAYWRIGHT_DESIGN.md) for the contract.
+
+Setup: `npm ci --ignore-scripts` installs the pinned `playwright` package
+without downloading a browser. Check what is usable with
+`node scripts/install-browser.mjs --check`; install the managed Chromium
+explicitly with `node scripts/install-browser.mjs --install`, or set
+`browser_channel` to `chrome`/`msedge` to use an installed browser. The
+server never downloads a browser silently and never launches one for
+health/readyz; launch is on demand.
+
+Configuration (`config/server.json`, see `config/server.example.json`):
+`browser_enabled` (default true), `browser_mode`
+(`persistent`|`ephemeral`), `browser_channel` (empty = managed Chromium),
+`browser_headless`, `browser_profile`, `browser_data_dir` (empty =
+`<dataDir>/browser`, holding `profiles/`, `downloads/`, `sessions/`,
+`traces/`, `staging/`), session/tab/in-flight limits and timeouts, and
+`browser_max_download_bytes` (0 = inherit `transfer_max_file_bytes`).
+Downloads/uploads go through the workspace and collaboration lease/in-flight
+guards and never overwrite an existing destination.

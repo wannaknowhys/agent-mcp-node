@@ -926,15 +926,27 @@ export class WorktreeWriteGuard {
   }
 
   beginUpload(binding, targetPath) {
+    return this.beginArtifact(binding, targetPath, "upload");
+  }
+
+  /**
+   * Register a browser download/trace (or upload) landing in a task
+   * worktree as in-flight, so claim/handoff/takeover/complete/cancel stay
+   * blocked until it commits or is discarded (PW-04). Ordinary paths have
+   * no binding and stay fully compatible (returns null).
+   */
+  beginArtifact(binding, targetPath, kind = "browser-download") {
     if (!binding) return null;
     if (!this.board.inflightStore) {
-      throw new ToolError("Upload denied: in-flight registry unavailable for task worktree upload.");
+      throw new ToolError(
+        `Browser artifact denied: in-flight registry unavailable for task worktree ${kind}.`,
+      );
     }
     return this.board.inflightStore.begin({
       taskId: binding.taskId,
       owner: binding.owner,
       generation: binding.generation,
-      kind: "upload",
+      kind,
       target: targetPath,
     });
   }

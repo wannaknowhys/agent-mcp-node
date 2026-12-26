@@ -38,3 +38,27 @@
 - FRP 目标检查：`powershell.exe -NoProfile -File scripts/Show-FrpTarget.ps1`
 
 架构与安全设计见 [docs/DESIGN.md](docs/DESIGN.md)，分阶段进度见 [TODO.md](TODO.md)。
+
+## 浏览器自动化（Playwright，可选）
+
+单个 `browser` MCP 工具驱动专用 Playwright Chromium profile（绝不使用用户
+自己的浏览器/profile），提供语义快照/ref 操作：`launch`/`new-tab` 返回显式
+`sessionId`/`tabId`；页面与产物操作（`snapshot`、`click`、`fill`、
+`screenshot`、`upload`、`download`、`console`、`network`、`evaluate`、
+`trace-start`/`trace-stop`、`batch` 等）必须显式传 `tabId`。结果为结构化
+JSON，写目标必须唯一解析。契约见 [PLAYWRIGHT_DESIGN.md](PLAYWRIGHT_DESIGN.md)。
+
+安装：`npm ci --ignore-scripts` 只装锁定的 `playwright` 包、不下载浏览器。
+用 `node scripts/install-browser.mjs --check` 查看可用浏览器；托管 Chromium
+需显式运行 `node scripts/install-browser.mjs --install`，或把
+`browser_channel` 设为 `chrome`/`msedge` 使用已装浏览器。服务绝不静默下载，
+health/readyz 也绝不启动浏览器，按需启动。
+
+配置（`config/server.json`，见 `config/server.example.json`）：
+`browser_enabled`（默认 true）、`browser_mode`
+（`persistent`|`ephemeral`）、`browser_channel`（空 = 托管 Chromium）、
+`browser_headless`、`browser_profile`、`browser_data_dir`（空 =
+`<dataDir>/browser`，含 `profiles/`、`downloads/`、`sessions/`、`traces/`、
+`staging/`）、会话/tab/在途上限与超时、`browser_max_download_bytes`
+（0 = 继承 `transfer_max_file_bytes`）。上传/下载经工作区与协作
+lease/in-flight 守卫，绝不覆盖已有目标文件。

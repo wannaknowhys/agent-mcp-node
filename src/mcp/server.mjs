@@ -71,6 +71,7 @@ export function createMcpServer({
   transferStore = null,
   controllerManager = null,
   board = null,
+  browserRuntime = null,
 }) {
   const server = new McpServer(
     {
@@ -103,6 +104,10 @@ export function createMcpServer({
         platform: process.platform,
         stateless: config.stateless,
         collaboration: board ? "agent-mcp-node" : false,
+        // Status only: health never launches the browser (PW-04).
+        browser: browserRuntime
+          ? browserRuntime.statusSummary()
+          : { enabled: config.browser_enabled !== false, state: "idle" },
         auth_mode: authInfo?.extra?.mode ?? authContext?.mode ?? "unknown",
         client_id: authInfo?.clientId ?? authContext?.clientId ?? "unknown",
         timestamp: new Date().toISOString(),
@@ -121,14 +126,18 @@ export function createMcpServer({
     },
   });
 
-  // Register Phase 2 + Phase 3 tools.
-  registerAllTools(server, registerAuditedTool, {
+  // Register Phase 2 + Phase 3 tools (incl. the single browser tool; the
+  // HTTP layer passes one shared runtime across stateless requests).
+  const registered = registerAllTools(server, registerAuditedTool, {
     config,
     audit,
     authContext,
     transferStore,
     controllerManager,
+    board,
+    browserRuntime,
   });
+  server.browserRuntime = registered?.browserRuntime ?? browserRuntime;
 
   if (board) registerCollaboration(board,server,registerAuditedTool,audit,authContext);
   return server;

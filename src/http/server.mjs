@@ -13,6 +13,7 @@ import { ControllerManager } from "../tools/computer.mjs";
 import { createReadinessReporter } from "../readiness.mjs";
 import { createShutdownCoordinator } from "../shutdown.mjs";
 import { handleWebUiRequest } from "../webui/routes.mjs";
+import { createBrowserRuntime } from "../tools/browser.mjs";
 
 function buildAllowedHosts(config) {
   const hosts = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -106,6 +107,7 @@ export function createHttpServer({
   shutdown = undefined,
   instanceId = undefined,
   adminDesktopExpected = false,
+  browserRuntime = undefined,
 }) {
   const allowedHosts = buildAllowedHosts(config);
   // Shared across stateless transports, scoped to this HTTP server.
@@ -115,7 +117,7 @@ export function createHttpServer({
   // in-flight, and revalidates lease generation synchronously at commit.
   const stagingRoot = path.join(config.dataDir, "transfer-staging");
   const board = config.collaboration === true ? new Board(config) : null;
-  let transferStore, activeController;
+  let transferStore, activeController, activeBrowserRuntime;
   try {
     const writeGuard = board ? (board.writeGuard ??= new WorktreeWriteGuard(board, actor)) : null;
     if (writeGuard) workspace.setGuard(writeGuard);
@@ -138,6 +140,19 @@ export function createHttpServer({
         : config.computer_controller
           ? new ControllerManager(config.computer_controller)
           : null;
+
+    // One BrowserManager for this HTTP server instance, shared across
+    // stateless MCP requests (design §2). Construction never launches a
+    // browser; launch is on demand via the browser tool.
+    activeBrowserRuntime = browserRuntime !== undefined
+      ? browserRuntime
+      : createBrowserRuntime({
+          config, audit, board, workspace,
+          writeGuard: board?.writeGuard ?? null, transferStore,
+        });
+    activeBrowserRuntime?.bindDeps?.({
+      board, workspace, writeGuard: board?.writeGuard ?? null, transferStore,
+    });
   } catch (error) {
     try { transferStore?.close(); } finally { board?.close(); }
     throw error;
@@ -146,7 +161,10 @@ export function createHttpServer({
   const activeShutdown =
     shutdown ??
     createShutdownCoordinator({
-      getActiveJobs: () => board?.countActiveWork() ?? 0,
+      // Drain waits for real browser operations too, including ones whose
+      // MCP client already disconnected (manager in-flight count).
+      getActiveJobs: () =>
+        (board?.countActiveWork() ?? 0) + (activeBrowserRuntime?.inFlightCount() ?? 0),
     });
 
   const activeReadiness =
@@ -157,6 +175,7 @@ export function createHttpServer({
       authStore,
       board,
       controllerManager: activeController,
+      browserRuntime: activeBrowserRuntime,
       adminDesktopExpected,
       isDraining: () => activeShutdown.isDraining(),
       inFlightCount: () => activeShutdown.inFlightCount(),
@@ -295,6 +314,7 @@ export function createHttpServer({
             transferStore,
             controllerManager: activeController,
             board,
+            browserRuntime: activeBrowserRuntime,
           });
           const transport = new NodeStreamableHTTPServerTransport({
             sessionIdGenerator: undefined,
@@ -342,12 +362,18 @@ export function createHttpServer({
   server.readiness = activeReadiness;
   server.shutdown = activeShutdown;
   server.board = board;
+  server.browserRuntime = activeBrowserRuntime;
+  server.browserManager = activeBrowserRuntime?.manager ?? null;
 
   // The listening event is synchronous before any request can be processed.
   // Keep this hook ahead of callers' listen callbacks.
   server.collaborationReady = !board;
   server.collaborationInstanceId = board?.instance.id ?? null;
   const dispose = () => {
+    // Close only browser resources this server created/owns. Drain has
+    // already waited for in-flight operations on the graceful path; the
+    // runtime close is idempotent with the shutdown coordinator's call.
+    try { activeBrowserRuntime?.close({ drain: false }).catch(() => {}); } catch { /* ignore */ }
     try { transferStore.close(); } finally { board?.close(); }
   };
   const onBindError = () => dispose();

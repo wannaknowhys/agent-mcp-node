@@ -30,6 +30,19 @@ export const DEFAULT_CONFIG = Object.freeze({
   transfer_ttl_max_s: 7200,
   transfer_ttl_margin: 1.5,
   computer_controller: "",
+  browser_enabled: true,
+  browser_mode: "persistent",
+  browser_channel: "",
+  browser_headless: false,
+  browser_profile: "default",
+  browser_data_dir: "",
+  browser_max_sessions: 3,
+  browser_max_tabs_per_session: 8,
+  browser_max_in_flight: 6,
+  browser_action_timeout_ms: 30000,
+  browser_nav_timeout_ms: 45000,
+  browser_drain_timeout_ms: 15000,
+  browser_max_download_bytes: 0,
   dangerous_confirm: false,
   dangerous_confirm_popup: false,
 });
@@ -162,6 +175,16 @@ export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
     configuredController ||
     (process.platform === "win32" && fs.existsSync(defaultController) ? defaultController : "");
 
+  // Browser keys: CLI > env > flat file key > nested "browser" object > default.
+  const pickBrowser = (key, envKey, nestedKey) => {
+    if (cli[key] !== undefined) return cli[key];
+    if (envKey && env[envKey] !== undefined && env[envKey] !== "") return env[envKey];
+    if (fileCfg[key] !== undefined) return fileCfg[key];
+    if (nestedKey && fileCfg.browser && typeof fileCfg.browser === "object"
+      && fileCfg.browser[nestedKey] !== undefined) return fileCfg.browser[nestedKey];
+    return DEFAULT_CONFIG[key];
+  };
+
   return {
     rootDir: baseDir,
     collaboration: fileCfg.collaboration === true && path.basename(baseDir) === "agent-mcp-node",
@@ -197,6 +220,49 @@ export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
     transfer_ttl_max_s: Number(pick("transfer_ttl_max_s")),
     transfer_ttl_margin: Number(pick("transfer_ttl_margin")),
     computer_controller: computerController,
+    // Playwright browser tool (PW-04). Flat browser_* keys win; a nested
+    // "browser": {...} object in server.json is accepted as a fallback.
+    // browser_data_dir empty means <dataDir>/browser. The browser launches
+    // on demand only; health/readyz never start it.
+    browser_enabled: parseBool(
+      pickBrowser("browser_enabled", "BROWSER_ENABLED", "enabled"),
+      true,
+    ),
+    browser_mode: String(
+      pickBrowser("browser_mode", "BROWSER_MODE", "defaultMode") ?? "persistent",
+    ).trim().toLowerCase(),
+    browser_channel: String(
+      pickBrowser("browser_channel", "BROWSER_CHANNEL", "defaultChannel") ?? "",
+    ).trim().toLowerCase(),
+    browser_headless: parseBool(
+      pickBrowser("browser_headless", "BROWSER_HEADLESS", "defaultHeadless"),
+      false,
+    ),
+    browser_profile: String(
+      pickBrowser("browser_profile", "BROWSER_PROFILE", "defaultProfile") ?? "default",
+    ).trim(),
+    browser_data_dir: (() => {
+      const raw = String(
+        pickBrowser("browser_data_dir", "BROWSER_DATA_DIR", "dataDir") ?? "",
+      ).trim();
+      return raw ? path.resolve(baseDir, raw) : path.join(dataDir, "browser");
+    })(),
+    browser_max_sessions: Number(pick("browser_max_sessions", "BROWSER_MAX_SESSIONS")),
+    browser_max_tabs_per_session: Number(
+      pick("browser_max_tabs_per_session", "BROWSER_MAX_TABS_PER_SESSION"),
+    ),
+    browser_max_in_flight: Number(pick("browser_max_in_flight", "BROWSER_MAX_IN_FLIGHT")),
+    browser_action_timeout_ms: Number(
+      pick("browser_action_timeout_ms", "BROWSER_ACTION_TIMEOUT_MS"),
+    ),
+    browser_nav_timeout_ms: Number(pick("browser_nav_timeout_ms", "BROWSER_NAV_TIMEOUT_MS")),
+    browser_drain_timeout_ms: Number(
+      pick("browser_drain_timeout_ms", "BROWSER_DRAIN_TIMEOUT_MS"),
+    ),
+    // 0 = inherit transfer_max_file_bytes at the integration layer.
+    browser_max_download_bytes: Number(
+      pick("browser_max_download_bytes", "BROWSER_MAX_DOWNLOAD_BYTES"),
+    ),
     dangerous_confirm: parseBool(pick("dangerous_confirm", "DANGEROUS_CONFIRM"), false),
     dangerous_confirm_popup: parseBool(
       pick("dangerous_confirm_popup", "DANGEROUS_CONFIRM_POPUP"),

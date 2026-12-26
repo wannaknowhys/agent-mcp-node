@@ -61,9 +61,17 @@ async function main() {
   let httpServer;
   const shutdownCoordinator = createShutdownCoordinator({
     drainTimeoutMs: Number(process.env.MCP_DRAIN_TIMEOUT_MS) || 15000,
-    getActiveJobs: () => httpServer?.board?.countActiveWork() ?? 0,
+    // Drain counts delegated/direct collaboration work plus real browser
+    // operations still in flight (even after an MCP client disconnect).
+    getActiveJobs: () =>
+      (httpServer?.board?.countActiveWork() ?? 0)
+      + (httpServer?.browserRuntime?.inFlightCount() ?? 0),
     onSaveProgress: async ({ signal, activeJobs, inFlight }) => {
-      audit.log({ event: "server_drain_start", signal, activeJobs, inFlight, instanceId });
+      audit.log({
+        event: "server_drain_start", signal, activeJobs, inFlight, instanceId,
+        browserInFlight: httpServer?.browserRuntime?.inFlightCount() ?? 0,
+        browserState: httpServer?.browserRuntime?.statusSummary()?.state ?? "disabled",
+      });
       httpServer?.board?.saveShutdownProgress();
     },
     onCloseServer: () =>
@@ -71,7 +79,15 @@ async function main() {
         if (!httpServer) return resolve();
         httpServer.close((err) => (err ? reject(err) : resolve()));
       }),
-    onCloseResources: () => {
+    onCloseResources: async () => {
+      // Close only browser sessions/contexts this server owns; persisted
+      // recovery metadata stays for inspection, actions are never replayed.
+      try {
+        await httpServer?.browserRuntime?.close({ drain: true });
+      } catch (err) {
+        audit.log({ event: "browser_close_error", instanceId });
+        console.error("Browser close error:", err.message);
+      }
       controllerManager?.close();
       authStore.close();
       removeInstanceMetadataIfOwned(runtimeStatePath, instanceId);
@@ -139,6 +155,7 @@ async function main() {
     "  Muse return  : same-origin review + one-time handoff",
     `  Public URL   : ${config.public_url}`,
     `  Audit log    : ${config.audit_log_path || "disabled"}`,
+    `  Browser      : ${config.browser_enabled === false ? "disabled" : `enabled (${config.browser_mode}, ${config.browser_channel || "chromium"}, ${config.browser_headless ? "headless" : "headed"}, on-demand)`}`,
   ].join("\n");
   process.stdout.write(`${summary}\n`);
 

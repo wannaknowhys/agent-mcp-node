@@ -11,6 +11,7 @@ import { ShellRunner } from "./shell.mjs";
 import { getSharedGuard } from "./confirm.mjs";
 import { COMPUTER_OPS, runComputerOp } from "./computer.mjs";
 import { webfetchTool, websearchTool } from "./web.mjs";
+import { createBrowserRuntime, registerBrowserTool } from "./browser.mjs";
 
 const TransferFileSpecSchema = z.object({
   path: z.string().describe("Target file path inside workspace."),
@@ -21,7 +22,10 @@ const TransferFileSpecSchema = z.object({
 export function registerAllTools(
   server,
   registerAuditedTool,
-  { config, audit, authContext = null, transferStore = null, controllerManager = null, board = null },
+  {
+    config, audit, authContext = null, transferStore = null,
+    controllerManager = null, board = null, browserRuntime = null,
+  },
 ) {
   const activeBoard = board ?? authContext?.board ?? null;
   const writeGuard = activeBoard
@@ -30,6 +34,13 @@ export function registerAllTools(
   const workspace = new Workspace(config.work_dir, config.allow_outside_root, {
     guard: writeGuard,
   });
+  // Production passes one runtime per HTTP server instance (shared across
+  // stateless requests). Direct createMcpServer callers get a per-server
+  // runtime; either way the manager launches on demand only.
+  const runtime = browserRuntime ?? createBrowserRuntime({
+    config, audit, board: activeBoard, workspace, writeGuard, transferStore,
+  });
+  runtime.bindDeps({ board: activeBoard, workspace, writeGuard, transferStore });
   const shellRunner = new ShellRunner(workspace, { inflightTracker: writeGuard });
   const dangerGuard = getSharedGuard({
     enabled: config.dangerous_confirm === true,
@@ -251,6 +262,8 @@ export function registerAllTools(
       webfetchTool(args, { allowPrivate: Boolean(config.allow_private_web) }),
   });
 
+  registerBrowserTool(server, registerAuditedTool, { audit, runtime, authContext });
+
   registerAuditedTool(server, audit, {
     name: "websearch",
     description:
@@ -268,4 +281,6 @@ export function registerAllTools(
     authContext,
     handler: async (args) => websearchTool(args),
   });
+
+  return { browserRuntime: runtime, workspace, writeGuard };
 }
