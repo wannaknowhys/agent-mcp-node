@@ -14,6 +14,8 @@
 // from page JS and are reported in `support.closedShadowDom`.
 
 import { BrowserActionError, invalidArgument, registryFor } from "./refs.mjs";
+import { redactText, redactUrl } from "./diagnostic.mjs";
+import { normalizeTimeoutMs, withTimeout } from "./lifecycle.mjs";
 import {
   buildLocator,
   describeElementInPage,
@@ -311,6 +313,13 @@ export async function snapshotPage(params = {}, tabContext) {
   if (!page) throw new BrowserActionError("BROWSER_OFFLINE", "tabContext.page is required");
   const maxNodes = validateLimit(params.maxNodes, SNAPSHOT_DEFAULT_MAX_NODES, SNAPSHOT_MAX_NODES, "maxNodes");
   const maxChars = validateLimit(params.maxChars, SNAPSHOT_DEFAULT_MAX_CHARS, SNAPSHOT_MAX_CHARS, "maxChars");
+  const defaultTimeout = Number.isFinite(tabContext?.limits?.actionTimeoutMs) && tabContext.limits.actionTimeoutMs > 0
+    ? tabContext.limits.actionTimeoutMs
+    : 30000;
+  const timeoutMs = normalizeTimeoutMs(params.timeoutMs, defaultTimeout);
+  const signal = tabContext?.signal ?? null;
+  const deadline = Date.now() + timeoutMs;
+  const remainingMs = () => Math.max(1, deadline - Date.now());
   const registry = registryFor(tabContext);
   const generation = registry.generation(tabContext);
 
@@ -323,22 +332,38 @@ export async function snapshotPage(params = {}, tabContext) {
       const scope = await resolveScope(tabContext, {
         frameSelector,
         scopeSelector,
-        timeoutMs: params.timeoutMs ?? 5000,
+        timeoutMs: Math.min(remainingMs(), 5000),
       });
       // Scope may be a FrameLocator (frame only) or a Locator (scope given).
       const rootLocator = typeof scope.evaluate === "function" ? scope : scope.locator("body");
-      raw = await rootLocator.evaluate(collectSnapshotInPage, {
-        maxNodes, includeHidden: Boolean(params.includeHidden),
-      });
+      raw = await withTimeout(
+        () => rootLocator.evaluate(collectSnapshotInPage, {
+          maxNodes, includeHidden: Boolean(params.includeHidden),
+        }),
+        {
+          timeoutMs: remainingMs(),
+          signal,
+          message: `snapshot timed out after ${timeoutMs}ms`,
+          outcomeUnknown: true,
+        },
+      );
     } else if (typeof page.evaluate === "function") {
-      raw = await page.evaluate(collectSnapshotInPage, {
-        maxNodes, includeHidden: Boolean(params.includeHidden),
-      });
+      raw = await withTimeout(
+        () => page.evaluate(collectSnapshotInPage, {
+          maxNodes, includeHidden: Boolean(params.includeHidden),
+        }),
+        {
+          timeoutMs: remainingMs(),
+          signal,
+          message: `snapshot timed out after ${timeoutMs}ms`,
+          outcomeUnknown: true,
+        },
+      );
     } else {
       throw new BrowserActionError("UNSUPPORTED", "Page does not support evaluate; cannot snapshot");
     }
   } catch (error) {
-    throw mapPlaywrightError(error, "taking snapshot");
+    throw mapPlaywrightError(error, "taking snapshot", { write: Boolean(error?.outcomeUnknown) });
   }
   if (!raw || !Array.isArray(raw.nodes)) {
     throw new BrowserActionError("ACTION_FAILED", "Snapshot collector returned no nodes");
@@ -358,22 +383,30 @@ export async function snapshotPage(params = {}, tabContext) {
   // by occurrence, so the ref resolves through the strict unique check and
   // reports AMBIGUOUS_TARGET instead of acting on a guessed element.
   const actualCounts = new Map();
-  try {
-    const scope = await resolveScope(tabContext, {
-      frameSelector, scopeSelector, timeoutMs: params.timeoutMs ?? 5000,
-    });
-    const distinct = [...new Set(raw.nodes.filter((n) => n.actionable).map(basisKey))];
-    for (const key of distinct.slice(0, 200)) {
-      const selector = JSON.parse(key);
-      try {
-        actualCounts.set(key, await buildLocator(scope, selector).count());
-      } catch {
-        actualCounts.set(key, null);
+  if (deadline - Date.now() > 0 && !signal?.aborted) {
+    try {
+      const scope = await resolveScope(tabContext, {
+        frameSelector, scopeSelector, timeoutMs: Math.min(remainingMs(), 5000),
+      });
+      const distinct = [...new Set(raw.nodes.filter((n) => n.actionable).map(basisKey))];
+      for (const key of distinct.slice(0, 200)) {
+        if (deadline - Date.now() <= 0 || signal?.aborted) break;
+        const selector = JSON.parse(key);
+        try {
+          const cnt = await withTimeout(() => buildLocator(scope, selector).count(), {
+            timeoutMs: Math.min(remainingMs(), 2000),
+            signal,
+            message: "snapshot count check timed out",
+          });
+          actualCounts.set(key, cnt);
+        } catch {
+          actualCounts.set(key, null);
+        }
       }
+    } catch {
+      // Scope resolution already succeeded for collection; if re-resolution
+      // fails here, fall back to snapshot totals.
     }
-  } catch {
-    // Scope resolution already succeeded for collection; if re-resolution
-    // fails here, fall back to snapshot totals.
   }
   const seen = new Map();
   const nodes = [];
@@ -381,6 +414,9 @@ export async function snapshotPage(params = {}, tabContext) {
   let text = "";
   for (const node of raw.nodes) {
     const out = { ...node };
+    if (typeof out.href === "string") out.href = redactUrl(out.href);
+    if (typeof out.value === "string") out.value = redactText(out.value, 200);
+    if (typeof out.name === "string") out.name = redactText(out.name, 200);
     if (node.actionable) {
       const key = basisKey(node);
       const occurrence = seen.get(key) ?? 0;
@@ -413,13 +449,21 @@ export async function snapshotPage(params = {}, tabContext) {
   let url = raw.url ?? null;
   let title = raw.title ?? null;
   try { if (typeof page.url === "function") url = page.url() ?? url; } catch { /* keep collector url */ }
-  try { if (typeof page.title === "function") title = (await page.title()) ?? title; } catch { /* keep */ }
+  try {
+    if (typeof page.title === "function" && deadline - Date.now() > 0 && !signal?.aborted) {
+      title = (await withTimeout(() => page.title(), {
+        timeoutMs: Math.min(remainingMs(), 2000),
+        signal,
+        message: "snapshot title timed out",
+      })) ?? title;
+    }
+  } catch { /* keep */ }
 
   return {
     tabId: tabContext?.tabId ?? null,
     generation,
-    url,
-    title,
+    url: typeof url === "string" ? redactUrl(url) : url,
+    title: typeof title === "string" ? redactText(title, 200) : title,
     text,
     nodes,
     nodeCount: nodes.length,
@@ -443,31 +487,54 @@ export async function findElements(params = {}, tabContext) {
   if (params.selector === undefined) throw invalidArgument("find requires a selector");
   const selector = normalizeSelector(params.selector);
   const maxResults = validateLimit(params.maxResults, 20, 100, "maxResults");
+  const defaultTimeout = Number.isFinite(tabContext?.limits?.actionTimeoutMs) && tabContext.limits.actionTimeoutMs > 0
+    ? tabContext.limits.actionTimeoutMs
+    : 30000;
+  const timeoutMs = normalizeTimeoutMs(params.timeoutMs, defaultTimeout);
+  const signal = tabContext?.signal ?? null;
+  const deadline = Date.now() + timeoutMs;
+  const remainingMs = () => Math.max(1, deadline - Date.now());
   const frameSelector = params.frame ? normalizeFrame(params.frame) : selector.frame ?? null;
   const scopeSelector = params.scope ?? null;
   const scope = await resolveScope(tabContext, {
-    frameSelector, scopeSelector, timeoutMs: params.timeoutMs ?? 5000,
+    frameSelector, scopeSelector, timeoutMs: Math.min(remainingMs(), 5000),
   });
   const locator = buildLocator(scope, selector);
   let count;
   try {
-    count = await locator.count();
+    count = await withTimeout(() => locator.count(), {
+      timeoutMs: remainingMs(),
+      signal,
+      message: `find timed out after ${timeoutMs}ms`,
+      outcomeUnknown: true,
+    });
   } catch (error) {
-    throw mapPlaywrightError(error, `finding ${describeSelector(selector)}`);
+    throw mapPlaywrightError(error, `finding ${describeSelector(selector)}`, { write: Boolean(error?.outcomeUnknown) });
   }
   const registry = registryFor(tabContext);
   const generation = registry.generation(tabContext);
   const matches = [];
   const limit = Math.min(count, maxResults);
   for (let i = 0; i < limit; i += 1) {
+    if (deadline - Date.now() <= 0 || signal?.aborted) break;
     let descriptor = null;
     try {
       const nth = typeof locator.nth === "function" ? locator.nth(i) : locator;
       if (typeof nth.evaluate === "function") {
-        descriptor = await nth.evaluate(describeElementInPage);
+        descriptor = await withTimeout(() => nth.evaluate(describeElementInPage), {
+          timeoutMs: Math.min(remainingMs(), 5000),
+          signal,
+          message: "describing find match timed out",
+        });
       }
     } catch {
       descriptor = null;
+    }
+    if (descriptor && typeof descriptor === "object") {
+      descriptor = { ...descriptor };
+      if (typeof descriptor.href === "string") descriptor.href = redactUrl(descriptor.href);
+      if (typeof descriptor.value === "string") descriptor.value = redactText(descriptor.value, 200);
+      if (typeof descriptor.name === "string") descriptor.name = redactText(descriptor.name, 200);
     }
     const record = registry.register(tabContext, {
       selector,

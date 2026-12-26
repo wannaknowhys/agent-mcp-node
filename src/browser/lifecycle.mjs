@@ -224,6 +224,54 @@ export function normalizeLaunchOptions(params = {}, cfg) {
   return { mode, profile, profileDir, channel, headless, compatKey };
 }
 
+export const ALLOWED_NAV_PROTOCOLS = Object.freeze(["http:", "https:", "about:", "data:", "file:"]);
+
+export function validateNavigationUrl(url) {
+  if (typeof url !== "string" || !url.trim()) {
+    throw new BrowserError(ERROR_CODES.INVALID_ARGUMENT, "navigate requires a url string");
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new BrowserError(ERROR_CODES.INVALID_ARGUMENT, `Invalid url: ${url.slice(0, 200)}`);
+  }
+  if (!ALLOWED_NAV_PROTOCOLS.includes(parsed.protocol)) {
+    throw new BrowserError(
+      ERROR_CODES.INVALID_ARGUMENT,
+      `Unsupported url protocol ${parsed.protocol} (allowed: ${ALLOWED_NAV_PROTOCOLS.join(", ")})`,
+    );
+  }
+  return parsed;
+}
+
+export function normalizeTimeoutMs(value, fallback, { max = 300_000, name = "timeoutMs" } = {}) {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1 || value > max) {
+    throw new BrowserError(
+      ERROR_CODES.INVALID_ARGUMENT,
+      `${name} must be a number between 1 and ${max} (0/infinite waits are rejected)`,
+    );
+  }
+  return Math.floor(value);
+}
+
+export function capServerLimit(requested, serverLimit, { name = "maxBytes" } = {}) {
+  const cap = Number.isFinite(serverLimit) && serverLimit > 0 ? Math.floor(serverLimit) : null;
+  if (requested === undefined) return cap;
+  if (typeof requested !== "number" || !Number.isFinite(requested) || requested <= 0) {
+    throw new BrowserError(ERROR_CODES.INVALID_ARGUMENT, `${name} must be a positive number`);
+  }
+  const value = Math.floor(requested);
+  if (cap !== null && value > cap) {
+    throw new BrowserError(
+      ERROR_CODES.RESOURCE_LIMIT,
+      `${name}=${value} exceeds server limit ${cap}; single-call parameters cannot raise server resource caps`,
+    );
+  }
+  return value;
+}
+
 export function sanitizeUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return "";
   try {

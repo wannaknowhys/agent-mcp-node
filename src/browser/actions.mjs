@@ -25,6 +25,7 @@ import {
 } from "./locator.mjs";
 import { findElements, snapshotPage } from "./snapshot.mjs";
 import { executeBatch } from "./batch.mjs";
+import { validateNavigationUrl, withTimeout } from "./lifecycle.mjs";
 
 export { resolveTarget, resolveTargetDetailed };
 export { BrowserActionError } from "./refs.mjs";
@@ -60,13 +61,23 @@ function checkTab(params, tabContext) {
   }
 }
 
+function actionTimeoutOf(tabContext) {
+  const cfg = tabContext?.limits?.actionTimeoutMs;
+  return Number.isFinite(cfg) && cfg > 0 ? cfg : DEFAULT_ACTION_TIMEOUT_MS;
+}
+
+function navTimeoutOf(tabContext) {
+  const cfg = tabContext?.limits?.navTimeoutMs;
+  return Number.isFinite(cfg) && cfg > 0 ? cfg : DEFAULT_NAV_TIMEOUT_MS;
+}
+
 function timeoutOf(params, fallback) {
   const value = params?.timeoutMs;
   if (value === undefined) return fallback;
-  if (!Number.isFinite(value) || value < 0 || value > 300000) {
-    throw invalidArgument("timeoutMs must be a number between 0 and 300000");
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1 || value > 300000) {
+    throw invalidArgument("timeoutMs must be a number between 1 and 300000 (0/infinite waits are rejected)");
   }
-  return value;
+  return Math.floor(value);
 }
 
 async function pageMeta(page, tabContext) {
@@ -94,37 +105,50 @@ function waitUntilOf(params) {
 
 async function navigate(op, params, tabContext) {
   const page = pageOf(tabContext);
-  const timeout = timeoutOf(params, DEFAULT_NAV_TIMEOUT_MS);
+  const timeout = timeoutOf(params, navTimeoutOf(tabContext));
   const waitUntil = waitUntilOf(params);
+  const signal = tabContext?.signal ?? null;
   let navigated = true;
   try {
     if (op === "navigate") {
       const url = params.url;
-      if (typeof url !== "string" || !url.trim()) {
-        throw invalidArgument("navigate requires a url string");
-      }
-      let parsed;
-      try {
-        parsed = new URL(url);
-      } catch {
-        throw invalidArgument(`Invalid url: ${url.slice(0, 200)}`);
-      }
-      if (!["http:", "https:", "about:", "data:", "file:"].includes(parsed.protocol)) {
-        throw invalidArgument(`Unsupported url protocol ${parsed.protocol}`);
-      }
-      await page.goto(url, { waitUntil, timeout });
+      validateNavigationUrl(url);
+      await withTimeout(() => page.goto(url, { waitUntil, timeout }), {
+        timeoutMs: timeout,
+        signal,
+        message: `navigate timed out after ${timeout}ms`,
+        outcomeUnknown: true,
+      });
     } else if (op === "back") {
-      navigated = (await page.goBack({ waitUntil, timeout })) !== null;
+      navigated = (await withTimeout(() => page.goBack({ waitUntil, timeout }), {
+        timeoutMs: timeout,
+        signal,
+        message: `back timed out after ${timeout}ms`,
+        outcomeUnknown: true,
+      })) !== null;
     } else if (op === "forward") {
-      navigated = (await page.goForward({ waitUntil, timeout })) !== null;
+      navigated = (await withTimeout(() => page.goForward({ waitUntil, timeout }), {
+        timeoutMs: timeout,
+        signal,
+        message: `forward timed out after ${timeout}ms`,
+        outcomeUnknown: true,
+      })) !== null;
     } else {
-      await page.reload({ waitUntil, timeout });
+      await withTimeout(() => page.reload({ waitUntil, timeout }), {
+        timeoutMs: timeout,
+        signal,
+        message: `reload timed out after ${timeout}ms`,
+        outcomeUnknown: true,
+      });
     }
   } catch (error) {
     if (error instanceof BrowserActionError) throw error;
     // Navigation may have partially happened: outcome unknown, no replay.
     // Refs are invalidated either way because the document may have changed.
     registryFor(tabContext).invalidate(tabContext, op);
+    if (error?.code === "INVALID_ARGUMENT") {
+      throw invalidArgument(error.message);
+    }
     throw mapPlaywrightError(error, `${op}`, { write: true });
   }
   if (navigated) registryFor(tabContext).invalidate(tabContext, op);
@@ -179,7 +203,10 @@ async function extract(params, tabContext) {
   if (!Number.isInteger(limit) || limit < 1 || limit > EXTRACT_MAX_LIMIT) {
     throw invalidArgument(`extract limit must be an integer between 1 and ${EXTRACT_MAX_LIMIT}`);
   }
-  const timeout = timeoutOf(params, DEFAULT_ACTION_TIMEOUT_MS);
+  const timeout = timeoutOf(params, actionTimeoutOf(tabContext));
+  const signal = tabContext?.signal ?? null;
+  const deadline = Date.now() + timeout;
+  const remainingMs = () => Math.max(1, deadline - Date.now());
 
   let raw;
   try {
@@ -189,17 +216,30 @@ async function extract(params, tabContext) {
         // their contents are concatenated in document order. A ref, by
         // contrast, must still identify exactly one element.
         if (params.ref !== undefined) {
-          const { locator } = await resolveTargetDetailed(params, tabContext);
-          raw = await locator.evaluate(extractInPage);
+          const { locator } = await resolveTargetDetailed(
+            { ...params, resolveTimeoutMs: Math.min(remainingMs(), 30000) },
+            tabContext,
+          );
+          raw = await withTimeout(() => locator.evaluate(extractInPage), {
+            timeoutMs: remainingMs(),
+            signal,
+            message: `extract timed out after ${timeout}ms`,
+            outcomeUnknown: true,
+          });
         } else {
           const selector = normalizeSelector(params.selector);
           const scope = await resolveScope(tabContext, {
             frameSelector: params.frame ? normalizeFrame(params.frame) : selector.frame ?? null,
             scopeSelector: params.scope ?? null,
-            timeoutMs: Math.min(timeout, 30000),
+            timeoutMs: Math.min(remainingMs(), 30000),
           });
           const locator = buildLocator(scope, selector);
-          const count = await locator.count();
+          const count = await withTimeout(() => locator.count(), {
+            timeoutMs: remainingMs(),
+            signal,
+            message: `extract count timed out after ${timeout}ms`,
+            outcomeUnknown: true,
+          });
           if (count === 0) {
             throw new BrowserActionError(
               "TARGET_NOT_FOUND",
@@ -210,7 +250,13 @@ async function extract(params, tabContext) {
           const parts = [];
           const mergedLinks = [];
           for (let i = 0; i < Math.min(count, 50); i += 1) {
-            const part = await locator.nth(i).evaluate(extractInPage);
+            if (deadline - Date.now() <= 0 || signal?.aborted) break;
+            const part = await withTimeout(() => locator.nth(i).evaluate(extractInPage), {
+              timeoutMs: remainingMs(),
+              signal,
+              message: `extract timed out after ${timeout}ms`,
+              outcomeUnknown: true,
+            });
             parts.push(part);
             mergedLinks.push(...(part.links ?? []));
           }
@@ -225,18 +271,28 @@ async function extract(params, tabContext) {
         const scope = await resolveScope(tabContext, {
           frameSelector: params.frame ? normalizeFrame(params.frame) : null,
           scopeSelector: params.scope ?? null,
-          timeoutMs: Math.min(timeout, 30000),
+          timeoutMs: Math.min(remainingMs(), 30000),
         });
         const rootLocator = typeof scope.evaluate === "function" ? scope : scope.locator("body");
-        raw = await rootLocator.evaluate(extractInPage);
+        raw = await withTimeout(() => rootLocator.evaluate(extractInPage), {
+          timeoutMs: remainingMs(),
+          signal,
+          message: `extract timed out after ${timeout}ms`,
+          outcomeUnknown: true,
+        });
       }
     } else if (typeof page.evaluate === "function") {
-      raw = await page.evaluate(extractInPage);
+      raw = await withTimeout(() => page.evaluate(extractInPage), {
+        timeoutMs: remainingMs(),
+        signal,
+        message: `extract timed out after ${timeout}ms`,
+        outcomeUnknown: true,
+      });
     } else {
       throw new BrowserActionError("UNSUPPORTED", "Page does not support evaluate; cannot extract");
     }
   } catch (error) {
-    throw mapPlaywrightError(error, "extracting content");
+    throw mapPlaywrightError(error, "extracting content", { write: Boolean(error?.outcomeUnknown) });
   }
 
   const generation = registryFor(tabContext).generation(tabContext);
@@ -263,7 +319,7 @@ async function extract(params, tabContext) {
 }
 
 async function withTarget(op, params, tabContext, run) {
-  const timeout = timeoutOf(params, DEFAULT_ACTION_TIMEOUT_MS);
+  const timeout = timeoutOf(params, actionTimeoutOf(tabContext));
   const detailed = await resolveTargetDetailed(params, tabContext);
   try {
     const extra = await run(detailed.locator, timeout);
@@ -345,7 +401,7 @@ async function press(params, tabContext) {
   if (typeof key !== "string" || !key.trim()) {
     throw invalidArgument("press requires a key string (e.g. Enter, Tab, Control+A)");
   }
-  const timeout = timeoutOf(params, DEFAULT_ACTION_TIMEOUT_MS);
+  const timeout = timeoutOf(params, actionTimeoutOf(tabContext));
   if (params.ref !== undefined || params.selector !== undefined) {
     return withTarget("press", params, tabContext, async (locator) => {
       await locator.press(key, { timeout });
@@ -354,7 +410,12 @@ async function press(params, tabContext) {
   }
   const page = pageOf(tabContext);
   try {
-    await page.keyboard.press(key);
+    await withTimeout(() => page.keyboard.press(key), {
+      timeoutMs: timeout,
+      signal: tabContext?.signal ?? null,
+      message: `press ${key} timed out after ${timeout}ms`,
+      outcomeUnknown: true,
+    });
   } catch (error) {
     throw mapPlaywrightError(error, `press ${key}`, { write: true });
   }
@@ -391,11 +452,22 @@ async function scroll(params, tabContext) {
     });
   }
   const page = pageOf(tabContext);
+  const timeout = timeoutOf(params, actionTimeoutOf(tabContext));
   try {
     if (page.mouse && typeof page.mouse.wheel === "function") {
-      await page.mouse.wheel(dx, dy);
+      await withTimeout(() => page.mouse.wheel(dx, dy), {
+        timeoutMs: timeout,
+        signal: tabContext?.signal ?? null,
+        message: `scroll timed out after ${timeout}ms`,
+        outcomeUnknown: true,
+      });
     } else if (typeof page.evaluate === "function") {
-      await page.evaluate(({ x, y }) => window.scrollBy(x, y), { x: dx, y: dy });
+      await withTimeout(() => page.evaluate(({ x, y }) => window.scrollBy(x, y), { x: dx, y: dy }), {
+        timeoutMs: timeout,
+        signal: tabContext?.signal ?? null,
+        message: `scroll timed out after ${timeout}ms`,
+        outcomeUnknown: true,
+      });
     } else {
       throw new BrowserActionError("UNSUPPORTED", "Page supports neither mouse.wheel nor evaluate");
     }
@@ -411,7 +483,7 @@ async function scroll(params, tabContext) {
 
 async function wait(params, tabContext) {
   const page = pageOf(tabContext);
-  const timeout = timeoutOf(params, DEFAULT_ACTION_TIMEOUT_MS);
+  const timeout = timeoutOf(params, actionTimeoutOf(tabContext));
   const generation = () => registryFor(tabContext).generation(tabContext);
   try {
     if (params.url !== undefined) {

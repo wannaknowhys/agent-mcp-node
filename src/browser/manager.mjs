@@ -10,9 +10,11 @@ import {
   createRecoveryMetadataStore,
   detectBrowserCapabilities,
   normalizeLaunchOptions,
+  normalizeTimeoutMs,
   resolveBrowserConfig,
   safeText,
   sanitizeUrl,
+  validateNavigationUrl,
   withTimeout,
 } from "./lifecycle.mjs";
 import { defaultRefRegistry } from "./refs.mjs";
@@ -647,6 +649,18 @@ export class BrowserManager {
         if (!params?.sessionId || typeof params.sessionId !== "string") {
           throw new BrowserError(ERROR_CODES.INVALID_ARGUMENT, "new-tab requires explicit sessionId.");
         }
+        const initialUrl = params.url !== undefined && params.url !== null ? params.url : null;
+        if (initialUrl !== null) {
+          validateNavigationUrl(initialUrl);
+        }
+        const navTimeoutMs = normalizeTimeoutMs(params.timeoutMs, this.config.limits.navTimeoutMs);
+        const waitUntil = params.waitUntil ?? "domcontentloaded";
+        if (!["load", "domcontentloaded", "networkidle", "commit"].includes(waitUntil)) {
+          throw new BrowserError(
+            ERROR_CODES.INVALID_ARGUMENT,
+            "waitUntil must be one of load, domcontentloaded, networkidle, commit",
+          );
+        }
         const session = this.sessions.get(params.sessionId);
         if (!session || session.closed || session.state !== BROWSER_STATES.READY) {
           throw new BrowserError(
@@ -700,15 +714,25 @@ export class BrowserManager {
           if (dispose) entry.diagnosticsDispose = dispose;
           this._registerPageEvents(session, page, entry.tabId);
 
-          if (params.url) {
+          if (initialUrl !== null) {
             if (typeof page.goto === "function") {
-              const timeout = Number(params.timeoutMs) > 0 ? Number(params.timeoutMs) : this.config.limits.navTimeoutMs;
-              await page.goto(params.url, { timeout, waitUntil: params.waitUntil || "domcontentloaded" });
-              const url = typeof page.url === "function" ? page.url() : params.url;
+              await withTimeout(
+                () => page.goto(initialUrl, { timeout: navTimeoutMs, waitUntil }),
+                {
+                  timeoutMs: navTimeoutMs,
+                  signal: callContext?.signal ?? null,
+                  tabId: entry.tabId,
+                  sessionId: session.sessionId,
+                  generation: entry.generation,
+                  message: `new-tab navigation timed out after ${navTimeoutMs}ms.`,
+                  outcomeUnknown: true,
+                },
+              );
+              const url = typeof page.url === "function" ? page.url() : initialUrl;
               const title = typeof page.title === "function" ? await page.title() : "";
               this.tabRegistry.syncMetadata(entry.tabId, { url, title });
             } else {
-              this.tabRegistry.syncMetadata(entry.tabId, { url: params.url });
+              this.tabRegistry.syncMetadata(entry.tabId, { url: initialUrl });
             }
           }
 
@@ -817,6 +841,20 @@ export class BrowserManager {
               generation: entry.generation,
             });
           }
+          if (entry.degraded) {
+            const err = new BrowserError(
+              ERROR_CODES.ACTION_OUTCOME_UNKNOWN,
+              `Tab "${entry.tabId}" is degraded (${entry.degradedReason || "previous operation had unknown outcome"}); close this tab and open a new one to recover.`,
+              {
+                tabId: entry.tabId,
+                sessionId: entry.sessionId,
+                generation: entry.generation,
+                retryable: false,
+              },
+            );
+            err.outcomeUnknown = true;
+            throw err;
+          }
           if (session.closed || session.state !== BROWSER_STATES.READY) {
             throw new BrowserError(
               ERROR_CODES.BROWSER_OFFLINE,
@@ -857,6 +895,8 @@ export class BrowserManager {
             if (!entry.closed) this.tabRegistry.syncMetadata(entry.tabId, meta);
           },
           // Unified long-operation / timeout / recheck contract for R2-03.
+          limits: { ...this.config.limits },
+          markDegraded: (reason) => this.tabRegistry.markDegraded(entry.tabId, reason),
           assertValid,
           createOperationGuard: createGuard,
           withTimeout: (promiseOrFn, options = {}) =>
@@ -886,6 +926,21 @@ export class BrowserManager {
           }
           return result;
         } catch (err) {
+          if (err?.outcomeUnknown === true && !entry.closed) {
+            this.tabRegistry.markDegraded(
+              entry.tabId,
+              safeText(err?.message || err?.code || "outcome_unknown", 300),
+            );
+            this._logAudit("browser_tab_degraded", {
+              tabId: entry.tabId,
+              sessionId: entry.sessionId,
+              code: err?.code ?? null,
+              reason: safeText(err?.message || "outcome_unknown", 200),
+            });
+            if (!session.closed) {
+              this._persistSession(session);
+            }
+          }
           if (err instanceof BrowserError) throw err;
           const msg = safeText(err?.message || String(err), 500);
           if (/Target page, context or browser has been closed|Target closed/i.test(msg)) {

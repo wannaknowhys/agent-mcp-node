@@ -8,6 +8,8 @@
 // or params.frame alongside params.selector / params.ref.
 
 import { BrowserActionError, invalidArgument, registryFor } from "./refs.mjs";
+import { redactText, redactUrl } from "./diagnostic.mjs";
+import { withTimeout } from "./lifecycle.mjs";
 
 export const SELECTOR_KINDS = Object.freeze([
   "role",
@@ -207,18 +209,31 @@ export function describeElementInPage(el) {
   return out;
 }
 
-async function describeCandidates(locator, count) {
+async function describeCandidates(locator, count, { timeoutMs = 2000, signal = null } = {}) {
   const candidates = [];
   const limit = Math.min(count, MAX_CANDIDATES);
+  const deadline = Date.now() + Math.max(1, Math.min(timeoutMs, 5000));
   for (let i = 0; i < limit; i += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || signal?.aborted) break;
     let descriptor = null;
     try {
       const nth = typeof locator.nth === "function" ? locator.nth(i) : locator;
       if (typeof nth.evaluate === "function") {
-        descriptor = await nth.evaluate(describeElementInPage);
+        descriptor = await withTimeout(() => nth.evaluate(describeElementInPage), {
+          timeoutMs: remaining,
+          signal,
+          message: "describing candidate timed out",
+        });
       }
     } catch {
       descriptor = null;
+    }
+    if (descriptor && typeof descriptor === "object") {
+      descriptor = { ...descriptor };
+      if (typeof descriptor.href === "string") descriptor.href = redactUrl(descriptor.href);
+      if (typeof descriptor.value === "string") descriptor.value = redactText(descriptor.value, 200);
+      if (typeof descriptor.name === "string") descriptor.name = redactText(descriptor.name, 200);
     }
     candidates.push({ index: i, ...(descriptor ?? {}) });
   }
@@ -247,19 +262,24 @@ export async function requireUnique(locator, options = {}) {
     expectedCount = null,
     signal = null,
   } = options;
-  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const deadline = Date.now() + Math.max(1, timeoutMs);
   for (;;) {
     if (signal?.aborted) {
       throw new BrowserActionError("ABORTED", `Aborted while resolving ${description}`);
     }
+    const remaining = Math.max(1, deadline - Date.now());
     let count;
     try {
-      count = await locator.count();
+      count = await withTimeout(() => locator.count(), {
+        timeoutMs: remaining,
+        signal,
+        message: `Timed out counting ${description}`,
+      });
     } catch (error) {
       throw mapPlaywrightError(error, `resolving ${description}`);
     }
     if (expectedCount !== null && count !== 0 && count !== expectedCount) {
-      const candidates = await describeCandidates(locator, count);
+      const candidates = await describeCandidates(locator, count, { timeoutMs: Math.max(1, deadline - Date.now()), signal });
       throw new BrowserActionError(
         "STALE_REF",
         `${description}: match count changed from ${expectedCount} to ${count} since the snapshot; identity is unprovable, take a fresh snapshot`,
@@ -274,7 +294,7 @@ export async function requireUnique(locator, options = {}) {
         }
         return { locator: locator.nth(nth), count };
       }
-      const candidates = await describeCandidates(locator, count);
+      const candidates = await describeCandidates(locator, count, { timeoutMs: Math.max(1, deadline - Date.now()), signal });
       throw new BrowserActionError(
         "AMBIGUOUS_TARGET",
         `${description} matched ${count} elements; refine the selector or use a snapshot ref / explicit nth. Refusing to guess.`,
@@ -300,11 +320,11 @@ export function mapPlaywrightError(error, context, { write = false } = {}) {
   if (error instanceof BrowserActionError) return error;
   const message = error?.message ? String(error.message) : String(error);
   const name = error?.name ?? "";
-  if (name === "TimeoutError" || /timeout .*exceeded/i.test(message)) {
+  if (error?.code === "TIMEOUT" || name === "TimeoutError" || /timeout .*exceeded|timed out/i.test(message)) {
     return new BrowserActionError(
       "TIMEOUT",
       `Timed out ${context}: ${firstLine(message)}. The outcome is unknown; do not automatically replay this action.`,
-      { retryable: false, outcomeUnknown: write, cause: error },
+      { retryable: false, outcomeUnknown: Boolean(error?.outcomeUnknown || write), cause: error },
     );
   }
   if (/target (page|closed)|browser has been closed|context.*closed|page.*closed/i.test(message)) {
@@ -326,13 +346,16 @@ function firstLine(text) {
   return String(text).split("\n")[0].slice(0, 500);
 }
 
-function resolveTimeoutMs(params) {
+function resolveTimeoutMs(params, tabContext) {
   const value = params?.resolveTimeoutMs ?? params?.timeoutMs;
-  if (value === undefined) return 5000;
-  if (!Number.isFinite(value) || value < 0 || value > 120000) {
-    throw invalidArgument("timeoutMs must be a number between 0 and 120000");
+  if (value === undefined) {
+    const cfg = tabContext?.limits?.actionTimeoutMs;
+    return Number.isFinite(cfg) && cfg > 0 ? Math.min(cfg, 5000) : 5000;
   }
-  return Math.min(value, 30000);
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1 || value > 120000) {
+    throw invalidArgument("timeoutMs must be a number between 1 and 120000 (0/infinite waits are rejected)");
+  }
+  return Math.min(Math.floor(value), 30000);
 }
 
 /**
@@ -356,7 +379,7 @@ export async function resolveTargetDetailed(params, tabContext) {
       `tabId ${params.tabId} does not match the tab being operated on (${tabContext.tabId}); refusing to guess a tab`,
     );
   }
-  const timeoutMs = resolveTimeoutMs(params);
+  const timeoutMs = resolveTimeoutMs(params, tabContext);
   const signal = tabContext?.signal ?? null;
 
   const hasRef = params.ref !== undefined && params.ref !== null;

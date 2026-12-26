@@ -82,12 +82,32 @@ export async function startTrace(page, params = {}, services = {}) {
       `concurrent trace limit reached (maxTraces=${maxTraces}); stop an existing trace first`,
     );
   }
-  const maxDurationMs = params.maxDurationMs ?? services.traceMaxDurationMs ?? DEFAULT_TRACE_MAX_DURATION_MS;
-  if (!Number.isFinite(maxDurationMs) || maxDurationMs <= 0 || maxDurationMs > 30 * 60 * 1000) {
+  const serverMaxDurationMs = Number.isFinite(services.traceMaxDurationMs) && services.traceMaxDurationMs > 0
+    ? Math.floor(services.traceMaxDurationMs)
+    : DEFAULT_TRACE_MAX_DURATION_MS;
+  const maxDurationMs = params.maxDurationMs ?? serverMaxDurationMs;
+  if (typeof maxDurationMs !== "number" || !Number.isFinite(maxDurationMs) || maxDurationMs <= 0 || maxDurationMs > 30 * 60 * 1000) {
     throw invalidArgument("maxDurationMs must be a number between 1 and 1800000");
   }
-  const maxBytes = params.maxBytes ?? services.traceMaxBytes ?? DEFAULT_TRACE_MAX_BYTES;
-  if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw invalidArgument("maxBytes must be a positive number");
+  if (maxDurationMs > serverMaxDurationMs) {
+    throw new BrowserArtifactError(
+      "RESOURCE_LIMIT",
+      `maxDurationMs=${maxDurationMs} exceeds server trace duration limit ${serverMaxDurationMs}; single-call parameters cannot raise server caps`,
+    );
+  }
+  const serverMaxBytes = Number.isFinite(services.traceMaxBytes) && services.traceMaxBytes > 0
+    ? Math.floor(services.traceMaxBytes)
+    : DEFAULT_TRACE_MAX_BYTES;
+  const maxBytes = params.maxBytes ?? serverMaxBytes;
+  if (typeof maxBytes !== "number" || !Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw invalidArgument("maxBytes must be a positive number");
+  }
+  if (Math.floor(maxBytes) > serverMaxBytes) {
+    throw new BrowserArtifactError(
+      "RESOURCE_LIMIT",
+      `maxBytes=${Math.floor(maxBytes)} exceeds server trace byte limit ${serverMaxBytes}; single-call parameters cannot raise server resource caps`,
+    );
+  }
 
   // Synchronously reserve the context and global concurrency slot before awaiting tracing.start.
   const state = {
@@ -198,8 +218,18 @@ export async function stopTrace(page, params = {}, tabContext = {}, services = {
   }
 
   removeState(key, state);
+  const stopTimeoutMs = Number.isFinite(services.traceStopTimeoutMs) && services.traceStopTimeoutMs > 0
+    ? Math.floor(services.traceStopTimeoutMs)
+    : Number.isFinite(services.closeTimeoutMs) && services.closeTimeoutMs > 0
+      ? Math.max(Math.floor(services.closeTimeoutMs), 5000)
+      : 15_000;
   try {
-    await state.tracing.stop({ path: prepared.stagingPath });
+    await withTimeout(() => Promise.resolve(state.tracing.stop({ path: prepared.stagingPath })), {
+      timeoutMs: stopTimeoutMs,
+      signal: tabContext?.signal ?? null,
+      message: `trace-stop timed out after ${stopTimeoutMs}ms; staging discarded`,
+      outcomeUnknown: true,
+    });
     const size = (await fs.promises.stat(prepared.stagingPath)).size;
     if (size > state.maxBytes) {
       throw new BrowserArtifactError("RESOURCE_LIMIT", `trace is ${size} bytes, over the ${state.maxBytes}-byte limit; discarded`);

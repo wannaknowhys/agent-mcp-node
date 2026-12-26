@@ -265,6 +265,21 @@ export function createBrowserRuntime({
       : Number(config.transfer_max_file_bytes) > 0
         ? Number(config.transfer_max_file_bytes)
         : undefined;
+    const maxScreenshotBytes = Number(config.browser_max_screenshot_bytes) > 0
+      ? Number(config.browser_max_screenshot_bytes)
+      : undefined;
+    const maxUploadBytes = Number(config.browser_max_upload_bytes) > 0
+      ? Number(config.browser_max_upload_bytes)
+      : undefined;
+    const maxUploadFiles = Number(config.browser_max_upload_files) > 0
+      ? Number(config.browser_max_upload_files)
+      : undefined;
+    const traceMaxBytes = Number(config.browser_max_trace_bytes) > 0
+      ? Number(config.browser_max_trace_bytes)
+      : undefined;
+    const traceMaxDurationMs = Number(config.browser_max_trace_duration_ms) > 0
+      ? Number(config.browser_max_trace_duration_ms)
+      : undefined;
 
     const discardRecord = async (record, state = "cancelled") => {
       if (!record || record.settled) return;
@@ -398,6 +413,11 @@ export function createBrowserRuntime({
         ? { convertScreenshotForGemini: convertPngToGeminiJpeg }
         : {}),
       maxDownloadBytes,
+      maxScreenshotBytes,
+      maxUploadBytes,
+      maxUploadFiles,
+      traceMaxBytes,
+      traceMaxDurationMs,
       maxConcurrentTraces: browserManager.config?.limits?.maxTraces,
       closeTimeoutMs: browserManager.config?.limits?.closeTimeoutMs,
       resolveUploadPath: async (entry) => {

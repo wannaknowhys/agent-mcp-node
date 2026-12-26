@@ -38,7 +38,7 @@ function serializeResult(value, maxChars) {
   return { value: JSON.parse(json), serializedChars: json.length, truncated: false };
 }
 
-export async function runEvaluate(page, params = {}, { signal = null } = {}) {
+export async function runEvaluate(page, params = {}, { signal = null, defaultTimeoutMs = DEFAULT_EVALUATE_TIMEOUT_MS } = {}) {
   if (!page || typeof page.evaluate !== "function") {
     throw new BrowserArtifactError("BROWSER_OFFLINE", "evaluate requires a Page with .evaluate()");
   }
@@ -47,9 +47,12 @@ export async function runEvaluate(page, params = {}, { signal = null } = {}) {
     throw invalidArgument("evaluate requires a non-empty expression string");
   }
   if (expression.length > 100000) throw invalidArgument("expression exceeds 100000 chars");
-  const timeoutMs = params.timeoutMs ?? DEFAULT_EVALUATE_TIMEOUT_MS;
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300000) {
-    throw invalidArgument("timeoutMs must be a number between 1 and 300000");
+  const fallbackTimeout = Number.isFinite(defaultTimeoutMs) && defaultTimeoutMs > 0
+    ? Math.floor(defaultTimeoutMs)
+    : DEFAULT_EVALUATE_TIMEOUT_MS;
+  const timeoutMs = params.timeoutMs ?? fallbackTimeout;
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300000) {
+    throw invalidArgument("timeoutMs must be a number between 1 and 300000 (0/infinite waits are rejected)");
   }
   const maxResultChars = params.maxResultChars ?? DEFAULT_MAX_RESULT_CHARS;
   if (!Number.isInteger(maxResultChars) || maxResultChars < 100 || maxResultChars > MAX_RESULT_CHARS) {

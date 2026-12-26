@@ -8,6 +8,7 @@
 // unknown (timeout on a write) is never replayed.
 
 import { BrowserActionError, invalidArgument, registryFor } from "./refs.mjs";
+import { withTimeout } from "./lifecycle.mjs";
 
 export const BATCH_MAX_STEPS = 12;
 export const BATCH_MAX_TOTAL_MS = 90000;
@@ -24,6 +25,15 @@ export const BATCH_ALLOWED_OPS = Object.freeze([
 
 function errorPayload(error) {
   if (error instanceof BrowserActionError) return error.toJSON();
+  if (error && typeof error.code === "string" && error.code) {
+    const out = {
+      code: error.code,
+      message: String(error?.message ?? error).split("\n")[0].slice(0, 500),
+      retryable: Boolean(error.retryable),
+    };
+    if (error.outcomeUnknown) out.outcomeUnknown = true;
+    return out;
+  }
   return {
     code: "ACTION_FAILED",
     message: String(error?.message ?? error).split("\n")[0].slice(0, 500),
@@ -127,16 +137,48 @@ export async function executeBatch(params = {}, tabContext, dispatch) {
       });
       continue;
     }
+    if (typeof tabContext?.assertValid === "function") {
+      try {
+        tabContext.assertValid(`batch:step-${index}:${op}`);
+      } catch (error) {
+        failedIndex = index;
+        results.push({
+          index, op, ok: false, error: errorPayload(error),
+          durationMs: 0,
+        });
+        continue;
+      }
+    }
     // Cap the step's timeout by the remaining batch budget without
-    // inflating per-op defaults when the budget is generous.
+    // inflating configured/default timeouts when the budget is generous,
+    // and without silently fixing invalid explicit values like 0.
+    const isNavOp = op === "navigate" || op === "back" || op === "forward" || op === "reload";
+    const configuredDefault = isNavOp
+      ? (Number.isFinite(tabContext?.limits?.navTimeoutMs) && tabContext.limits.navTimeoutMs > 0 ? tabContext.limits.navTimeoutMs : 45000)
+      : (Number.isFinite(tabContext?.limits?.actionTimeoutMs) && tabContext.limits.actionTimeoutMs > 0 ? tabContext.limits.actionTimeoutMs : 30000);
+    const stepBudgetMs = Math.max(1, Math.floor(remaining));
     if (stepParams.timeoutMs === undefined) {
-      if (remaining < 30000) stepParams.timeoutMs = Math.max(1, Math.floor(remaining));
-    } else if (stepParams.timeoutMs > remaining) {
-      stepParams.timeoutMs = Math.max(1, Math.floor(remaining));
+      if (stepBudgetMs < configuredDefault) stepParams.timeoutMs = stepBudgetMs;
+    } else if (typeof stepParams.timeoutMs === "number" && Number.isFinite(stepParams.timeoutMs) && stepParams.timeoutMs > stepBudgetMs) {
+      stepParams.timeoutMs = stepBudgetMs;
     }
     const stepStarted = Date.now();
     try {
-      const result = await dispatch(op, stepParams, tabContext);
+      const result = await withTimeout(
+        () => dispatch(op, stepParams, tabContext),
+        {
+          timeoutMs: stepBudgetMs,
+          signal: tabContext?.signal ?? null,
+          tabId: tabContext?.tabId,
+          sessionId: tabContext?.sessionId,
+          generation: registryFor(tabContext).generation(tabContext),
+          message: `Batch step ${index} (${op}) exceeded remaining budget (${stepBudgetMs}ms); outcome unknown and not replayed`,
+          outcomeUnknown: true,
+        },
+      );
+      if (typeof tabContext?.assertValid === "function") {
+        tabContext.assertValid(`batch:step-${index}:${op}:after`);
+      }
       results.push({ index, op, ok: true, result, durationMs: Date.now() - stepStarted });
     } catch (error) {
       failedIndex = index;

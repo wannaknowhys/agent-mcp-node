@@ -47,6 +47,8 @@ export class TabRegistry {
       createdAt: ts,
       updatedAt: ts,
       closed: false,
+      degraded: false,
+      degradedReason: null,
       chain: Promise.resolve(),
       pendingCount: 0,
     };
@@ -126,9 +128,20 @@ export class TabRegistry {
       ownerClientId: entry.ownerClientId,
       leaseGeneration: entry.leaseGeneration,
       pending: entry.pendingCount,
+      degraded: Boolean(entry.degraded),
+      degradedReason: entry.degradedReason ?? null,
       createdAt: entry.createdAt,
       updatedAt: entry.updatedAt,
     };
+  }
+
+  markDegraded(tabId, reason = "unknown_outcome") {
+    const entry = this.tabs.get(tabId);
+    if (!entry || entry.closed) return null;
+    entry.degraded = true;
+    entry.degradedReason = safeText(reason, 300);
+    entry.updatedAt = new Date(this.now()).toISOString();
+    return entry;
   }
 
   select(tabId) {

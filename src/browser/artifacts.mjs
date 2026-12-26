@@ -34,6 +34,7 @@ import {
 import { performDownload } from "./download.mjs";
 import { runEvaluate } from "./evaluate.mjs";
 import { startTrace, stopTrace } from "./trace.mjs";
+import { withTimeout } from "./lifecycle.mjs";
 
 export { attachTabDiagnostics, BrowserArtifactError };
 export { disposeTrace, isTracing } from "./trace.mjs";
@@ -70,10 +71,32 @@ function checkTab(params, tabContext) {
   }
 }
 
+function actionTimeoutOf(tabContext, fallback = 30000) {
+  const cfg = tabContext?.limits?.actionTimeoutMs;
+  return Number.isFinite(cfg) && cfg > 0 ? cfg : fallback;
+}
+
 function timeoutOf(params, fallback) {
-  const value = params.timeoutMs ?? fallback;
-  if (!Number.isFinite(value) || value < 0 || value > 300000) {
-    throw invalidArgument("timeoutMs must be a number between 0 and 300000");
+  const value = params.timeoutMs;
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1 || value > 300000) {
+    throw invalidArgument("timeoutMs must be a number between 1 and 300000 (0/infinite waits are rejected)");
+  }
+  return Math.floor(value);
+}
+
+function capLimitOf(requested, serverMax, name = "maxBytes") {
+  const cap = Number.isFinite(serverMax) && serverMax > 0 ? Math.floor(serverMax) : null;
+  if (requested === undefined) return cap;
+  if (typeof requested !== "number" || !Number.isFinite(requested) || requested <= 0) {
+    throw invalidArgument(`${name} must be a positive number`);
+  }
+  const value = Math.floor(requested);
+  if (cap !== null && value > cap) {
+    throw new BrowserArtifactError(
+      "RESOURCE_LIMIT",
+      `${name}=${value} exceeds server limit ${cap}; single-call parameters cannot raise server resource caps`,
+    );
   }
   return value;
 }
@@ -130,9 +153,9 @@ async function screenshot(params, tabContext, services) {
   if (quality !== undefined && (!Number.isFinite(quality) || quality < 0 || quality > 100)) {
     throw invalidArgument("screenshot quality must be between 0 and 100");
   }
-  const timeout = timeoutOf(params, 30000);
-  const maxBytes = params.maxBytes ?? services.maxScreenshotBytes ?? DEFAULT_SCREENSHOT_MAX_BYTES;
-  if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw invalidArgument("maxBytes must be a positive number");
+  const timeout = timeoutOf(params, actionTimeoutOf(tabContext, 30000));
+  const serverMaxBytes = services.maxScreenshotBytes ?? DEFAULT_SCREENSHOT_MAX_BYTES;
+  const maxBytes = capLimitOf(params.maxBytes, serverMaxBytes, "maxBytes");
 
   let scope = "viewport";
   let buf;
@@ -144,7 +167,15 @@ async function screenshot(params, tabContext, services) {
       throw new BrowserArtifactError("UNSUPPORTED", "resolved locator has no screenshot()");
     }
     scope = "element";
-    buf = await locator.screenshot({ type, quality: type === "jpeg" ? quality : undefined, timeout });
+    buf = await withTimeout(
+      () => locator.screenshot({ type, quality: type === "jpeg" ? quality : undefined, timeout }),
+      {
+        timeoutMs: timeout,
+        signal: tabContext?.signal ?? null,
+        message: `screenshot timed out after ${timeout}ms`,
+        outcomeUnknown: true,
+      },
+    );
   } else {
     if (typeof page.screenshot !== "function") {
       throw new BrowserArtifactError("UNSUPPORTED", "page has no screenshot()");
@@ -160,15 +191,23 @@ async function screenshot(params, tabContext, services) {
     }
     if (params.fullPage && clip) throw invalidArgument("fullPage cannot be combined with clip");
     if (params.fullPage) scope = "fullPage";
-    buf = await page.screenshot({
-      type,
-      quality: type === "jpeg" ? quality : undefined,
-      fullPage: params.fullPage === true,
-      clip,
-      timeout,
-      animations: params.animations === "allow" ? "allow" : "disabled",
-      caret: params.caret === "initial" ? "initial" : "hide",
-    });
+    buf = await withTimeout(
+      () => page.screenshot({
+        type,
+        quality: type === "jpeg" ? quality : undefined,
+        fullPage: params.fullPage === true,
+        clip,
+        timeout,
+        animations: params.animations === "allow" ? "allow" : "disabled",
+        caret: params.caret === "initial" ? "initial" : "hide",
+      }),
+      {
+        timeoutMs: timeout,
+        signal: tabContext?.signal ?? null,
+        message: `screenshot timed out after ${timeout}ms`,
+        outcomeUnknown: true,
+      },
+    );
   }
   if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf ?? []);
   if (buf.length === 0) throw new BrowserArtifactError("ACTION_OUTCOME_UNKNOWN", "screenshot returned no image data", { outcomeUnknown: true });
@@ -203,6 +242,12 @@ async function screenshot(params, tabContext, services) {
   if (gemini && typeof services.convertScreenshotForGemini === "function" && type === "png") {
     const converted = await services.convertScreenshotForGemini(buf);
     const jpeg = Buffer.isBuffer(converted.jpeg) ? converted.jpeg : Buffer.from(converted.jpeg);
+    if (jpeg.length > maxBytes) {
+      throw new BrowserArtifactError(
+        "RESOURCE_LIMIT",
+        `converted Gemini JPEG screenshot is ${jpeg.length} bytes, over the ${maxBytes}-byte cap`,
+      );
+    }
     metadata.mimeType = "image/jpeg";
     metadata.bytes = jpeg.length;
     metadata.width = converted.scaled?.width ?? metadata.width;
@@ -249,7 +294,9 @@ async function upload(params, tabContext, services) {
       "upload requires injected services.resolveUploadPath (existing workspace path guard); refusing to guess local files",
     );
   }
-  const maxBytes = params.maxBytes ?? services.maxUploadBytes ?? DEFAULT_UPLOAD_MAX_BYTES;
+  const serverMaxBytes = services.maxUploadBytes ?? DEFAULT_UPLOAD_MAX_BYTES;
+  const maxBytes = capLimitOf(params.maxBytes, serverMaxBytes, "maxBytes");
+  const timeout = timeoutOf(params, actionTimeoutOf(tabContext, 30000));
   const resolved = [];
   let total = 0;
   for (const entry of paths) {
@@ -277,7 +324,15 @@ async function upload(params, tabContext, services) {
   if (typeof locator.setInputFiles !== "function") {
     throw new BrowserArtifactError("UNSUPPORTED", "resolved locator has no setInputFiles()");
   }
-  await locator.setInputFiles(resolved.map((r) => r.path), { timeout: timeoutOf(params, 30000) });
+  await withTimeout(
+    () => locator.setInputFiles(resolved.map((r) => r.path), { timeout }),
+    {
+      timeoutMs: timeout,
+      signal: tabContext?.signal ?? null,
+      message: `upload setInputFiles timed out after ${timeout}ms`,
+      outcomeUnknown: true,
+    },
+  );
   // File names and sizes only; contents and host paths are not echoed.
   return {
     status: "uploaded",
@@ -355,7 +410,10 @@ export async function dispatchArtifactAction(op, params = {}, tabContext = {}, s
       break;
     }
     case "evaluate":
-      result = await runEvaluate(pageOf(tabContext), params, { signal: tabContext.signal ?? null });
+      result = await runEvaluate(pageOf(tabContext), params, {
+        signal: tabContext.signal ?? null,
+        defaultTimeoutMs: actionTimeoutOf(tabContext, 30000),
+      });
       break;
     case "trace-start": result = await startTrace(pageOf(tabContext), params, services); break;
     case "trace-stop": result = await stopTrace(pageOf(tabContext), params, tabContext, services); break;

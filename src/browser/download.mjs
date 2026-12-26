@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { BrowserArtifactError, invalidArgument, redactText, redactUrl } from "./diagnostic.mjs";
+import { withTimeout } from "./lifecycle.mjs";
 
 export const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
 
@@ -32,10 +33,24 @@ export async function sha256File(filePath) {
 }
 
 function maxBytesOf(params, services) {
-  const value = params.maxBytes ?? services.maxDownloadBytes ?? services.limits?.maxDownloadBytes
+  const serverMax = services.maxDownloadBytes ?? services.limits?.maxDownloadBytes
     ?? services.limits?.max_file_bytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
-  if (!Number.isFinite(value) || value <= 0) throw invalidArgument("maxBytes must be a positive number");
-  return Math.floor(value);
+  if (!Number.isFinite(serverMax) || serverMax <= 0) {
+    throw invalidArgument("server maxDownloadBytes must be a positive number");
+  }
+  const cap = Math.floor(serverMax);
+  if (params.maxBytes === undefined) return cap;
+  if (typeof params.maxBytes !== "number" || !Number.isFinite(params.maxBytes) || params.maxBytes <= 0) {
+    throw invalidArgument("maxBytes must be a positive number");
+  }
+  const requested = Math.floor(params.maxBytes);
+  if (requested > cap) {
+    throw new BrowserArtifactError(
+      "RESOURCE_LIMIT",
+      `maxBytes=${requested} exceeds server download limit ${cap}; single-call parameters cannot raise server resource caps`,
+    );
+  }
+  return requested;
 }
 
 async function cleanupStaging(prepared) {
@@ -56,11 +71,26 @@ async function streamToStaging(download, stagingPath, { maxBytes, signal, timeou
     throw new BrowserArtifactError("UNSUPPORTED", "download.createReadStream() did not return a readable stream");
   }
   const out = fs.createWriteStream(stagingPath, { flags: "wx" });
+  let writeError = null;
+  let pendingDrainReject = null;
+  const onOutError = (err) => {
+    writeError = writeError ?? err;
+    source.destroy?.(err);
+    if (pendingDrainReject) {
+      const rej = pendingDrainReject;
+      pendingDrainReject = null;
+      rej(err);
+    }
+  };
+  out.on("error", onOutError);
   let timer = null;
   let timedOut = false;
   const onAbort = () => { source.destroy?.(new Error("aborted")); };
   if (signal) {
-    if (signal.aborted) throw new BrowserArtifactError("ABORTED", "download aborted before it started");
+    if (signal.aborted) {
+      out.destroy();
+      throw new BrowserArtifactError("ABORTED", "download aborted before it started");
+    }
     signal.addEventListener("abort", onAbort, { once: true });
   }
   if (timeoutMs > 0) {
@@ -72,6 +102,7 @@ async function streamToStaging(download, stagingPath, { maxBytes, signal, timeou
   }
   try {
     for await (const chunk of source) {
+      if (writeError) throw writeError;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += buf.length;
       if (size > maxBytes) {
@@ -82,10 +113,32 @@ async function streamToStaging(download, stagingPath, { maxBytes, signal, timeou
         );
       }
       hash.update(buf);
-      if (!out.write(buf)) await new Promise((resolve) => out.once("drain", resolve));
+      if (!out.write(buf)) {
+        await new Promise((resolve, reject) => {
+          if (writeError) { reject(writeError); return; }
+          const onDrain = () => {
+            pendingDrainReject = null;
+            out.removeListener("close", onClose);
+            resolve();
+          };
+          const onClose = () => {
+            pendingDrainReject = null;
+            out.removeListener("drain", onDrain);
+            reject(writeError ?? new Error("download write stream closed before drain"));
+          };
+          pendingDrainReject = (err) => {
+            out.removeListener("drain", onDrain);
+            out.removeListener("close", onClose);
+            reject(err);
+          };
+          out.once("drain", onDrain);
+          out.once("close", onClose);
+        });
+      }
     }
+    if (writeError) throw writeError;
     await new Promise((resolve, reject) => {
-      out.end((err) => (err ? reject(err) : resolve()));
+      out.end((err) => (err || writeError ? reject(err || writeError) : resolve()));
     });
   } catch (err) {
     out.destroy();
@@ -108,6 +161,7 @@ async function streamToStaging(download, stagingPath, { maxBytes, signal, timeou
       { outcomeUnknown: true, cause: err },
     );
   } finally {
+    out.removeListener("error", onOutError);
     if (timer) clearTimeout(timer);
     if (signal) signal.removeEventListener?.("abort", onAbort);
   }
@@ -125,8 +179,8 @@ export async function performDownload({ download, params = {}, tabContext = {}, 
   const signal = tabContext.signal ?? params.signal ?? null;
   if (signal?.aborted) throw new BrowserArtifactError("ABORTED", "download aborted before it started");
   const timeoutMs = params.timeoutMs ?? 120000;
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 1800000) {
-    throw invalidArgument("timeoutMs must be a number between 0 and 1800000");
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 1800000) {
+    throw invalidArgument("timeoutMs must be a number between 1 and 1800000 (0/infinite waits are rejected)");
   }
   const maxBytes = maxBytesOf(params, services);
   const suggestedFilename = sanitizeDownloadFilename(
@@ -152,7 +206,12 @@ export async function performDownload({ download, params = {}, tabContext = {}, 
     if (typeof download.createReadStream === "function") {
       ({ size, sha256 } = await streamToStaging(download, prepared.stagingPath, { maxBytes, signal, timeoutMs }));
     } else if (typeof download.saveAs === "function") {
-      await download.saveAs(prepared.stagingPath);
+      await withTimeout(() => download.saveAs(prepared.stagingPath), {
+        timeoutMs,
+        signal,
+        message: `download saveAs did not finish within ${timeoutMs}ms`,
+        outcomeUnknown: true,
+      });
       size = (await fs.promises.stat(prepared.stagingPath)).size;
       if (size > maxBytes) {
         throw new BrowserArtifactError("RESOURCE_LIMIT", `download is ${size} bytes, over the ${maxBytes}-byte limit`);
