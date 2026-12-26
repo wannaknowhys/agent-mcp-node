@@ -97,8 +97,9 @@ export class TakeoverApprovalStore {
     const file = this.approvalPath(task.id);
     let approval;
     try {
-      const stat = fs.statSync(file);
-      if (!stat.isFile() || stat.size > 8192) return false;
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size > 8192 ||
+          fs.realpathSync(this.dir) !== this.dir || fs.realpathSync(file) !== file) return false;
       approval = JSON.parse(fs.readFileSync(file, "utf8"));
     } catch { return false; }
     const now = this.board.clock();

@@ -11,6 +11,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { Board, PROJECT, actor } from "../src/collab/board.mjs";
 import { attachIntegration } from "../src/collab/integration.mjs";
 import { createOsProcessInspector } from "../src/collab/lease-guard.mjs";
+import { sessionIdentity } from "../src/collab/lease.mjs";
 import { createHttpServer } from "../src/http/server.mjs";
 import { fixture, tokens } from "./owner-fixture.mjs";
 
@@ -240,7 +241,8 @@ test("PID reuse, surviving child processes, OS inspection failure, and same-clie
 
   // 3. Same-client reconnection: Web AI A reconnects to its own expired task -> allowed & preserves worktree
   const tSelf = board.create(whoA, { project: PROJECT, title: "Self reconnect", requestId: "edge-self-1" });
-  const cSelf = board.update(whoA, { id: tSelf.id, rev: tSelf.rev, action: "claim" });
+  const cSelf = board.update(whoA, { id: tSelf.id, rev: tSelf.rev, action: "claim" },
+    sessionIdentity(authA.clientId, authA.family));
   const selfDirty = path.join(cSelf.directory, "self-wip.txt");
   fs.writeFileSync(selfDirty, "self-uncommitted");
   now = 22_500;

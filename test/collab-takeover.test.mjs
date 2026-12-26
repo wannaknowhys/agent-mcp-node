@@ -128,3 +128,40 @@ test("concurrent approved takeover has one winner; approval survives restart", a
   assert.equal(board.get(claimed.id).lease.session,sess(B));
   assert.equal(fs.readFileSync(path.join(claimed.directory,"dirty.txt"),"utf8"),"keep");
 });
+
+test("old OAuth grant cannot cancel, poll or reconcile a same-client new lease queue", async t => {
+  let now=70_000; const {board,integration}=setup(t,()=>now);
+  const claimed=claim(board,A1,"queue-session");
+  integration.getQuotaObservation=async()=>({accountKey:"acct",usage:{
+    source:"quota",accountKey:"acct",observedAt:now,status:"exhausted"
+  }});
+  const route=await integration.route(A1,{id:claimed.id,rev:claimed.rev,complexity:"complex",
+    model:"codex-mini",effort:"high",reason:"quota test",prompt:"work"});
+  assert.equal(route.fallback.state,"waiting");
+  for (const action of ["cancel","poll","reconcile"]) {
+    await assert.rejects(integration.queue(A2,{id:claimed.id,rev:claimed.rev,action,
+      prompt:"old",executionStopped:true,worktreeReviewed:true}),/session mismatch/);
+  }
+  assert.equal((await integration.queue(A1,{id:claimed.id,rev:claimed.rev,action:"status"})).state,"waiting");
+  assert.equal((await integration.queue(A1,{id:claimed.id,rev:claimed.rev,action:"cancel"})).state,"stopped");
+});
+
+test("ordinary MCP writes, upload and explicit Shell cannot create local approval file", async t => {
+  let now=80_000; const {board,integration}=setup(t,()=>now);
+  const claimed=claim(board,A1,"approval-guard"); now+=200;
+  const challenge=await integration.takeover(B,{id:claimed.id,rev:claimed.rev});
+  const guard=new WorktreeWriteGuard(board,actor,{processInspector:{snapshot:()=>({verifiable:true,processes:[]})}});
+  assert.throws(()=>guard.assertWriteAllowed(challenge.approvalFile,{tool:"write",auth:B}),/denied/);
+  assert.throws(()=>guard.authorizeUpload(challenge.approvalFile,{auth:B}),/denied/);
+  assert.throws(()=>guard.assertShellAllowed({command:"Set-Content '"+challenge.approvalFile+"' 'test'",workdir:board.root,auth:B}),/approval/);
+  approve(challenge);
+  assert.equal((await integration.takeover(B,{id:claimed.id,rev:claimed.rev})).owner,whoB);
+});
+
+test("expired unbound legacy lease cannot be assumed to belong to a new OAuth grant", async t => {
+  let now=90_000; const {board,integration}=setup(t,()=>now);
+  const task=board.create(whoA,{project:PROJECT,title:"Legacy",requestId:"legacy-session"});
+  const claimed=board.update(whoA,{id:task.id,rev:task.rev,action:"claim"});
+  now+=200;
+  assert.equal((await integration.takeover(A2,{id:claimed.id,rev:claimed.rev})).approvalRequired,true);
+});

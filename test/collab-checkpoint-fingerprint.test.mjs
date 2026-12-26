@@ -188,3 +188,30 @@ test("onWebHeartbeat detects same-path same-length content change and inspectWor
   assert.deepEqual(asyncWt.all, syncWt.all);
   assert.equal(asyncWt.fingerprints["alpha.txt"].digest, syncWt.fingerprints["alpha.txt"].digest);
 });
+
+test("failed live worktree inspection marks previously changed files unknown, not removed", t => {
+  const repo=initTempRepo(t);
+  const {board,store}=setupBoard(t,repo);
+  const task=board.create(OWNER_ACTOR,{project:PROJECT,title:"Unknown inventory",requestId:"unknown-inventory"});
+  const claimed=board.update(OWNER_ACTOR,{id:task.id,rev:task.rev,action:"claim"});
+  fs.writeFileSync(path.join(claimed.directory,"alpha.txt"),"changed");
+  store.save({who:OWNER_ACTOR,task:claimed,source:"mcp",trigger:"manual",note:"before"});
+  const recovery=store.recover({who:OWNER_ACTOR,task:claimed,directory:path.join(claimed.directory,"missing-dir")});
+  assert.equal(recovery.worktree.status,"missing");
+  assert.deepEqual(recovery.worktreeDiff.removedSinceCheckpoint,[]);
+  assert.ok(recovery.worktreeDiff.unknown.includes("alpha.txt"));
+});
+
+test("fingerprint map preserves special filename and redacts token-like filename keys", t => {
+  const repo=initTempRepo(t);
+  const {board,store}=setupBoard(t,repo);
+  const task=board.create(OWNER_ACTOR,{project:PROJECT,title:"Fingerprint keys",requestId:"fingerprint-keys"});
+  const claimed=board.update(OWNER_ACTOR,{id:task.id,rev:task.rev,action:"claim"});
+  const tokenName="sk-0123456789abcdefghijk";
+  fs.writeFileSync(path.join(claimed.directory,"__proto__"),"one");
+  fs.writeFileSync(path.join(claimed.directory,tokenName),"two");
+  const cp=store.save({who:OWNER_ACTOR,task:claimed,source:"mcp",trigger:"manual",note:"fingerprint keys"});
+  assert.equal(cp.payload.modifiedFiles.fingerprints["__proto__"].status,"hashed");
+  assert.ok(!JSON.stringify(cp).includes(tokenName));
+  assert.ok(Object.hasOwn(cp.payload.modifiedFiles.fingerprints,"[REDACTED]"));
+});

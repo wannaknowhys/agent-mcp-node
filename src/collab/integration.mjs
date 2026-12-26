@@ -17,6 +17,11 @@ import { quotaStatus } from "./usage.mjs";
 import { createQuotaProvider } from "./usage-provider.mjs";
 import { permitsMcpEvaluation } from "./routing.mjs";
 
+function isDecisiveStopProof(verdict) {
+  return Boolean(verdict.executorStopped && verdict.processTreeStopped) ||
+    ["executor_process_alive", "child_process_alive", "recorded_child_process_alive"].includes(verdict.reason);
+}
+
 export class ProcessTracker {
   constructor({ store = null, inspector = null, clock = Date.now } = {}) {
     this.store = store;
@@ -98,19 +103,14 @@ export class ProcessTracker {
       const record = gen ? this.store.get(taskId, gen) : this.store.getLatest(taskId);
       if (record && record.executorType === "codex") {
         if (record.pid === null) {
-          const alive = record.exitedAt === null && !record.notStarted;
-          return {
-            alive,
-            verified: record.notStarted || record.exitedAt !== null,
-            reason: record.notStarted ? "codex_not_started" : (alive ? "missing_process_identity" : "codex_exited"),
-          };
+          return record.notStarted
+            ? { alive: false, verified: true, reason: "codex_not_started" }
+            : { alive: null, verified: false, reason: "missing_process_identity" };
         }
         const verdict = sharedSnapshot
           ? verifyProcessRecordStoppedFromSnapshot(record, sharedSnapshot)
           : verifyProcessRecordStopped(record, this.inspector);
-        const verified = sharedSnapshot
-          ? Boolean(sharedSnapshot.verifiable && verdict.reason !== "unverifiable_process_start_time" && verdict.reason !== "live_pid_unverifiable_start_time")
-          : verdict.reason !== "os_inspection_unverifiable";
+        const verified = isDecisiveStopProof(verdict);
         return {
           alive: verified ? !(verdict.executorStopped && verdict.processTreeStopped) : null,
           verified,
@@ -130,9 +130,7 @@ export class ProcessTracker {
     const verdict = sharedSnapshot
       ? verifyProcessRecordStoppedFromSnapshot(record, sharedSnapshot)
       : verifyProcessRecordStopped(record, this.inspector);
-    const verified = sharedSnapshot
-      ? Boolean(sharedSnapshot.verifiable && verdict.reason !== "unverifiable_process_start_time" && verdict.reason !== "live_pid_unverifiable_start_time")
-      : verdict.reason !== "os_inspection_unverifiable";
+    const verified = isDecisiveStopProof(verdict);
     return {
       alive: verified ? !(verdict.executorStopped && verdict.processTreeStopped) : null,
       verified,
@@ -236,8 +234,8 @@ const MAX_RECOVER_LIMIT = 100;
 const DEFAULT_RECOVER_CONCURRENCY = 4;
 const MAX_RECOVER_CONCURRENCY = 16;
 
-function encodeRecoverCursor({ updated, id, includeAll }) {
-  return Buffer.from(JSON.stringify({ v: 1, updated: updated ?? "", id, includeAll: Boolean(includeAll) }), "utf8")
+function encodeRecoverCursor({ id, includeAll }) {
+  return Buffer.from(JSON.stringify({ v: 2, id, includeAll: Boolean(includeAll) }), "utf8")
     .toString("base64url");
 }
 
@@ -250,7 +248,8 @@ function decodeRecoverCursor(raw, includeAll) {
   } catch {
     throw Error("Invalid recover cursor");
   }
-  if (!parsed || parsed.v !== 1 || typeof parsed.id !== "string" || typeof parsed.updated !== "string") {
+  if (!parsed || parsed.v !== 2 || typeof parsed.id !== "string" ||
+      !/^[a-f0-9-]{36}$/i.test(parsed.id)) {
     throw Error("Invalid recover cursor");
   }
   if (Boolean(parsed.includeAll) !== Boolean(includeAll)) {
@@ -524,6 +523,8 @@ export class CollabIntegration {
     if (!processCheck.verified) anomalies.push("process_unverified");
     if (fb?.state === "blocked") anomalies.push("fallback_blocked");
     if (fb?.state === "waiting") anomalies.push("fallback_waiting");
+    const hasInflight = Boolean(this.board.inflightStore?.hasActive(task.id)) || this.pendingDispatches.has(task.id);
+    if (hasInflight) anomalies.push("inflight_operations");
 
     let isDirty = false;
     if (task.directory && worktree) {
@@ -543,6 +544,7 @@ export class CollabIntegration {
     if (
       lState === "expired" &&
       !liveJob &&
+      !hasInflight &&
       processCheck.verified &&
       processAlive === false &&
       task.state !== "running" &&
@@ -552,10 +554,12 @@ export class CollabIntegration {
       (canSelfReconnect || canCodexTakeover || canOwnerApprove)
     ) {
       recommendedAction = canOwnerApprove ? "request_owner_approval" : task.owner === who ? "resume_or_takeover" : "takeover";
-    } else if (!processCheck.verified || (worktree && worktree.status !== "collected")) {
+    } else if (hasInflight || (worktree && worktree.status !== "collected")) {
       recommendedAction = "manual_verify";
     } else if (fb?.state === "blocked" && task.owner === who) {
       recommendedAction = "reconcile_fallback";
+    } else if (!processCheck.verified) {
+      recommendedAction = "manual_verify";
     } else if (task.state === "interrupted" || task.state === "failed" || task.state === "stopped") {
       recommendedAction = "resume";
     } else if (fb?.state === "waiting") {
@@ -642,26 +646,21 @@ export class CollabIntegration {
       .prepare(`SELECT COUNT(*) AS count FROM tasks WHERE ${baseWhere}`)
       .get().count;
 
-    const whereClause = decoded
-      ? `${baseWhere} AND (COALESCE(json_extract(body, '$.updated'), '') < ? OR (COALESCE(json_extract(body, '$.updated'), '') = ? AND id < ?))`
-      : baseWhere;
-
-    const sql = `SELECT id, COALESCE(json_extract(body, '$.updated'), '') AS updated, body
-      FROM tasks
-      WHERE ${whereClause}
-      ORDER BY COALESCE(json_extract(body, '$.updated'), '') DESC, id DESC
-      LIMIT ?`;
-
-    const params = decoded
-      ? [decoded.updated, decoded.updated, decoded.id, effectiveLimit + 1]
-      : [effectiveLimit + 1];
+    // Task IDs do not change on progress/heartbeat. Paging by updated time
+    // would skip an unvisited row if another session renewed its lease.
+    // A live board is not a frozen snapshot: newly eligible tasks can appear
+    // between pages and should be found by a fresh scan.
+    const whereClause = decoded ? `${baseWhere} AND id < ?` : baseWhere;
+    const sql = `SELECT id, body FROM tasks WHERE ${whereClause}
+      ORDER BY id DESC LIMIT ?`;
+    const params = decoded ? [decoded.id, effectiveLimit + 1] : [effectiveLimit + 1];
 
     const rows = this.board.db.prepare(sql).all(...params);
     const hasMore = rows.length > effectiveLimit;
     const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
     const last = pageRows[pageRows.length - 1] ?? null;
     const nextCursor = hasMore && last
-      ? encodeRecoverCursor({ updated: last.updated, id: last.id, includeAll })
+      ? encodeRecoverCursor({ id: last.id, includeAll })
       : null;
 
     return {

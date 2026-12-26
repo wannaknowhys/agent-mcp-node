@@ -111,6 +111,11 @@ test("220+ mixed-state tasks paginate without misses or duplicates and early ano
     }
     assert.ok(typeof page.nextCursor === "string" && page.nextCursor.length > 0);
     cursor = page.nextCursor;
+    // Heartbeat/progress updates must not move an unvisited task across the cursor.
+    if (pages === 1) {
+      board.db.prepare("UPDATE tasks SET body=json_set(body,'$.updated',?) WHERE id=?")
+        .run(new Date(now + 365*86400000).toISOString(), "00000000-0000-4000-8000-000000000000");
+    }
   }
 
   assert.equal(pages, 5); // 12 + 12 + 12 + 12 + 2 = 50

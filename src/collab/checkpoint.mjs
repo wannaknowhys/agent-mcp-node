@@ -111,12 +111,15 @@ export function redactSecretsWithCount(input) {
     if (Array.isArray(val)) return val.map(walk);
     const out = {};
     for (const [k, v] of Object.entries(val)) {
+      const safeKey = scrubString(k);
+      let value;
       if (SENSITIVE_KEY_RE.test(k) && v !== null && v !== undefined && v !== "") {
         if (v !== REDACTED) redactions++;
-        out[k] = REDACTED;
+        value = REDACTED;
       } else {
-        out[k] = walk(v);
+        value = walk(v);
       }
+      Object.defineProperty(out, safeKey, { value, enumerable: true, writable: true, configurable: true });
     }
     return out;
   }
@@ -239,6 +242,7 @@ function runGitReadOnly(cwd, args, timeoutMs = GIT_INSPECT_TIMEOUT_MS) {
   return execFileSync("git", args, {
     cwd,
     timeout: timeoutMs,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
     windowsHide: true,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -249,6 +253,7 @@ async function runGitReadOnlyAsync(cwd, args, timeoutMs = GIT_INSPECT_TIMEOUT_MS
   const { stdout } = await execFileAsync("git", args, {
     cwd,
     timeout: timeoutMs,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
     windowsHide: true,
     encoding: "utf8",
     maxBuffer: 8 * 1024 * 1024,
@@ -399,6 +404,17 @@ function normalizeFingerprintBudget(options = {}) {
   };
 }
 
+function pathWithin(root, target) {
+  const relative = path.relative(root, target);
+  return relative !== "" && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+function stableFile(before, after, bytes) {
+  return after.isFile() && before.dev === after.dev && before.ino === after.ino &&
+    before.size === after.size && after.size === bytes &&
+    before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
+}
+
 function hashFileBoundedSync(directory, relPath, meta, budget) {
   if (meta?.directoryFolded || relPath.endsWith("/")) {
     return { status: "directory_folded", digest: null, size: null, reason: "directory_entry_folded" };
@@ -436,10 +452,18 @@ function hashFileBoundedSync(directory, relPath, meta, budget) {
   }
   let fd;
   try {
-    fd = fs.openSync(fullPath, "r");
+    if (!pathWithin(fs.realpathSync(directory), fs.realpathSync(fullPath))) {
+      return { status: "read_error", digest: null, size: null, reason: "path_outside_worktree" };
+    }
+    fd = fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const opened = fs.fstatSync(fd);
+    if (!stableFile(stat, opened, stat.size)) {
+      return { status: "read_error", digest: null, size: null, reason: "file_changed_before_read" };
+    }
     const buf = Buffer.allocUnsafe(Math.min(stat.size + 1, budget.maxFileBytes + 1));
     let totalRead = 0;
     while (totalRead < buf.length) {
+      if (Date.now() > budget.deadline) return {status: "timeout", digest: null, size: null, reason: "fingerprint_time_budget_exceeded"};
       const n = fs.readSync(fd, buf, totalRead, buf.length - totalRead, null);
       if (n <= 0) break;
       totalRead += n;
@@ -449,6 +473,9 @@ function hashFileBoundedSync(directory, relPath, meta, budget) {
     }
     if (budget.usedBytes + totalRead > budget.maxTotalBytes) {
       return { status: "budget_exceeded", digest: null, size: totalRead, reason: "total_byte_budget_exceeded" };
+    }
+    if (!stableFile(opened, fs.fstatSync(fd), totalRead) || Date.now() > budget.deadline) {
+      return {status: "read_error", digest: null, size: null, reason: "file_changed_during_read_or_timeout"};
     }
     budget.usedBytes += totalRead;
     budget.hashedFiles += 1;
@@ -500,10 +527,18 @@ async function hashFileBoundedAsync(directory, relPath, meta, budget) {
   }
   let handle;
   try {
-    handle = await fs.promises.open(fullPath, "r");
+    if (!pathWithin(await fs.promises.realpath(directory), await fs.promises.realpath(fullPath))) {
+      return { status: "read_error", digest: null, size: null, reason: "path_outside_worktree" };
+    }
+    handle = await fs.promises.open(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const opened = await handle.stat();
+    if (!stableFile(stat, opened, stat.size)) {
+      return { status: "read_error", digest: null, size: null, reason: "file_changed_before_read" };
+    }
     const buf = Buffer.allocUnsafe(Math.min(stat.size + 1, budget.maxFileBytes + 1));
     let totalRead = 0;
     while (totalRead < buf.length) {
+      if (Date.now() > budget.deadline) return {status: "timeout", digest: null, size: null, reason: "fingerprint_time_budget_exceeded"};
       const { bytesRead } = await handle.read(buf, totalRead, buf.length - totalRead, null);
       if (bytesRead <= 0) break;
       totalRead += bytesRead;
@@ -513,6 +548,9 @@ async function hashFileBoundedAsync(directory, relPath, meta, budget) {
     }
     if (budget.usedBytes + totalRead > budget.maxTotalBytes) {
       return { status: "budget_exceeded", digest: null, size: totalRead, reason: "total_byte_budget_exceeded" };
+    }
+    if (!stableFile(opened, await handle.stat(), totalRead) || Date.now() > budget.deadline) {
+      return {status: "read_error", digest: null, size: null, reason: "file_changed_during_read_or_timeout"};
     }
     budget.usedBytes += totalRead;
     budget.hashedFiles += 1;
@@ -567,7 +605,7 @@ export function inspectWorktree(directory, options = {}) {
   }
   if (!fs.existsSync(directory)) {
     return {
-      status: "unavailable",
+      status: "missing",
       staged: [],
       unstaged: [],
       untracked: [],
@@ -598,14 +636,15 @@ export function inspectWorktree(directory, options = {}) {
     let indexOids = new Map();
     if (parsed.staged.length > 0) {
       try {
-        const diffRaw = runGitReadOnly(directory, ["diff", "--cached", "--raw", "-z"], budget.timeoutMs);
+        const diffRaw = runGitReadOnly(directory, ["diff", "--cached", "--raw", "--no-abbrev", "-z"], budget.timeoutMs);
         indexOids = parseCachedRawDiff(diffRaw);
       } catch {
         indexOids = new Map();
       }
     }
     const boundedFiles = parsed.all.slice(0, MAX_WORKTREE_FILES);
-    const fingerprints = {};
+    budget.deadline = Date.now() + budget.maxMs;
+    const fingerprints = Object.create(null);
     const stats = { hashed: 0, unknown: 0, totalBytes: 0, truncated: false };
     for (const relPath of boundedFiles) {
       const meta = parsed.gitEntries.get(relPath);
@@ -660,7 +699,7 @@ export async function inspectWorktreeAsync(directory, options = {}) {
   } catch (err) {
     const isMissing = err?.code === "ENOENT";
     return {
-      status: isMissing ? "unavailable" : "unverified",
+      status: isMissing ? "missing" : "unverified",
       ...(isMissing ? {} : { unverified: true, reason: "permission_denied" }),
       staged: [],
       unstaged: [],
@@ -692,14 +731,15 @@ export async function inspectWorktreeAsync(directory, options = {}) {
     let indexOids = new Map();
     if (parsed.staged.length > 0) {
       try {
-        const diffRaw = await runGitReadOnlyAsync(directory, ["diff", "--cached", "--raw", "-z"], budget.timeoutMs);
+        const diffRaw = await runGitReadOnlyAsync(directory, ["diff", "--cached", "--raw", "--no-abbrev", "-z"], budget.timeoutMs);
         indexOids = parseCachedRawDiff(diffRaw);
       } catch {
         indexOids = new Map();
       }
     }
     const boundedFiles = parsed.all.slice(0, MAX_WORKTREE_FILES);
-    const fingerprints = {};
+    budget.deadline = Date.now() + budget.maxMs;
+    const fingerprints = Object.create(null);
     const stats = { hashed: 0, unknown: 0, totalBytes: 0, truncated: false };
     for (const relPath of boundedFiles) {
       const meta = parsed.gitEntries.get(relPath);
@@ -739,14 +779,8 @@ function normalizeModifiedFiles(explicitFiles, directory) {
       return { ...worktree, all: merged };
     }
     return {
-      status: "collected",
-      staged: [],
-      unstaged: normalized,
-      untracked: [],
-      all: normalized,
-      head: worktree.head,
-      branch: worktree.branch,
-      note: worktree.note,
+      ...worktree, reportedOnly: true,
+      staged: [], unstaged: normalized, untracked: [], all: normalized,
     };
   }
   return worktree;
@@ -946,7 +980,7 @@ export class CheckpointStore {
         if (mf && mf.fingerprints && typeof mf.fingerprints === "object") {
           const keys = Object.keys(mf.fingerprints).sort();
           if (keys.length > 30) {
-            const trimmed = {};
+            const trimmed = Object.create(null);
             for (const k of keys.slice(0, 30)) trimmed[k] = mf.fingerprints[k];
             mf.fingerprints = trimmed;
             mf.fingerprintsTruncated = true;
@@ -966,7 +1000,7 @@ export class CheckpointStore {
           mf.all = mf.all.slice(0, 30);
           if (mf.fingerprints && typeof mf.fingerprints === "object") {
             const keep = new Set(mf.all);
-            const trimmed = {};
+            const trimmed = Object.create(null);
             for (const k of Object.keys(mf.fingerprints).sort()) {
               if (keep.has(k)) trimmed[k] = mf.fingerprints[k];
             }
@@ -1163,13 +1197,20 @@ export class CheckpointStore {
     const liveFingerprints = worktree.fingerprints && typeof worktree.fingerprints === "object"
       ? worktree.fingerprints
       : null;
-    const addedSinceCheckpoint = [...liveFiles].filter((f) => !cpFiles.has(f)).sort();
-    const removedSinceCheckpoint = [...cpFiles].filter((f) => !liveFiles.has(f)).sort();
+    const added = [...liveFiles].filter((f) => !cpFiles.has(f)).sort();
+    const removed = [...cpFiles].filter((f) => !liveFiles.has(f)).sort();
+    const checkpointComplete = checkpoint.payload.modifiedFiles.status === "collected" &&
+      !checkpoint.payload.modifiedFiles.truncated && !checkpoint.payload.modifiedFiles.reportedOnly;
+    const liveComplete = worktree.status === "collected" && !worktree.truncated;
+    const addedSinceCheckpoint = checkpointComplete && worktree.status === "collected" ? added : [];
+    const removedSinceCheckpoint = liveComplete && checkpoint.payload.modifiedFiles.status === "collected" ? removed : [];
     const overlapping = [...liveFiles].filter((f) => cpFiles.has(f)).sort();
     const modifiedSinceCheckpoint = [];
-    const unknown = [];
+    const unknown = [...(addedSinceCheckpoint.length !== added.length ? added : []),
+      ...(removedSinceCheckpoint.length !== removed.length ? removed : [])];
     const unchanged = [];
-    const diffDetails = {};
+    const diffDetails = Object.create(null);
+    for (const f of unknown) diffDetails[f] = { classification: "unknown", reason: "incomplete_file_inventory" };
 
     for (const f of overlapping) {
       const cpFp = cpFingerprints?.[f] ?? null;
@@ -1191,6 +1232,14 @@ export class CheckpointStore {
           reason: "live_fingerprint_missing",
           checkpointStatus: cpFp.status ?? "unknown",
         };
+        continue;
+      }
+      if (cpFp.status === "hashed" && liveFp.status === "hashed" &&
+          ((cpFp.staged && !cpFp.indexOid) || (liveFp.staged && !liveFp.indexOid)) &&
+          cpFp.digest === liveFp.digest && cpFp.gitStatus === liveFp.gitStatus &&
+          (cpFp.from ?? null) === (liveFp.from ?? null)) {
+        unknown.push(f);
+        diffDetails[f] = { classification: "unknown", reason: "staged_blob_unverified" };
         continue;
       }
       if (cpFp.status !== "hashed" || liveFp.status !== "hashed") {
