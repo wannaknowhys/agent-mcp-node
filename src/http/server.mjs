@@ -226,7 +226,7 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
         const mcpServer = createMcpServer({
           config,
           audit,
-          authContext: { ...verified, userAgent },
+          authContext: { ...verified, userAgent, board },
           transferStore,
           controllerManager: activeController,
           board,

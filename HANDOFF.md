@@ -1,5 +1,25 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-26 | Lease 安全接管与任务目录写入保护修复（任务 5a10babf）
+
+- **基线与分支说明**：
+  - 在独立任务 Worktree `collab/5a10babf-7eee-486a-9d0d-f39f0a69b237` 内开发，经用户明确授权已将本任务分支快进合并至前置提交 `acd29f5`（`feat(collab): integrate lease, checkpoint, fallback and register 7 MCP tools`）；因本地 Codex 额度耗尽，经用户指示改由 MCP 直接完成开发、测试与提交。未自动合并至主分支、未推送、未部署或重启在线服务。
+- **审查问题复现与修复证据**：
+  - 原 `src/collab/integration.mjs` 中 `createServerStopVerifier` 将无内存记录视为已停工，导致三类绕过：① 网页 AI 租约过期后无本地进程记录即被其他客户端接管；② 服务重启丢失内存 `ProcessTracker` 后即使旧进程存活仍放行接管；③ 误调 `markExited` 删除内存项后即使目标 PID 仍在运行仍放行接管（原 `test/collab-integration.test.mjs` 甚至直接用存活的 `process.pid` + `markExited` 放行）。
+  - 修复后在 `test/collab-security.test.mjs` 与 `test/collab-integration.test.mjs` 中均已新增负向测试，实证上述三种场景全部被 `Stop not verified` 拒绝，同时合法停工后的并发 CAS 接管、generation 换代及脏工作树/未跟踪文件保留均正常通过。
+- **核心接口与安全机制**：
+  - 新增 `src/collab/lease-guard.mjs`：
+    - `LeaseExecutionStore`：在共享 `board.sqlite` 新增 `lease_executions(task, generation, owner, executor_type, pid, process_start_time, process_identity, child_pids, ...)` 表，在 `Board.save` 事务内随 `claim`/`takeover`/`direct`/`delegate` 原子落盘，并在 `onSpawn`/`onActivity`/`onExit` 持久化 PID、OS 进程创建时间与子进程树快照；`markExited` 仅记咨询性元数据，绝不删除持久化记录或绕过 OS 核验。
+    - `createOsProcessInspector()` / `verifyProcessRecordStopped()` / `createSecureStopVerifier()`：Windows 通过 `Win32_Process` CIM 快照采集 `ProcessId`/`ParentProcessId`/`CreationDate`（POSIX 通过 `ps`），服务重启后重新读取 SQLite 持久化记录并核实当前进程树；通过 `startTime` 区分原进程存活与 PID 复用，同时追踪孤儿子进程；OS 检查失败或缺少可验证进程身份时默认拒绝（fail-closed）；网页 AI 跨客户端接管默认拒绝，仅允许同一 OAuth 客户端在无本地运行进程时重连恢复自身过期租约。
+    - `WorktreeWriteGuard` + `resolveCanonicalPath()`：在 `src/http/server.mjs` 将 `board` 透传至 `src/tools/index.mjs`，接入 `Workspace`、`writeTool`、`editTool`、`applyPatch`（逐项校验 `add`/`update`/`delete`/`moveTo` 源与目标路径，拒绝时原子零落盘）、`ShellRunner.run` 与 `transfer_issue(upload)`。统一规范化相对路径、大小写、符号链接/Junction 与 Windows 8.3 短路径（如 `ADMINI~1` vs `Administrator`），强制校验 OAuth 身份、当前 `owner`、有效 `active` 租约及非 `running`/`done`/`cancelled`/`interrupted` 状态。
+- **风险与安全边界**：
+  - **Shell 边界**：任务 Worktree 内禁止 `background: true`（分离进程无法绑定租约失效）；禁止引用 `.agent-mcp-tasks`/`.git/worktrees`/其他任务目录或父目录越界；开启协作且存在受保护任务目录时，禁止 `-EncodedCommand`/`FromBase64String`/`Invoke-Expression`/`mklink`/符号链接与 Junction 创建/`git worktree`/`subst` 等无法可靠静态约束的混淆或链接命令。普通非协作路径（以及 `collaboration=false` 时全部操作）与只读 `read` 保持向后兼容。
+  - **边界说明**：进程树校验依赖宿主 OS 进程快照能力（失败默认拒绝）；对外部非协作目录执行的任意非混淆 shell 命令未施加 OS 级强制 ACL/独立系统用户隔离，如需绝对内核隔离应结合 OS 沙箱或独立系统账号。
+- **测试证据**：
+  - 在独立 Worktree 运行完整 `npm test`：**共 92 项，89 通过、0 失败、3 跳过**（3 项跳过为 `test/admin-controller.test.mjs` 中既有 native ping-only 控制器构建用例，因 Worktree 未构建原生二进制）。
+  - 新增 `test/collab-security.test.mjs` 4 项专项测试全部通过，覆盖三类旧绕过负向证明、PID 复用、孤儿子进程存活、OS 检查失败 fail-closed、同客户端重连、真实 OS 子进程存活/退出核验，以及多 OAuth 客户端 HTTP `/mcp` 回环下的 `write`/`edit`/`patch`/`shell` 写入保护、路径别名（相对路径、大小写、Junction、8.3 短路径）、跨目录 patch、租约失效/移交后旧执行者阻断与普通非协作操作兼容。
+  - 本修复提交见本分支最新提交（`git log -1 --oneline`）。
+
 ## 2026-12-25 | 七个协作工具与生命周期集成（任务 37674de7）
 
 - **前置依赖核对与基线合并证据**：

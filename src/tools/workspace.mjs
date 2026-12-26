@@ -47,7 +47,7 @@ function resolveRealPathWithMissingTail(targetPath) {
 }
 
 export class Workspace {
-  constructor(root, allowOutside = false) {
+  constructor(root, allowOutside = false, { guard = null } = {}) {
     const abs = path.resolve(root ?? ".");
     if (fs.existsSync(abs)) {
       try {
@@ -60,6 +60,19 @@ export class Workspace {
     }
     this.allowOutside = Boolean(allowOutside);
     this._rootCmp = normalizeForCompare(this.root);
+    this.guard = guard;
+  }
+
+  setGuard(guard) {
+    this.guard = guard;
+  }
+
+  assertWriteAllowed(resolvedPath, context = {}) {
+    this.guard?.assertWriteAllowed?.(resolvedPath, context);
+  }
+
+  assertShellAllowed(context = {}) {
+    this.guard?.assertShellAllowed?.(context);
   }
 
   isWithin(targetPath) {

@@ -237,9 +237,10 @@ function applyHunksToLines(origLines, hunks, displayPath) {
 /**
  * Validate and stage all patch operations in memory before committing any disk changes.
  */
-export function applyPatch(workspace, config, patchText) {
+export function applyPatch(workspace, config, patchText, options = {}) {
   const ops = parsePatch(patchText);
   const maxBytes = config.max_read_bytes;
+  const auth = options.auth ?? null;
 
   // Stage all file actions in memory.
   const staged = [];
@@ -249,6 +250,7 @@ export function applyPatch(workspace, config, patchText) {
   for (const op of ops) {
     if (op.type === "add") {
       const resolved = workspace.resolve(op.path, { mustExist: false, allowRoot: false });
+      workspace.assertWriteAllowed(resolved, { tool: "patch", op: "add", auth });
       const disp = workspace.display(resolved);
       if (fs.existsSync(resolved)) {
         throw new ToolError(`Cannot add existing file: ${disp}`);
@@ -267,6 +269,7 @@ export function applyPatch(workspace, config, patchText) {
 
     if (op.type === "delete") {
       const resolved = workspace.resolve(op.path, { mustExist: true, allowRoot: false });
+      workspace.assertWriteAllowed(resolved, { tool: "patch", op: "delete", auth });
       const disp = workspace.display(resolved);
       const stat = fs.statSync(resolved);
       if (!stat.isFile()) {
@@ -286,6 +289,7 @@ export function applyPatch(workspace, config, patchText) {
 
     if (op.type === "update") {
       const resolved = workspace.resolve(op.path, { mustExist: true, allowRoot: false });
+      workspace.assertWriteAllowed(resolved, { tool: "patch", op: "update", auth });
       const disp = workspace.display(resolved);
       const raw = readBytes(resolved, maxBytes);
       if (looksBinary(raw)) {
@@ -309,6 +313,7 @@ export function applyPatch(workspace, config, patchText) {
       let destDisp = disp;
       if (op.moveTo) {
         destResolved = workspace.resolve(op.moveTo, { mustExist: false, allowRoot: false });
+        workspace.assertWriteAllowed(destResolved, { tool: "patch", op: "move", auth });
         destDisp = workspace.display(destResolved);
         if (destResolved !== resolved && fs.existsSync(destResolved)) {
           throw new ToolError(`Cannot move '${disp}' onto existing path '${destDisp}'.`);

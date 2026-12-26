@@ -226,11 +226,12 @@ export function readTool(workspace, config, { path: rawPath, offset = 1, limit =
 /**
  * Create or overwrite a UTF-8 (or existing encoding-preserved) text file atomically.
  */
-export function writeTool(workspace, config, { path: rawPath, content }) {
+export function writeTool(workspace, config, { path: rawPath, content }, options = {}) {
   if (typeof content !== "string") {
     throw new ToolError("content must be a string.");
   }
   const resolved = workspace.resolve(rawPath, { mustExist: false, allowRoot: false });
+  workspace.assertWriteAllowed(resolved, { tool: "write", auth: options.auth ?? null });
   const disp = workspace.display(resolved);
 
   let bom = Buffer.alloc(0);
@@ -260,7 +261,7 @@ export function writeTool(workspace, config, { path: rawPath, content }) {
 /**
  * Exact-string replacement on a text file, preserving newline style and encoding.
  */
-export function editTool(workspace, config, { path: rawPath, oldString, newString, replaceAll = false }) {
+export function editTool(workspace, config, { path: rawPath, oldString, newString, replaceAll = false }, options = {}) {
   if (typeof oldString !== "string" || oldString.length === 0) {
     throw new ToolError("oldString must be a non-empty string.");
   }
@@ -269,6 +270,7 @@ export function editTool(workspace, config, { path: rawPath, oldString, newStrin
   }
 
   const resolved = workspace.resolve(rawPath, { mustExist: true, allowRoot: false });
+  workspace.assertWriteAllowed(resolved, { tool: "edit", auth: options.auth ?? null });
   const disp = workspace.display(resolved);
   const raw = readBytes(resolved, config.max_read_bytes);
   if (looksBinary(raw)) {
@@ -322,8 +324,8 @@ export function editTool(workspace, config, { path: rawPath, oldString, newStrin
 /**
  * Apply a multi-file '*** Begin Patch' envelope atomically.
  */
-export function patchTool(workspace, config, { patchText }) {
-  const output = applyPatch(workspace, config, patchText);
+export function patchTool(workspace, config, { patchText }, options = {}) {
+  const output = applyPatch(workspace, config, patchText, options);
   return {
     content: [{ type: "text", text: output }],
   };

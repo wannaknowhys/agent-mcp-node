@@ -1,4 +1,5 @@
 import { DEFAULT_LEASE_MS, leaseState, newLease, requireActive, requireActor } from "./lease.mjs";
+import { LeaseExecutionStore } from "./lease-guard.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -43,6 +44,7 @@ export class Board {
       CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, request TEXT UNIQUE, rev INTEGER, body TEXT);
       CREATE TABLE IF NOT EXISTS events(task TEXT, rev INTEGER, who TEXT, action TEXT, note TEXT, at TEXT,
         PRIMARY KEY(task,rev));`);
+    this.executionStore = new LeaseExecutionStore(this.db);
     // A single production HTTP server owns this board. Never replay work on restart.
     for (const {body} of this.db.prepare("SELECT body FROM tasks WHERE json_extract(body,'$.state')='running'").all()) {
       const interrupted = this.save(JSON.parse(body),"system","interrupted",{state:"interrupted"},"Check for leftover processes and inspect changes before retry.");
@@ -79,6 +81,24 @@ export class Board {
           throw Error("Task changed. Read current revision.");
       this.db.prepare("INSERT INTO events VALUES(?,?,?,?,?,?)")
         .run(task.id,next.rev,who,action,note,next.updated);
+      if (next.lease?.generation && next.owner) {
+        if (action === "claim" || action === "takeover" || action === "direct") {
+          this.executionStore.recordAssignment({
+            taskId: next.id,
+            generation: next.lease.generation,
+            owner: next.owner,
+            executorType: "web_ai",
+            now: this.clock(),
+          });
+        } else if (action === "delegate") {
+          this.executionStore.recordDelegation({
+            taskId: next.id,
+            generation: next.lease.generation,
+            owner: next.owner,
+            now: this.clock(),
+          });
+        }
+      }
       this.db.exec("COMMIT");
       return next;
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
@@ -241,16 +261,39 @@ export class Board {
     const minBeatInterval = Math.min(30000, Math.max(1, Math.floor(this.leaseMs / 4)));
     const runnerHooks = {
       onSpawn: child => {
-        this.processTracker?.track(id, next.lease.generation, child);
+        if (this.processTracker) {
+          this.processTracker.track(id, next.lease.generation, child, who);
+        } else if (Number.isSafeInteger(child?.pid) && child.pid > 0) {
+          this.executionStore.recordSpawn({
+            taskId: id,
+            generation: next.lease.generation,
+            owner: who,
+            pid: child.pid,
+            now: this.clock(),
+          });
+        }
       },
-      onExit: ({ pid } = {}) => {
-        this.processTracker?.markExited(id, pid ?? null);
+      onExit: ({ pid, code } = {}) => {
+        if (this.processTracker) {
+          this.processTracker.markExited(id, pid ?? null, {
+            generation: next.lease.generation,
+            exitCode: code ?? null,
+          });
+        } else {
+          this.executionStore.recordExit({
+            taskId: id,
+            generation: next.lease.generation,
+            exitCode: code ?? null,
+            now: this.clock(),
+          });
+        }
       },
       onActivity: () => {
         if (this.closed || controller.signal.aborted) return;
         const now = this.clock();
         if (now - lastHeartbeatAt < minBeatInterval) return;
         try {
+          this.processTracker?.refreshChildren?.(id, next.lease.generation);
           const cur = this.get(id);
           if (cur.state === "running" && cur.owner === who && cur.lease?.generation === next.lease.generation) {
             this.heartbeat(who, { id, rev: cur.rev });
@@ -271,7 +314,19 @@ export class Board {
     const finish=(state,result,err=null)=>{
       clearTimeout(timer);
       this.jobs.delete(id);
-      this.processTracker?.markExited(id);
+      if (this.processTracker) {
+        this.processTracker.markExited(id, null, {
+          generation: next.lease.generation,
+          notStarted: Boolean(err?.notStarted),
+        });
+      } else {
+        this.executionStore.recordExit({
+          taskId: id,
+          generation: next.lease.generation,
+          notStarted: Boolean(err?.notStarted),
+          now: this.clock(),
+        });
+      }
       if (this.closed) return;
       // Heartbeats advance rev while the same runner still owns its generation.
       const current=this.get(id);

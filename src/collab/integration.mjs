@@ -4,67 +4,121 @@ import { CheckpointStore, createCheckpointHooks, inspectWorktree } from "./check
 import { Fallback } from "./fallback.mjs";
 import { ExecutionFailure } from "./fallback-errors.mjs";
 import { leaseState, requireActive, requireActor } from "./lease.mjs";
+import {
+  createOsProcessInspector,
+  createSecureStopVerifier,
+  inspectAndRecordSpawn,
+  snapshotTrackedChildren,
+  verifyProcessRecordStopped,
+} from "./lease-guard.mjs";
 import { routeOptions } from "./spec.mjs";
 import { quotaStatus } from "./usage.mjs";
 
-function isPidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
 export class ProcessTracker {
-  constructor() {
+  constructor({ store = null, inspector = null, clock = Date.now } = {}) {
+    this.store = store;
+    this.inspector = inspector ?? createOsProcessInspector();
+    this.clock = clock;
     this.active = new Map();
   }
 
-  track(taskId, generation, child) {
+  bind({ store = null, inspector = null, clock = null } = {}) {
+    if (store && !this.store) this.store = store;
+    if (inspector) this.inspector = inspector;
+    if (clock) this.clock = clock;
+  }
+
+  track(taskId, generation, child, owner = null) {
     if (!taskId || !child) return;
+    const pid = Number.isSafeInteger(child.pid) && child.pid > 0 ? child.pid : null;
+    const now = this.clock();
+    let recorded = null;
+    if (pid !== null && this.store && generation) {
+      recorded = inspectAndRecordSpawn(this.store, this.inspector, {
+        taskId,
+        generation,
+        owner,
+        pid,
+        now,
+      });
+    }
     this.active.set(taskId, {
-      pid: Number.isSafeInteger(child.pid) ? child.pid : null,
+      pid,
       generation: generation ?? null,
+      startTime: recorded?.startTime ?? null,
       exited: false,
-      startedAt: Date.now()
+      startedAt: now,
     });
   }
 
-  markExited(taskId, pid = null) {
+  refreshChildren(taskId, generation = null) {
+    if (!this.store || !taskId) return [];
+    const gen = generation ?? this.active.get(taskId)?.generation ?? null;
+    if (!gen) return [];
+    return snapshotTrackedChildren(this.store, this.inspector, {
+      taskId,
+      generation: gen,
+      now: this.clock(),
+    });
+  }
+
+  markExited(taskId, pid = null, { generation = null, exitCode = null, notStarted = false } = {}) {
     const entry = this.active.get(taskId);
+    const gen = generation ?? entry?.generation ?? null;
+    const now = this.clock();
+    // Snapshot any surviving children before recording advisory exit metadata;
+    // never delete persisted execution records or bypass OS stop verification.
+    let children = [];
+    if (this.store && gen) {
+      children = snapshotTrackedChildren(this.store, this.inspector, {
+        taskId,
+        generation: gen,
+        now,
+      });
+      this.store.recordExit({
+        taskId,
+        generation: gen,
+        exitCode,
+        notStarted,
+        children,
+        now,
+      });
+    }
     if (!entry) return;
     if (pid !== null && entry.pid !== null && entry.pid !== pid) return;
     entry.exited = true;
-    this.active.delete(taskId);
   }
 
-  isAlive(taskId) {
-    const entry = this.active.get(taskId);
-    if (!entry || entry.exited) return false;
-    if (entry.pid === null) return true;
-    if (!isPidAlive(entry.pid)) {
-      this.active.delete(taskId);
-      return false;
+  isAlive(taskId, generation = null) {
+    const gen = generation ?? this.active.get(taskId)?.generation ?? null;
+    if (this.store) {
+      const record = gen ? this.store.get(taskId, gen) : this.store.getLatest(taskId);
+      if (record && record.executorType === "codex") {
+        if (record.pid === null) {
+          return record.exitedAt === null && !record.notStarted;
+        }
+        const verdict = verifyProcessRecordStopped(record, this.inspector);
+        return !(verdict.executorStopped && verdict.processTreeStopped);
+      }
     }
-    return true;
+    const entry = this.active.get(taskId);
+    if (!entry) return false;
+    if (entry.pid === null) return !entry.exited;
+    const verdict = verifyProcessRecordStopped(
+      {
+        pid: entry.pid,
+        processStartTime: entry.startTime,
+        childPids: [],
+        notStarted: false,
+      },
+      this.inspector,
+    );
+    return !(verdict.executorStopped && verdict.processTreeStopped);
   }
 }
 
-export function createServerStopVerifier(board, tracker) {
-  return async function verifyStopped(task) {
-    if (!task || typeof task.id !== "string") {
-      return { executorStopped: false, processTreeStopped: false };
-    }
-    if (board.jobs.has(task.id) || task.state === "running") {
-      return { executorStopped: false, processTreeStopped: false };
-    }
-    if (tracker.isAlive(task.id)) {
-      return { executorStopped: false, processTreeStopped: false };
-    }
-    return { executorStopped: true, processTreeStopped: true };
-  };
+export function createServerStopVerifier(board, tracker, options = {}) {
+  return createSecureStopVerifier(board, tracker, options);
 }
 
 function defaultCliStatus() {
@@ -121,7 +175,18 @@ function summarizeTask(task, now) {
 export class CollabIntegration {
   constructor(board, options = {}) {
     this.board = board;
-    this.tracker = options.tracker ?? new ProcessTracker();
+    this.tracker =
+      options.tracker ??
+      new ProcessTracker({
+        store: board.executionStore,
+        inspector: options.processInspector ?? null,
+        clock: board.clock,
+      });
+    this.tracker.bind?.({
+      store: board.executionStore,
+      inspector: options.processInspector ?? null,
+      clock: board.clock,
+    });
     this.checkpoints = new CheckpointStore({ db: board.db });
     this.checkpointHooks = createCheckpointHooks(this.checkpoints);
     this.fallback = new Fallback(board.db, {
@@ -136,7 +201,12 @@ export class CollabIntegration {
     board.checkpointHooks = this.checkpointHooks;
     board.processTracker = this.tracker;
     if (!board._hasCustomStopVerifier) {
-      board.verifyStopped = options.verifyStopped ?? createServerStopVerifier(board, this.tracker);
+      board.verifyStopped =
+        options.verifyStopped ??
+        createServerStopVerifier(board, this.tracker, {
+          processInspector: options.processInspector ?? this.tracker.inspector,
+          executionStore: board.executionStore,
+        });
     }
     // Capture restart-interrupted tasks that were transitioned during Board construction
     if (Array.isArray(board._startupInterrupted) && board._startupInterrupted.length > 0) {
@@ -270,7 +340,10 @@ export class CollabIntegration {
   _inspectAnomalies(task, who, now) {
     const lState = leaseState(task, now);
     const liveJob = this.board.jobs.has(task.id);
-    const processAlive = this.tracker.isAlive(task.id);
+    const processAlive = this.tracker.isAlive(task.id, task.lease?.generation ?? null);
+    const execRecord = task.lease?.generation
+      ? this.board.executionStore?.get(task.id, task.lease.generation) ?? null
+      : null;
     const fb = this._readFallbackEntry(task.id);
     const anomalies = [];
 
@@ -294,7 +367,17 @@ export class CollabIntegration {
     const latest = this.checkpoints.latestValid(task.id);
     const latestCheckpoint = latest?.checkpoint ?? null;
     let recommendedAction = "none";
-    if (lState === "expired" && !liveJob && !processAlive && task.state !== "running" && task.directory && task.project === PROJECT) {
+    const canSelfReconnect = execRecord?.executorType === "web_ai" && task.owner === who;
+    const canCodexTakeover = execRecord?.executorType === "codex" && !processAlive;
+    if (
+      lState === "expired" &&
+      !liveJob &&
+      !processAlive &&
+      task.state !== "running" &&
+      task.directory &&
+      task.project === PROJECT &&
+      (canSelfReconnect || canCodexTakeover)
+    ) {
       recommendedAction = task.owner === who ? "resume_or_takeover" : "takeover";
     } else if (fb?.state === "blocked" && task.owner === who) {
       recommendedAction = "reconcile_fallback";

@@ -234,12 +234,18 @@ export class ShellRunner {
     return { content: [{ type: "text", text }] };
   }
 
-  async run({ command, workdir, timeout = DEFAULT_TIMEOUT_MS, background = false }) {
+  async run({ command, workdir, timeout = DEFAULT_TIMEOUT_MS, background = false }, options = {}) {
     if (typeof command !== "string" || command.trim() === "") {
       throw new ToolError("command must be a non-empty string.");
     }
 
     const cwd = this.resolveWorkdir(workdir);
+    this.workspace.assertShellAllowed({
+      command,
+      workdir: cwd,
+      background,
+      auth: options.auth ?? null,
+    });
 
     if (background) {
       return this.runBackground(command, cwd);

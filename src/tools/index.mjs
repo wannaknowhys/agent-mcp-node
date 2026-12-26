@@ -1,6 +1,8 @@
 // Tool registration for all Phase 2 + Phase 3 MCP tools (11 tools total + health).
 
 import { z } from "zod";
+import { actor } from "../collab/board.mjs";
+import { WorktreeWriteGuard } from "../collab/lease-guard.mjs";
 import { Workspace } from "./workspace.mjs";
 import { editTool, patchTool, readTool, writeTool } from "./files.mjs";
 import { globTool, grepTool } from "./search.mjs";
@@ -18,14 +20,24 @@ const TransferFileSpecSchema = z.object({
 export function registerAllTools(
   server,
   registerAuditedTool,
-  { config, audit, authContext = null, transferStore = null, controllerManager = null },
+  { config, audit, authContext = null, transferStore = null, controllerManager = null, board = null },
 ) {
-  const workspace = new Workspace(config.work_dir, config.allow_outside_root);
+  const activeBoard = board ?? authContext?.board ?? null;
+  const workspace = new Workspace(config.work_dir, config.allow_outside_root, {
+    guard: activeBoard ? new WorktreeWriteGuard(activeBoard, actor) : null,
+  });
   const shellRunner = new ShellRunner(workspace);
   const dangerGuard = getSharedGuard({
     enabled: config.dangerous_confirm !== false,
     popupEnabled: config.dangerous_confirm_popup !== false,
     audit,
+  });
+
+  const resolveCallAuth = (extra) => ({
+    mode:
+      extra?.authInfo?.extra?.mode ??
+      (extra?.authInfo ? "oauth" : (authContext?.mode ?? "unknown")),
+    clientId: extra?.authInfo?.clientId ?? authContext?.clientId ?? "unknown",
   });
 
   // --- Phase 2: Core Development Tools ---
@@ -51,7 +63,7 @@ export function registerAllTools(
       content: z.string().describe("Full file text content to write."),
     },
     authContext,
-    handler: async (args) => writeTool(workspace, config, args),
+    handler: async (args, extra) => writeTool(workspace, config, args, { auth: resolveCallAuth(extra) }),
   });
 
   registerAuditedTool(server, audit, {
@@ -65,7 +77,7 @@ export function registerAllTools(
       replaceAll: z.boolean().optional().describe("Replace all occurrences when true (default false)."),
     },
     authContext,
-    handler: async (args) => editTool(workspace, config, args),
+    handler: async (args, extra) => editTool(workspace, config, args, { auth: resolveCallAuth(extra) }),
   });
 
   registerAuditedTool(server, audit, {
@@ -76,7 +88,7 @@ export function registerAllTools(
       patchText: z.string().describe("Full patch text enclosed by '*** Begin Patch' and '*** End Patch'."),
     },
     authContext,
-    handler: async (args) => patchTool(workspace, config, args),
+    handler: async (args, extra) => patchTool(workspace, config, args, { auth: resolveCallAuth(extra) }),
   });
 
   registerAuditedTool(server, audit, {
@@ -137,7 +149,8 @@ export function registerAllTools(
     },
     authContext,
     handler: async (args, extra) => {
-      const clientId = extra?.authInfo?.clientId ?? authContext?.clientId ?? "unknown";
+      const auth = resolveCallAuth(extra);
+      const clientId = auth.clientId;
       const decision = dangerGuard.check({
         clientId,
         command: args.command,
@@ -146,7 +159,7 @@ export function registerAllTools(
       if (!decision.allow) {
         return { isError: true, content: [{ type: "text", text: decision.text }] };
       }
-      return shellRunner.run(args);
+      return shellRunner.run(args, { auth });
     },
   });
 
@@ -161,9 +174,16 @@ export function registerAllTools(
       files: z.array(TransferFileSpecSchema).min(1).describe("Manifest of files to transfer."),
     },
     authContext,
-    handler: async (args) => {
+    handler: async (args, extra) => {
       if (!transferStore) {
         throw new Error("Transfer store is not initialized.");
+      }
+      if (args.op === "upload") {
+        const auth = resolveCallAuth(extra);
+        for (const spec of args.files) {
+          const resolved = workspace.resolve(spec.path, { mustExist: false, allowRoot: false });
+          workspace.assertWriteAllowed(resolved, { tool: "transfer_issue", auth });
+        }
       }
       const grant = await transferStore.issue(args.op, args.files, authContext.family);
       return { content: [{ type: "text", text: JSON.stringify(grant) }] };

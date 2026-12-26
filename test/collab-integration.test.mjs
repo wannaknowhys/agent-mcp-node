@@ -277,7 +277,13 @@ test("auto-checkpointing covers Web AI updates, Codex CLI events/activity heartb
 
 test("collab_takeover enforces server-side stop proof, resolves concurrent race to one winner, and preserves dirty worktree", async t => {
   let now = 5000;
-  const { board, integration } = setup(t, { clock: () => now, leaseMs: 100 });
+  let fakeProcs = [{ pid: 42420, ppid: process.pid, startTime: "2026-12-26T00:00:00.0000000Z", name: "codex.exe" }];
+  const mockInspector = { snapshot: () => ({ verifiable: true, processes: fakeProcs }) };
+  const { board, integration } = setup(
+    t,
+    { clock: () => now, leaseMs: 100 },
+    { processInspector: mockInspector }
+  );
 
   const task = board.create(whoA, { project: PROJECT, title: "Takeover race", requestId: "takeover-1" });
   const claimed = board.update(whoA, { id: task.id, rev: task.rev, action: "claim" });
@@ -294,13 +300,17 @@ test("collab_takeover enforces server-side stop proof, resolves concurrent race 
   // Not expired yet -> rejected
   await assert.rejects(integration.takeover(authB, { id: claimed.id, rev: claimed.rev }), /eligible/);
 
-  // Expire lease, but simulate a still-alive tracked process -> rejected (server-side stop verifier)
+  // Expire lease, simulate tracked Codex process still alive -> rejected (server-side stop verifier)
   now = 5200;
-  integration.tracker.track(claimed.id, claimed.lease.generation, { pid: process.pid });
+  integration.tracker.track(claimed.id, claimed.lease.generation, { pid: 42420 }, whoA);
   await assert.rejects(integration.takeover(authB, { id: claimed.id, rev: claimed.rev }), /Stop not verified/);
 
-  // Process exits -> concurrent takeover race between B and C yields exactly one winner
-  integration.tracker.markExited(claimed.id, process.pid);
+  // Erroneous markExited while process is STILL alive -> MUST still be rejected!
+  integration.tracker.markExited(claimed.id, 42420);
+  await assert.rejects(integration.takeover(authB, { id: claimed.id, rev: claimed.rev }), /Stop not verified/);
+
+  // Process actually exits in OS -> concurrent takeover race between B and C yields exactly one winner
+  fakeProcs = [];
   const results = await Promise.allSettled([
     integration.takeover(authB, { id: claimed.id, rev: claimed.rev }),
     integration.takeover(authC, { id: claimed.id, rev: claimed.rev })
