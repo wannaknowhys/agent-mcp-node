@@ -104,6 +104,8 @@ export class ControllerManager {
     }
   }
 
+  probeReady() { return this._ping(2000); }
+
   async ensure() {
     if (this._ensuring) return this._ensuring;
     this._ensuring = this._ensureInner().finally(() => {

@@ -8,8 +8,7 @@ const POLL_INTERVAL_MS = 100;
 
 function sleep(ms) {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    setTimeout(resolve, ms);
   });
 }
 
@@ -95,8 +94,8 @@ export function createShutdownCoordinator({
       }
 
       const drainState = await waitForDrain(drainTimeoutMs);
-      if (!drainState.drained && !forceCloseOnTimeout) {
-        const reason = `Drain timed out with ${drainState.inFlight} in-flight request(s) and ${drainState.activeJobs} active collaboration job(s). Refusing unsafe stop.`;
+      if (!progressSaved || (!drainState.drained && !forceCloseOnTimeout)) {
+        const reason = !progressSaved ? "Failed to save progress; refusing unsafe stop." : `Drain timed out with ${drainState.inFlight} in-flight request(s) and ${drainState.activeJobs} active collaboration job(s). Refusing unsafe stop.`;
         const result = {
           ok: false,
           state: "blocked",

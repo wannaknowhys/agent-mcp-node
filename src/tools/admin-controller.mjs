@@ -86,8 +86,10 @@ export class AdminController {
     }
   }
 
+  isReady() { return Boolean(this.#info && this.#socket && !this.#socket.destroyed); }
+
   ensure() {
-    if (!this.#info || this.#socket.destroyed) throw disabled();
+    if (!this.isReady()) throw disabled();
     return this.#info;
   }
 

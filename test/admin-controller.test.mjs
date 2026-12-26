@@ -11,7 +11,8 @@ import { runComputerOp } from "../src/tools/computer.mjs";
 
 const instance = () => randomBytes(16).toString("hex");
 const name = id => "\\\\.\\pipe\\mcp-lin-" + id;
-const testExe = "temp/desktop-build/ping-test.exe";
+const stagedTestExe = "temp/desktop-build/staging/ping-test.exe";
+const testExe = existsSync(stagedTestExe) ? stagedTestExe : "temp/desktop-build/ping-test.exe";
 const windows = process.platform === "win32";
 const native = { skip: !windows || !existsSync(testExe), timeout: 12000 };
 

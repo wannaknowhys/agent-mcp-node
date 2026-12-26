@@ -586,12 +586,16 @@ function Evaluate-Readiness {
   if ($body.components) {
     foreach ($name in @('http', 'oauth', 'collaboration', 'desktop')) {
       $c = $body.components.$name
-      if ($c -and $c.enabled -eq $true -and $c.ready -ne $true) {
+      if (-not $c -or $null -eq $c.enabled -or $null -eq $c.ready) {
+        return [pscustomobject]@{ State = 'invalid'; Ready = $false; Reason = "Missing readiness component $name"; InstanceId = $instId }
+      }
+      if ($c.enabled -eq $true -and $c.ready -ne $true) {
         [void]$failedComponents.Add("${name}:$($c.status)")
       }
     }
   }
 
+  if (-not $body.components) { return [pscustomobject]@{ State = 'invalid'; Ready = $false; Reason = 'Missing readiness components'; InstanceId = $instId } }
   if ($Probe.StatusCode -eq 200 -and $body.ready -eq $true -and $failedComponents.Count -eq 0) {
     return [pscustomobject]@{ State = 'ready'; Ready = $true; Reason = 'All enabled components ready'; InstanceId = $instId }
   }
@@ -616,7 +620,17 @@ function Wait-Ready {
     $probe = Get-ProbeResult -Url $ReadyUrl -TimeoutSec 3
     $eval = Evaluate-Readiness -Probe $probe -OldInstanceId $OldInstanceId -ExpectedInstanceId $ExpectedInstanceId
     $lastEval = $eval
-    if ($eval.State -eq 'ready') { return $eval }
+    if ($eval.State -eq 'ready') {
+      $runtime = Read-RuntimeState
+      if ($runtime -and $runtime.instanceId -eq $eval.InstanceId -and
+          [int]$runtime.pid -eq [int]$probe.Body.instance.pid -and [int]$runtime.port -eq $Port) {
+        $verified = Get-TargetProcesses
+        if ($verified.CanSafelyStop -and $verified.Nodes.Count -eq 1 -and
+            $verified.Nodes[0].InstanceId -eq $eval.InstanceId -and
+            [int]$verified.Nodes[0].ProcessId -eq [int]$runtime.pid) { return $eval }
+      }
+      $lastEval = [pscustomobject]@{ State = 'wrong_instance'; Ready = $false; Reason = 'Readiness does not match verified runtime process'; InstanceId = $eval.InstanceId }
+    }
     if ($eval.State -eq 'degraded') {
       # Keep checking briefly in case async desktop controller finishes starting right after HTTP listen.
       Start-Sleep -Seconds 2
@@ -648,20 +662,26 @@ function Stop-NodeGracefully {
   [IO.File]::WriteAllText($marker, 'stop', [Text.Encoding]::ASCII)
 
   $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  $acknowledged = $false
   while ((Get-Date) -lt $deadline) {
     if (Test-Path -LiteralPath $statusFile) {
       try {
         $st = Get-Content -LiteralPath $statusFile -Raw | ConvertFrom-Json
+        if ($st.instanceId -ne $instId -or [int]$st.pid -ne [int]$TargetNode.ProcessId) {
+          throw 'Stop status does not identify the target instance'
+        }
         if ($st.state -eq 'blocked') {
           return [pscustomobject]@{ Stopped = $false; State = 'blocked'; Reason = [string]$st.reason }
         }
+        $acknowledged = ($st.state -eq 'stopped' -and $st.ok -eq $true)
       } catch {
         # Status file may still be finalizing; keep waiting.
       }
     }
     $proc = Get-Process -Id ([int]$TargetNode.ProcessId) -ErrorAction SilentlyContinue
     if (-not $proc) {
-      return [pscustomobject]@{ Stopped = $true; State = 'stopped'; Reason = 'Graceful exit confirmed' }
+      if ($acknowledged) { return [pscustomobject]@{ Stopped = $true; State = 'stopped'; Reason = 'Graceful exit confirmed' } }
+      return [pscustomobject]@{ Stopped = $false; State = 'unconfirmed_exit'; Reason = 'Process exited without successful drain acknowledgement; refusing automatic restart.' }
     }
     Start-Sleep -Milliseconds 500
   }
@@ -838,8 +858,8 @@ try {
     exit 6
   }
 
-  if ($eval.State -eq 'old_instance') {
-    Write-Log "FAILURE: $($eval.Reason). Refusing to report success or launch a duplicate."
+  if ($eval.State -in @('old_instance','wrong_instance')) {
+    Write-Log "FAILURE: $($eval.Reason). Refusing to report success, alter controller files, or launch a duplicate."
     exit 7
   }
 

@@ -61,9 +61,10 @@ async function main() {
   let httpServer;
   const shutdownCoordinator = createShutdownCoordinator({
     drainTimeoutMs: Number(process.env.MCP_DRAIN_TIMEOUT_MS) || 15000,
-    getActiveJobs: () => (httpServer?.board?.jobs instanceof Map ? httpServer.board.jobs.size : 0),
+    getActiveJobs: () => httpServer?.board?.countActiveWork() ?? 0,
     onSaveProgress: async ({ signal, activeJobs, inFlight }) => {
       audit.log({ event: "server_drain_start", signal, activeJobs, inFlight, instanceId });
+      httpServer?.board?.saveShutdownProgress();
     },
     onCloseServer: () =>
       new Promise((resolve, reject) => {
@@ -175,7 +176,7 @@ async function main() {
   }
 
   // A per-launch local stop marker keeps the helper independent of WMI and admin rights.
-  if (verifyMuse || trial) {
+  {
     const timer = setInterval(() => {
       if (!fs.existsSync(stopMarker)) return;
       try {
@@ -183,8 +184,7 @@ async function main() {
       } catch {
         // Ignore race if marker was already removed.
       }
-      clearInterval(timer);
-      shutdown("local-stop");
+      shutdown("local-stop").catch(err => console.error("Shutdown failed:", err.message));
     }, 500);
     timer.unref();
   }

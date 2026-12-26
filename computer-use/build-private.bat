@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
 
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
@@ -65,13 +65,13 @@ set "flags=/nologo /O2 /W3 /MT /utf-8 /EHsc /D_CRT_SECURE_NO_WARNINGS /guard:cf"
 set "linkopts=/link /guard:cf /manifest:embed /DYNAMICBASE /NXCOMPAT user32.lib gdi32.lib ole32.lib oleaut32.lib UIAutomationCore.lib windowscodecs.lib advapi32.lib"
 set "sources="%SCRIPT_DIR%\private-main.c" "%SCRIPT_DIR%\uia.cpp" "%src%\json.c" "%src%\ops.c" "%src%\rpc.c" "%src%\input.c" "%src%\win.c" "%src%\capture.c""
 
-call %CL_CMD% %flags% /DMCP_PING_TEST /Fe:"%STAGE_PING%" %sources% %linkopts% /manifestuac:"level='asInvoker' uiAccess='false'"
+call "%CL_CMD%" %flags% /DMCP_PING_TEST /Fe:"%STAGE_PING%" %sources% %linkopts% /manifestuac:"level='asInvoker' uiAccess='false'"
 if errorlevel 1 (
   echo [build-private] ERROR: ping-test.exe compilation failed. Existing binary untouched.
   exit /b 20
 )
 
-call %CL_CMD% %flags% /Fe:"%STAGE_EXE%" %sources% %linkopts% /manifestuac:"level='requireAdministrator' uiAccess='false'"
+call "%CL_CMD%" %flags% /Fe:"%STAGE_EXE%" %sources% %linkopts% /manifestuac:"level='requireAdministrator' uiAccess='false'"
 if errorlevel 1 (
   echo [build-private] ERROR: controller-admin.exe compilation failed. Existing binary untouched.
   exit /b 21

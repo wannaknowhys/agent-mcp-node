@@ -41,6 +41,7 @@ function checkCollaboration({ config, board }) {
     return { enabled: true, ready: false, status: "unavailable" };
   }
   const activeJobs = board.jobs instanceof Map ? board.jobs.size : 0;
+  if (board.startupRecovered !== true) return { enabled: true, ready: false, status: "recovering", activeJobs };
   return {
     enabled: true,
     ready: true,
@@ -58,21 +59,10 @@ function checkDesktop({ config, controllerManager, adminDesktopExpected = false 
     return { enabled: true, ready: false, status: "unavailable" };
   }
   try {
-    // AdminController.ensure() is synchronous and throws when disconnected.
-    // ControllerManager.ensure() may be async; check cached state without spawning.
+    // Readiness never calls ensure(): that can start or restart a desktop process.
     if (typeof controllerManager.isReady === "function") {
-      const ok = Boolean(controllerManager.isReady());
+      const ok = controllerManager.isReady() === true;
       return { enabled: true, ready: ok, status: ok ? "ok" : "disconnected" };
-    }
-    if (typeof controllerManager.ensure === "function") {
-      const res = controllerManager.ensure();
-      if (res && typeof res.then === "function") {
-        // Avoid triggering async side effects (like starting a process) inside a GET probe.
-        res.catch(() => {});
-        const ok = Boolean(controllerManager.info || controllerManager.connected);
-        return { enabled: true, ready: ok, status: ok ? "ok" : "disconnected" };
-      }
-      return { enabled: true, ready: Boolean(res), status: res ? "ok" : "disconnected" };
     }
     return { enabled: true, ready: false, status: "unavailable" };
   } catch {
@@ -83,7 +73,7 @@ function checkDesktop({ config, controllerManager, adminDesktopExpected = false 
 export function createReadinessReporter({
   instanceId = resolveInstanceId(),
   pid = process.pid,
-  startedAt = new Date().toISOString(),
+  startedAt = new Date(Date.now() - process.uptime()*1000).toISOString(),
   config,
   authStore,
   board,
@@ -92,11 +82,11 @@ export function createReadinessReporter({
   isDraining = () => false,
   inFlightCount = () => 0,
 } = {}) {
-  function snapshot() {
+  function snapshot(desktopProbe = undefined) {
     const draining = Boolean(isDraining());
     const oauth = checkOAuth({ config, authStore });
     const collaboration = checkCollaboration({ config, board });
-    const desktop = checkDesktop({ config, controllerManager, adminDesktopExpected });
+    const desktop = desktopProbe ?? checkDesktop({ config, controllerManager, adminDesktopExpected });
     const httpComponent = {
       enabled: true,
       ready: !draining,
@@ -158,5 +148,12 @@ export function createReadinessReporter({
     snapshot,
     healthResponse,
     readyResponse,
+    async probeReadyResponse() {
+      if (typeof controllerManager?.probeReady !== "function") return readyResponse();
+      let ok = false;
+      try { ok = await controllerManager.probeReady() === true; } catch {}
+      const snap = snapshot({ enabled: true, ready: ok, status: ok ? "ok" : "disconnected" });
+      return { statusCode: snap.ready ? 200 : 503, body: snap };
+    },
   };
 }

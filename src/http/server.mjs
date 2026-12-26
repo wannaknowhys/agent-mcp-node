@@ -7,7 +7,6 @@ import { WorktreeWriteGuard } from "../collab/lease-guard.mjs";
 import { sameMachinePeer } from "./trial.mjs";
 import path from "node:path";
 import { handleOAuthRequest } from "../auth/oauth.mjs";
-import { SERVER_NAME, SERVER_VERSION } from "../version.mjs";
 import { Workspace } from "../tools/workspace.mjs";
 import { TransferStore } from "../tools/transfer.mjs";
 import { ControllerManager } from "../tools/computer.mjs";
@@ -146,7 +145,7 @@ export function createHttpServer({
   const activeShutdown =
     shutdown ??
     createShutdownCoordinator({
-      getActiveJobs: () => (board?.jobs instanceof Map ? board.jobs.size : 0),
+      getActiveJobs: () => board?.countActiveWork() ?? 0,
     });
 
   const activeReadiness =
@@ -211,7 +210,7 @@ export function createHttpServer({
         return;
       }
       if (req.method === "GET" && url.pathname === "/readyz") {
-        const { statusCode, body } = activeReadiness.readyResponse();
+        const { statusCode, body } = await (activeReadiness.probeReadyResponse?.() ?? activeReadiness.readyResponse());
         sendJson(res, statusCode, body);
         return;
       }
@@ -244,71 +243,71 @@ export function createHttpServer({
           sendJson(res, 503, { error: "server_draining", message: "Server is draining for restart." });
           return;
         }
-        res.once("close", releaseMcp);
-        res.once("finish", releaseMcp);
-        const rawToken = extractBearerToken(req);
-        const verified = rawToken ? authStore.verifyBearer(rawToken) : null;
+        try {
+          const rawToken = extractBearerToken(req);
+          const verified = rawToken ? authStore.verifyBearer(rawToken) : null;
 
-        if (!verified) {
-          const origin = config.public_url;
-          const resourceMetadataUrl = `${origin}/.well-known/oauth-protected-resource`;
-          audit.log({
-            event: "mcp_auth_failed",
-            method: req.method,
-            path: url.pathname,
-            reason: rawToken ? "invalid_token" : "missing_token",
+          if (!verified) {
+            const origin = config.public_url;
+            const resourceMetadataUrl = `${origin}/.well-known/oauth-protected-resource`;
+            audit.log({
+              event: "mcp_auth_failed",
+              method: req.method,
+              path: url.pathname,
+              reason: rawToken ? "invalid_token" : "missing_token",
+            });
+            sendJson(
+              res,
+              401,
+              {
+                error: "unauthorized",
+                error_description: "Google owner OAuth access token required.",
+              },
+              {
+                "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}"`,
+              },
+            );
+            return;
+          }
+
+          const userAgent =
+            typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "";
+
+          // Attach AuthInfo so McpServer tool handlers receive verified auth context.
+          // User-Agent is used only for response-format compatibility and is not audited.
+          req.auth = {
+            token: verified.token,
+            clientId: verified.clientId,
+            scopes: verified.scopes,
+            extra: {
+              mode: verified.mode,
+              userAgent,
+            },
+          };
+
+          const { createMcpServer, NodeStreamableHTTPServerTransport } = await import("../mcp/server.mjs");
+          const mcpServer = createMcpServer({
+            config,
+            audit,
+            authContext: { ...verified, userAgent, board },
+            transferStore,
+            controllerManager: activeController,
+            board,
           });
-          sendJson(
-            res,
-            401,
-            {
-              error: "unauthorized",
-              error_description: "Google owner OAuth access token required.",
-            },
-            {
-              "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}"`,
-            },
-          );
+          const transport = new NodeStreamableHTTPServerTransport({
+            sessionIdGenerator: undefined,
+            enableJsonResponse: config.json_response,
+          });
+
+          res.on("close", () => {
+            transport.close().catch(() => {});
+            mcpServer.close().catch(() => {});
+          });
+
+          await mcpServer.connect(transport);
+          await transport.handleRequest(req, res);
           return;
-        }
-
-        const userAgent =
-          typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "";
-
-        // Attach AuthInfo so McpServer tool handlers receive verified auth context.
-        // User-Agent is used only for response-format compatibility and is not audited.
-        req.auth = {
-          token: verified.token,
-          clientId: verified.clientId,
-          scopes: verified.scopes,
-          extra: {
-            mode: verified.mode,
-            userAgent,
-          },
-        };
-
-        const { createMcpServer, NodeStreamableHTTPServerTransport } = await import("../mcp/server.mjs");
-        const mcpServer = createMcpServer({
-          config,
-          audit,
-          authContext: { ...verified, userAgent, board },
-          transferStore,
-          controllerManager: activeController,
-          board,
-        });
-        const transport = new NodeStreamableHTTPServerTransport({
-          sessionIdGenerator: undefined,
-          enableJsonResponse: config.json_response,
-        });
-
-        res.on("close", () => {
-          transport.close().catch(() => {});
-          mcpServer.close().catch(() => {});
-        });
-
-        await mcpServer.connect(transport);
-        await transport.handleRequest(req, res);
-        return;
+        } finally { releaseMcp(); }
       }
 
       sendJson(res, 404, { error: "not_found", message: `Unknown route: ${url.pathname}` });

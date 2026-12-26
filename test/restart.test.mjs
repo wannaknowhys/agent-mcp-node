@@ -248,23 +248,16 @@ test("build-private.bat stages, verifies, backs up, preserves old binary on fail
   fs.writeFileSync(path.join(outDir, "controller-admin.exe.sha256"), `${oldHash}\n`, "ascii");
 
   // Fake cl.exe driven by FAKE_CL_MODE
-  fs.writeFileSync(
-    fakeCl,
-    [
-      "@echo off",
-      "setlocal EnableDelayedExpansion",
-      'set "OUT="',
-      "for %%A in (%*) do (",
-      '  set "ARG=%%~A"',
-      '  if /I "!ARG:~0,4!"=="/Fe:" set "OUT=!ARG:~4!"',
-      ")",
-      'if "%FAKE_CL_MODE%"=="fail" exit /b 9',
-      'if "%FAKE_CL_MODE%"=="badpe" (node -e "require(\'fs\').writeFileSync(process.argv[1], Buffer.from(\'NOT-A-PE\'))" "%OUT%" & exit /b 0)',
-      'node -e "require(\'fs\').writeFileSync(process.argv[1], Buffer.from(\'MZNEW-CONTROLLER-BINARY\'))" "%OUT%"',
-      "exit /b 0",
-    ].join("\r\n"),
-    "ascii",
-  );
+  // Use Node to parse compiler arguments. cmd FOR / delayed expansion breaks
+  // paths containing ! and treats quoted /Fe values inconsistently.
+  fs.writeFileSync(path.join(tmp, "fake-cl.cjs"), `
+    const fs = require("node:fs");
+    const out = process.argv.slice(2).find(x => x.toLowerCase().startsWith("/fe:"))?.slice(4);
+    if (!out) process.exit(8);
+    if (process.env.FAKE_CL_MODE === "fail") process.exit(9);
+    fs.writeFileSync(out, process.env.FAKE_CL_MODE === "badpe" ? "NOT-A-PE" : "MZNEW-CONTROLLER-BINARY");
+  `);
+  fs.writeFileSync(fakeCl, '@echo off\r\nsetlocal DisableDelayedExpansion\r\nnode "%~dp0fake-cl.cjs" %*\r\nexit /b %errorlevel%\r\n', "ascii");
 
   const runBuild = (args = [], extraEnv = {}) => {
     const env = {

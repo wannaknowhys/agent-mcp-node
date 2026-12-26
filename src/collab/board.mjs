@@ -138,6 +138,31 @@ export class Board {
     }
   }
 
+  // Drain must include direct/background operations whose HTTP response already
+  // ended, in addition to delegated jobs. Verify persisted process trees.
+  countActiveWork() {
+    if (this.closed) return 0;
+    this._inflightInspector ??= createOsProcessInspector();
+    let snapshot;
+    const inspector = { snapshot: () => snapshot ??= this._inflightInspector.snapshot() };
+    let count = this.jobs.size;
+    for (const {task} of this.db.prepare("SELECT DISTINCT task FROM inflight_operations WHERE state='active'").all()) {
+      try { count += verifyInflightOperationsStopped(this.inflightStore, inspector, task).active.length; }
+      catch { count += 1; } // Unknown operation state must block shutdown.
+    }
+    return count;
+  }
+
+  saveShutdownProgress() {
+    const store = this.integration?.checkpoints;
+    if (!store) return;
+    for (const {body} of this.db.prepare("SELECT body FROM tasks WHERE json_extract(body,'$.state') IN ('claimed','running')").all()) {
+      const task = JSON.parse(body);
+      store.save({ who: "system", allowSystem: true, source: "system", trigger: "manual", task,
+        progress: { phase: task.state, summary: "Server drain requested; worktree snapshot before shutdown." } });
+    }
+  }
+
   get(id) {
     const row = this.db.prepare("SELECT body FROM tasks WHERE id=?").get(id);
     if (!row) throw Error("Task not found");
@@ -346,6 +371,7 @@ export class Board {
     requireActive(t,this.clock());
     if (route==="mcp") return this.save(t,who,"direct",{state:"claimed",route,model:null,effort:null},reason);
     if (!prompt?.trim()) throw Error("Explicit Codex assignment required");
+    this.assertNoInflight(t,"delegate");
     if (this.jobs.size>=3) throw Error("Three Codex jobs already active");
     const controller=new AbortController();
     const next=this.save(t,who,"delegate",{state:"running",route,model,effort,result:null},reason);

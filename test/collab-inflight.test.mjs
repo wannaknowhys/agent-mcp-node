@@ -14,6 +14,8 @@ import { WorktreeWriteGuard, createSecureStopVerifier } from "../src/collab/leas
 import { Workspace } from "../src/tools/workspace.mjs";
 import { TransferStore } from "../src/tools/transfer.mjs";
 import { ShellRunner } from "../src/tools/shell.mjs";
+import { attachIntegration } from "../src/collab/integration.mjs";
+import { createShutdownCoordinator } from "../src/shutdown.mjs";
 
 const a = actor("a"), b = actor("b");
 const authA = { mode: "oauth", clientId: "a" };
@@ -349,4 +351,31 @@ test("detached grandchild keeps record active until verified stopped", async (t)
   ctx.board._inflightInspector = inspector;
   ctx.board.assertNoInflight(ctx.task, "handoff");
   assert.equal(ctx.board.inflightStore.listActive(ctx.task.id).length, 0);
+});
+
+test("drain saves a checkpoint and refuses shutdown while a background task operation is active", async t => {
+  const ctx = setup(t);
+  const integration = attachIntegration(ctx.board);
+  const operation = ctx.board.inflightStore.begin({
+    taskId: ctx.task.id, generation: ctx.task.lease.generation, owner: ctx.task.owner, kind: "shell",
+    pid: 434343, processStartTime: "start"
+  });
+  let processes = [{pid:434343,ppid:1,startTime:"start",name:"pwsh.exe"}];
+  ctx.board._inflightInspector = {snapshot:()=>({verifiable:true,processes})};
+  let closed = false;
+  const shutdown = createShutdownCoordinator({
+    drainTimeoutMs: 20, getActiveJobs:()=>ctx.board.countActiveWork(),
+    onSaveProgress:()=>ctx.board.saveShutdownProgress(), onCloseServer:()=>{closed=true;}
+  });
+  const blocked = await shutdown.shutdown("test");
+  assert.equal(blocked.state,"blocked");
+  assert.equal(blocked.activeJobs,1);
+  assert.equal(closed,false);
+  assert.equal(ctx.board.get(ctx.task.id).state,"claimed");
+  assert.match(integration.checkpoints.latestValid(ctx.task.id).checkpoint.payload.progress.summary,/Server drain requested/);
+  processes = [];
+  const stopped = await shutdown.shutdown("test");
+  assert.equal(stopped.ok,true);
+  assert.equal(closed,true);
+  assert.equal(ctx.board.inflightStore.get(operation.id).state,"finished");
 });

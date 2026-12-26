@@ -112,23 +112,16 @@ test("build-private.bat stages, verifies, backs up, preserves old binary on fail
   fs.writeFileSync(path.join(outDir, "controller-admin.exe"), oldBytes);
   fs.writeFileSync(path.join(outDir, "controller-admin.exe.sha256"), `${oldHash}\n`, "ascii");
 
-  fs.writeFileSync(
-    fakeCl,
-    [
-      "@echo off",
-      "setlocal EnableDelayedExpansion",
-      'set "OUT="',
-      "for %%A in (%*) do (",
-      '  set "ARG=%%~A"',
-      '  if /I "!ARG:~0,4!"=="/Fe:" set "OUT=!ARG:~4!"',
-      ")",
-      'if "%FAKE_CL_MODE%"=="fail" exit /b 9',
-      'if "%FAKE_CL_MODE%"=="badpe" (node -e "require(\'fs\').writeFileSync(process.argv[1], Buffer.from(\'NOT-A-PE\'))" "%OUT%" & exit /b 0)',
-      'node -e "require(\'fs\').writeFileSync(process.argv[1], Buffer.from(\'MZNEW-CONTROLLER-BINARY\'))" "%OUT%"',
-      "exit /b 0",
-    ].join("\r\n"),
-    "ascii",
-  );
+  // Use Node to parse compiler arguments. cmd FOR / delayed expansion breaks
+  // paths containing ! and treats quoted /Fe values inconsistently.
+  fs.writeFileSync(path.join(tmp, "fake-cl.cjs"), `
+    const fs = require("node:fs");
+    const out = process.argv.slice(2).find(x => x.toLowerCase().startsWith("/fe:"))?.slice(4);
+    if (!out) process.exit(8);
+    if (process.env.FAKE_CL_MODE === "fail") process.exit(9);
+    fs.writeFileSync(out, process.env.FAKE_CL_MODE === "badpe" ? "NOT-A-PE" : "MZNEW-CONTROLLER-BINARY");
+  `);
+  fs.writeFileSync(fakeCl, '@echo off\r\nsetlocal DisableDelayedExpansion\r\nnode "%~dp0fake-cl.cjs" %*\r\nexit /b %errorlevel%\r\n', "ascii");
 
   const runBuild = (args = [], extraEnv = {}) => {
     const env = {
@@ -173,4 +166,28 @@ test("build-private.bat stages, verifies, backs up, preserves old binary on fail
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("readiness never starts desktop controller and waits for collaboration recovery", async () => {
+  let calls=0;
+  const board={closed:false,startupRecovered:false,jobs:new Map()};
+  const controllerManager={ensure:async()=>{calls++;},probeReady:async()=>true};
+  const reporter=createReadinessReporter({config:{public_url:"https://mcp.example.test",collaboration:true},
+    authStore:{issuer:"https://mcp.example.test"},board,controllerManager});
+  const starting=await reporter.probeReadyResponse();
+  assert.equal(starting.statusCode,503);
+  assert.equal(starting.body.components.collaboration.status,"recovering");
+  board.startupRecovered=true;
+  assert.equal((await reporter.probeReadyResponse()).statusCode,200);
+  assert.equal(calls,0);
+});
+test("shutdown refuses to close if progress cannot be saved", async () => {
+  let closed=false;
+  const coordinator=createShutdownCoordinator({
+    drainTimeoutMs:10,onSaveProgress:()=>{throw Error("disk full");},onCloseServer:()=>{closed=true;},logger:{error(){}}
+  });
+  const blocked=await coordinator.shutdown("test");
+  assert.equal(blocked.state,"blocked");
+  assert.equal(blocked.progressSaved,false);
+  assert.equal(closed,false);
 });

@@ -142,16 +142,18 @@ try {
   }
   $eReady = Evaluate-Readiness -Probe $pReady -OldInstanceId $oldId
   Assert-True ($eReady.State -eq 'ready' -and $eReady.Ready) 'New fully ready instance must report ready'
+  $pMissing = [pscustomobject]@{ Reachable = $true; StatusCode = 200; Body = [pscustomobject]@{ status='ok';ready=$true;instance=[pscustomobject]@{id=$newId};components=[pscustomobject]@{} } }
+  Assert-True (-not (Evaluate-Readiness -Probe $pMissing).Ready) 'Missing readiness components must not report ready'
   Write-Host 'PASS: readiness evaluation'
 
   # 5. Graceful stop blocked status reporting
   $fakeNode = [pscustomobject]@{ ProcessId = $PID; InstanceId = $newId }
   $statusPath = Join-Path $tmp ("muse-stop-" + $newId + ".status.json")
   $job = Start-Job -ScriptBlock {
-    param($p)
+    param($p,$id,$targetPid)
     Start-Sleep -Milliseconds 300
-    Set-Content -LiteralPath $p -Value '{"state":"blocked","reason":"active_job_in_progress"}' -Encoding UTF8
-  } -ArgumentList $statusPath
+    Set-Content -LiteralPath $p -Value (@{state='blocked';reason='active_job_in_progress';instanceId=$id;pid=$targetPid} | ConvertTo-Json -Compress) -Encoding UTF8
+  } -ArgumentList $statusPath,$newId,$PID
   try {
     $stopRes = Stop-NodeGracefully -TargetNode $fakeNode -MarkerDir $tmp -TimeoutSeconds 5
     Assert-True (-not $stopRes.Stopped) 'Blocked graceful stop must return Stopped=false'
