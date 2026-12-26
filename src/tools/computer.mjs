@@ -21,6 +21,16 @@ const GEMINI_SCREENSHOT_MAX_WIDTH = 1280;
 const GEMINI_SCREENSHOT_JPEG_QUALITY = 70;
 const GEMINI_SCREENSHOT_CONVERSION_TIMEOUT_MS = 30_000;
 
+const UIA_DEFAULT_MAX_DEPTH = 6;
+const UIA_MAX_DEPTH = 12;
+const UIA_DEFAULT_MAX_NODES = 500;
+const UIA_MAX_NODES = 2000;
+const UIA_DEFAULT_MAX_RESULTS = 20;
+const UIA_MAX_RESULTS = 100;
+const UIA_MAX_TEXT_CHARS = 500;
+const UIA_TEXT_FIELDS = new Set(["name", "value", "automationId", "className"]);
+const UIA_UNKNOWN_METHOD_RE = /\b(unknown method|method not found|unsupported method|not implemented)\b|-32601/i;
+
 export const COMPUTER_OPS = Object.freeze([
   "ping",
   "screen-info",
@@ -45,9 +55,21 @@ export const COMPUTER_OPS = Object.freeze([
   "window-maximize",
   "window-restore",
   "window-close",
+  "uia-tree",
+  "uia-find",
+  "uia-invoke",
+  "uia-set-value",
+  "uia-focus",
 ]);
 
 const OPS_SET = new Set(COMPUTER_OPS);
+const UIA_OPS_SET = new Set([
+  "uia-tree",
+  "uia-find",
+  "uia-invoke",
+  "uia-set-value",
+  "uia-focus",
+]);
 
 export class ControllerError extends ToolError {
   constructor(message) {
@@ -267,6 +289,244 @@ function needBool(params, key) {
     throw new ToolError(`computer param '${key}' must be a boolean`);
   }
   return val;
+}
+
+function optStr(params, key, label = key) {
+  if (params[key] === undefined || params[key] === null) return undefined;
+  if (typeof params[key] !== "string") {
+    throw new ToolError(`computer param '${label}' must be a string`);
+  }
+  return params[key];
+}
+
+function optBoundedInt(params, key, { defaultValue, min = 1, max }) {
+  if (params[key] === undefined || params[key] === null) return defaultValue;
+  const val = params[key];
+  if (typeof val !== "number" || !Number.isInteger(val)) {
+    throw new ToolError(`computer param '${key}' must be an integer`);
+  }
+  if (val < min || val > max) {
+    throw new ToolError(`computer param '${key}' must be between ${min} and ${max}`);
+  }
+  return val;
+}
+
+function validateUiaSelector(selector) {
+  if (!selector || typeof selector !== "object" || Array.isArray(selector)) {
+    throw new ToolError("computer param 'selector' must be an object");
+  }
+  const out = {};
+  const name = optStr(selector, "name", "selector.name");
+  const automationId = optStr(selector, "automationId", "selector.automationId");
+  const controlType = optStr(selector, "controlType", "selector.controlType");
+  const windowTitle = optStr(selector, "windowTitle", "selector.windowTitle");
+
+  let hwnd;
+  if (selector.hwnd !== undefined && selector.hwnd !== null) {
+    if (typeof selector.hwnd !== "number" || !Number.isInteger(selector.hwnd)) {
+      throw new ToolError("computer param 'selector.hwnd' must be an integer");
+    }
+    hwnd = selector.hwnd;
+  }
+
+  const hasName = typeof name === "string" && name.trim().length > 0;
+  const hasAutomationId = typeof automationId === "string" && automationId.trim().length > 0;
+  if (!hasName && !hasAutomationId) {
+    throw new ToolError(
+      "computer param 'selector' requires at least one non-empty 'name' or 'automationId'",
+    );
+  }
+
+  if (hasName) out.name = name;
+  if (hasAutomationId) out.automationId = automationId;
+  if (controlType !== undefined) out.controlType = controlType;
+  if (hwnd !== undefined) out.hwnd = hwnd;
+  if (windowTitle !== undefined) out.windowTitle = windowTitle;
+  return out;
+}
+
+function prepareUiaOp(op, params) {
+  switch (op) {
+    case "uia-tree": {
+      const rpcParams = {};
+      if (params.hwnd !== undefined && params.hwnd !== null) {
+        rpcParams.hwnd = needInt(params, "hwnd");
+      }
+      const windowTitle = optStr(params, "windowTitle");
+      if (windowTitle !== undefined) rpcParams.windowTitle = windowTitle;
+      rpcParams.maxDepth = optBoundedInt(params, "maxDepth", {
+        defaultValue: UIA_DEFAULT_MAX_DEPTH,
+        min: 1,
+        max: UIA_MAX_DEPTH,
+      });
+      rpcParams.maxNodes = optBoundedInt(params, "maxNodes", {
+        defaultValue: UIA_DEFAULT_MAX_NODES,
+        min: 1,
+        max: UIA_MAX_NODES,
+      });
+      return {
+        rpcParams,
+        limits: { maxDepth: rpcParams.maxDepth, maxNodes: rpcParams.maxNodes },
+      };
+    }
+    case "uia-find": {
+      const selector = validateUiaSelector(params.selector);
+      const maxResults = optBoundedInt(params, "maxResults", {
+        defaultValue: UIA_DEFAULT_MAX_RESULTS,
+        min: 1,
+        max: UIA_MAX_RESULTS,
+      });
+      return {
+        rpcParams: { selector, maxResults },
+        limits: { maxResults },
+      };
+    }
+    case "uia-invoke":
+    case "uia-focus": {
+      const selector = validateUiaSelector(params.selector);
+      return { rpcParams: { selector }, limits: {} };
+    }
+    case "uia-set-value": {
+      const selector = validateUiaSelector(params.selector);
+      const value = needText(params, "value");
+      return { rpcParams: { selector, value }, limits: {} };
+    }
+    default:
+      throw new ToolError(`unknown op: '${op}'`);
+  }
+}
+
+function isPasswordElement(el) {
+  if (!el || typeof el !== "object") return false;
+  if (el.isPassword === true || el.IsPassword === true || el.password === true) {
+    return true;
+  }
+  return false;
+}
+
+function truncateUiaText(value, state) {
+  if (typeof value !== "string") return value;
+  if (value.length <= UIA_MAX_TEXT_CHARS) return value;
+  if (state) state.truncated = true;
+  return value.slice(0, UIA_MAX_TEXT_CHARS);
+}
+
+function sanitizeUiaElement(el, { includeChildren = true, maxDepth = UIA_MAX_DEPTH, maxNodes = UIA_MAX_NODES } = {}, state = { count: 0, truncated: false }, depth = 0) {
+  if (!el || typeof el !== "object" || Array.isArray(el)) return el;
+  state.count += 1;
+  const password = isPasswordElement(el);
+  const out = {};
+  for (const [key, val] of Object.entries(el)) {
+    if (key === "children") continue;
+    if (password && (key === "value" || key === "Value" || key === "text" || key === "Text")) {
+      continue;
+    }
+    if (UIA_TEXT_FIELDS.has(key) && typeof val === "string") {
+      out[key] = truncateUiaText(val, state);
+    } else {
+      out[key] = val;
+    }
+  }
+
+  if (includeChildren && Array.isArray(el.children)) {
+    if (depth >= maxDepth) {
+      if (el.children.length > 0) state.truncated = true;
+    } else {
+      const children = [];
+      for (const child of el.children) {
+        if (state.count >= maxNodes) {
+          state.truncated = true;
+          break;
+        }
+        children.push(
+          sanitizeUiaElement(child, { includeChildren: true, maxDepth, maxNodes }, state, depth + 1),
+        );
+      }
+      out.children = children;
+    }
+  }
+  return out;
+}
+
+function sanitizeUiaResult(op, result, limits = {}) {
+  if (!result || typeof result !== "object") return result;
+
+  switch (op) {
+    case "uia-tree": {
+      const state = { count: 0, truncated: Boolean(result.truncated) };
+      const root =
+        result.root && typeof result.root === "object"
+          ? sanitizeUiaElement(
+              result.root,
+              {
+                includeChildren: true,
+                maxDepth: limits.maxDepth ?? UIA_MAX_DEPTH,
+                maxNodes: limits.maxNodes ?? UIA_MAX_NODES,
+              },
+              state,
+              0,
+            )
+          : result.root;
+      return {
+        ...result,
+        root,
+        nodeCount: state.count,
+        truncated: state.truncated,
+      };
+    }
+    case "uia-find": {
+      const maxResults = limits.maxResults ?? UIA_MAX_RESULTS;
+      const rawMatches = Array.isArray(result.matches) ? result.matches : [];
+      const matches = rawMatches.slice(0, maxResults).map((el) =>
+        sanitizeUiaElement(el, { includeChildren: true, maxDepth: UIA_MAX_DEPTH, maxNodes: UIA_MAX_NODES }, { count: 0, truncated: false }, 0),
+      );
+      return {
+        ...result,
+        matches,
+      };
+    }
+    case "uia-invoke":
+    case "uia-focus": {
+      const element = result.element
+        ? sanitizeUiaElement(result.element, { includeChildren: false }, { count: 0, truncated: false }, 0)
+        : result.element;
+      return { ...result, element };
+    }
+    case "uia-set-value": {
+      const password = isPasswordElement(result.element) || result.isPassword === true || result.IsPassword === true;
+      const element = result.element
+        ? sanitizeUiaElement(result.element, { includeChildren: false }, { count: 0, truncated: false }, 0)
+        : result.element;
+      const out = { ...result, element };
+      if (password) {
+        out.verified = false;
+        delete out.value;
+        delete out.Value;
+        delete out.echo;
+      } else if (typeof out.value === "string") {
+        out.value = truncateUiaText(out.value, null);
+      }
+      return out;
+    }
+    default:
+      return result;
+  }
+}
+
+async function callUiaRpc(manager, op, prepared) {
+  let raw;
+  try {
+    raw = await manager.rpc(op, prepared.rpcParams);
+  } catch (err) {
+    const message = err?.message ?? String(err);
+    if (UIA_UNKNOWN_METHOD_RE.test(message)) {
+      throw new ControllerError(
+        `computer controller does not support '${op}'; upgrade the desktop controller binary to a version with UI Automation support (controller returned: ${message})`,
+      );
+    }
+    throw err;
+  }
+  return sanitizeUiaResult(op, raw, prepared.limits);
 }
 
 
@@ -626,6 +886,12 @@ async function doOp(manager, op, params, context = {}) {
     case "window-close":
       await manager.rpc("window_close", { hwnd: needInt(params, "hwnd") });
       return {};
+    case "uia-tree":
+    case "uia-find":
+    case "uia-invoke":
+    case "uia-set-value":
+    case "uia-focus":
+      return callUiaRpc(manager, op, prepareUiaOp(op, params));
     default:
       throw new ToolError(`unknown op: '${op}'`);
   }
@@ -642,6 +908,7 @@ export async function runComputerOp(manager, { op, params = null }, context = {}
   if (typeof safeParams !== "object" || Array.isArray(safeParams)) {
     throw new ToolError("computer params must be an object");
   }
+  const preparedUia = UIA_OPS_SET.has(op) ? prepareUiaOp(op, safeParams) : null;
   if (!manager) {
     throw new ToolError(
       "computer controller is not configured; set computer_controller in config/server.json or pass --computer-controller",
@@ -649,7 +916,9 @@ export async function runComputerOp(manager, { op, params = null }, context = {}
   }
 
   const info = await manager.ensure();
-  const result = await doOp(manager, op, safeParams, context);
+  const result = preparedUia
+    ? await callUiaRpc(manager, op, preparedUia)
+    : await doOp(manager, op, safeParams, context);
   if (op === "screenshot") {
     return result;
   }

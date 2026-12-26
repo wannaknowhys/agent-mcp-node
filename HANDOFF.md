@@ -1,5 +1,30 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-26 | UI Automation 子任务B（Node/MCP层，任务 98714d49）
+
+- **范围与基线**：
+  - 仅改动 `fileScope` 内文件：`src/tools/computer.mjs`、`src/tools/index.mjs`、`test/computer-uia.test.mjs`、`HANDOFF.md`。未改动 `computer-use/` 下任何文件；未合并、推送、部署或重启在线服务。
+  - 在独立 Worktree 分支 `collab/98714d49-1c05-40f6-9b1d-7915933bfeb6`（基线 `5ea8a77`）上通过直接 MCP 完成实现、测试与提交。
+- **接口与契约（仅 Node/MCP 层）**：
+  - `src/tools/computer.mjs` 的 `COMPUTER_OPS` 新增五个 op：`uia-tree`、`uia-find`、`uia-invoke`、`uia-set-value`、`uia-focus`，JSON-RPC method 与 op 同名。
+  - 在调用 `manager.ensure()` / `manager.rpc()` 之前先执行参数校验（非法 op、缺 `selector`、`name`/`automationId` 均为空、类型错误、超上限均直接报明确校验错误，不接触控制器）：
+    - `uia-tree`：`{hwnd?, windowTitle?, maxDepth?(默认6,1..12), maxNodes?(默认500,1..2000)}` → `{root, nodeCount, truncated}`
+    - `uia-find`：`{selector, maxResults?(默认20,1..100)}` → `{matches}`
+    - `uia-invoke`：`{selector}` → `{ok: true, method, element}`（`ElementSummary`，去掉 `children`）
+    - `uia-set-value`：`{selector, value}`（`value` 字符串上限 10000 字符）→ `{ok: true, verified, element}`
+    - `uia-focus`：`{selector}` → `{ok: true, element}`
+    - `Selector`：`{name?, automationId?, controlType?, hwnd?, windowTitle?}`，要求至少一个非空 `name` 或 `automationId`。
+  - 结果防御性裁剪：`uia-tree` 按 `maxDepth`/`maxNodes` 裁剪并重算 `nodeCount` 与 `truncated`；`uia-find` 按 `maxResults` 截断 `matches`；`name`/`value`/`automationId`/`className` 文本截断至 500 字符；`uia-invoke`/`uia-set-value`/`uia-focus` 剥离 `children`。
+  - 密码字段保护：`isPassword`/`IsPassword`/`password` 为 `true` 时剥离 `value`/`Value`/`text`/`Text`，`uia-set-value` 强制 `verified=false` 且不回显值或 `echo`。
+  - 旧控制器兼容：识别 `unknown method` / `method not found` / `unsupported method` / `not implemented` / `-32601` 错误并转成提示升级桌面控制器的可读 `ControllerError`；其余控制器错误（如未找到/多匹配/无可用 pattern/窗口不存在）原样透传。
+  - `src/tools/index.mjs` 更新 `computer` 工具描述，写清五个 `uia-*` op 用途与 `selector` 规则，并引导优先使用 UIA 找控件、`screenshot` 作为兜底。
+- **测试证据**：
+  - 在 Worktree 内离线安装依赖（`npm ci --offline --no-audit --no-fund`）后运行 `npm test`：**共 111 项，108 通过、0 失败、3 跳过**（3 项跳过为 `test/admin-controller.test.mjs` 既有 native ping-only 控制器构建用例）。
+  - 新增 `test/computer-uia.test.mjs`（7 项全部通过）：覆盖 op 枚举、校验拒绝且不接触控制器、五 op 参数默认透传与返回、超大树/长文本/`matches` 裁剪、密码字段剥离与 `verified=false`、旧控制器 `unknown method` 升级提示、以及其他错误透传与 `index.mjs` 工具描述验证。
+- **提交与依赖说明**：
+  - 本子任务提交号见本分支最新提交（`git log -1 --oneline`）。
+  - 端到端实测需等待并行子任务 A（`cafe9987-57c8-458a-89d1-3c8ffeff49fb`）实现原生控制器并由集成者合并双方分支。
+
 ## 2026-12-25 | 部署协作新版并关闭危险命令确认
 
 - 用户决定关闭危险命令二次确认（电脑上没有重要资料、没时间审核）：`config/server.json`（gitignored 本地配置）设置 `dangerous_confirm: false`、`dangerous_confirm_popup: false`，确认代码保留，改回 true 即可恢复。
