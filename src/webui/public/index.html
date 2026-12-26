@@ -115,6 +115,7 @@
             />
             <select id="state-filter" aria-label="按状态筛选">
               <option value="">全部状态</option>
+              <option value="active">active（进行中）</option>
               <option value="open">open（待认领）</option>
               <option value="claimed">claimed（已认领）</option>
               <option value="running">running（运行中）</option>
@@ -152,6 +153,13 @@
         </section>
 
         <section id="board-columns" class="board-grid" aria-label="任务看板列"></section>
+        <nav id="board-pagination" class="pagination-bar hidden" aria-label="看板分页">
+          <span id="pagination-info" class="meta-text" aria-live="polite"></span>
+          <div class="pagination-actions">
+            <button id="page-prev" class="btn btn-ghost" type="button">上一页</button>
+            <button id="page-next" class="btn btn-ghost" type="button">下一页</button>
+          </div>
+        </nav>
       </section>
 
       <section id="overview-view" class="overview-view hidden" role="tabpanel" aria-labelledby="tab-overview">
