@@ -1,5 +1,13 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25 | UI Automation 集成合并（原生层子任务A + Node 层子任务B）
+
+- **合并结果**：两子任务已 cherry-pick 到 `feature/google-owner-oauth` 线性历史：原生层 `b729f42`→`4ec2eda`，Node 层 `0a3888e`→`f67339d`（base 均为 `5ea8a77`，文件零重叠、无冲突）。**尚未部署/重启在线服务、尚未 push**（remote `wannaknowhys/agent-mcp-node` 对 `swaggyp7` 403，待协作者权限）；新控制器 exe 需随服务重启才生效，端到端实测（经 MCP 调五 op）待重启后做。
+- **原生层（子任务A，任务 cafe9987）**：新增 `computer-use/uia.cpp`（742 行，C++ COM）+ `uia.h`，`private-main.c` 帧循环拦截 `uia-` 前缀转 `uia_handle_frame`（`MCP_PING_TEST` 仍只允许 ping），`build-private.bat` 加入 uia.cpp 并链接 `UIAutomationCore.lib`/`oleaut32.lib`、加 `/EHsc`；`upstream-v0.1.0/` 未改（构建哈希校验通过）。Codex 委派 3 秒 failed 后由 Muse 直接 MCP 实现。
+- **五 op 共享契约**（Node 与原生同名 JSON-RPC method）：`uia-tree {hwnd?, windowTitle?, maxDepth 默认6, maxNodes 默认500}`→`{root, nodeCount, truncated}`；`uia-find {selector, maxResults 默认20}`→`{matches}`；`uia-invoke {selector}`→`{ok, method: invoke|toggle|select|expand-collapse, element}`；`uia-set-value {selector, value}`→`{ok, verified, element}`（密码框 verified=false 不回显）；`uia-focus {selector}`→`{ok, element}`。Selector `{name?, automationId?, controlType?, hwnd?, windowTitle?}` 至少 name/automationId 其一，name 精确不分大小写，多匹配报错不猜。Element 字段 name/controlType/automationId/className/rect/enabled/offscreen/focused/patterns/runtimeId/children?，文本截断 500 字符。
+- **边界差异（已定案）**：`maxDepth` 以 Node 校验 **1..12** 为准（原生允许 0..12，0 经 MCP 不可达，无影响）；maxNodes 1..2000、maxResults 1..100 两层一致。
+- **证据**：原生构建 `build-private.bat` exit=0；冒烟 uia-tree 读 Calculator 控件树、uia-find 按 automationId=num1Button 找到 One、uia-invoke 点 1/2 显示 12、多匹配/坏 hwnd 正确报错、自建测试窗 set-value verified=true 与 focus 成功；Node 层 mock 测试 `test/computer-uia.test.mjs` 7/7。合并后全量构建与 `npm test` 结果见集成提交记录。
+
 ## 2026-12-26 | UI Automation 子任务B（Node/MCP层，任务 98714d49）
 
 - **范围与基线**：
