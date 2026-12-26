@@ -1,5 +1,6 @@
 // Entrypoint for agent-mcp-node.
 
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.mjs";
@@ -11,12 +12,34 @@ import { SERVER_NAME, SERVER_VERSION } from "./mcp/server.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultRootDir = path.resolve(__dirname, "..");
 
+function ensureNodeVersion() {
+  const major = Number.parseInt(process.versions.node.split(".")[0], 10);
+  if (!Number.isInteger(major) || major < 22) {
+    throw new Error(`Node.js >= 22 is required (found v${process.versions.node}).`);
+  }
+}
+
+function isolateProcessTempDir(dataDir) {
+  const tempDir = path.join(dataDir, "temp");
+  fs.mkdirSync(tempDir, { recursive: true });
+  process.env.TEMP = tempDir;
+  process.env.TMP = tempDir;
+  if (process.platform !== "win32") {
+    process.env.TMPDIR = tempDir;
+  }
+  return tempDir;
+}
+
 async function main() {
+  ensureNodeVersion();
+
   const config = loadConfig({
     rootDir: defaultRootDir,
     argv: process.argv.slice(2),
     env: process.env,
   });
+
+  isolateProcessTempDir(config.dataDir);
 
   // Fail-closed: AuthStore throws if no static bearer hash or OAuth config is usable.
   const authStore = new AuthStore({

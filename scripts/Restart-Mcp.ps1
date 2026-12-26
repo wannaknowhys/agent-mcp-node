@@ -4,8 +4,9 @@
 
 .DESCRIPTION
   Runs outside the MCP server process tree (-Detach), stops only this repo's
-  Node.js server and bundled desktop controller, relaunches via an optional
-  Scheduled Task or run.ps1, and polls /healthz until ready.
+  Node.js server and bundled desktop controller, relaunches node.exe directly
+  (no persistent PowerShell/cmd wrapper) or via an optional Scheduled Task,
+  and polls /healthz until ready.
   Uses a lock file (data/restart.lock) and writes timestamped logs under
   data/logs/restart-<timestamp>.log.
 #>
@@ -68,8 +69,7 @@ function Write-Log([string]$Message) {
   Write-Output $line
 }
 
-function Resolve-HealthUrl {
-  if ($HealthUrl) { return $HealthUrl }
+function Resolve-ServerEndpoint {
   $cfgPath = Join-Path $InstallDir "config\server.json"
   $hostAddr = "127.0.0.1"
   $port = 8765
@@ -84,7 +84,12 @@ function Resolve-HealthUrl {
       Write-Log "Warning: failed to parse config/server.json ($($_.Exception.Message)); using default 127.0.0.1:8765"
     }
   }
-  return "http://${hostAddr}:${port}/healthz"
+  $url = if ($HealthUrl) { $HealthUrl } else { "http://${hostAddr}:${port}/healthz" }
+  return [pscustomobject]@{
+    Host      = $hostAddr
+    Port      = $port
+    HealthUrl = $url
+  }
 }
 
 function Acquire-Lock {
@@ -106,20 +111,32 @@ function Release-Lock {
   Remove-Item -Force $lockFile -ErrorAction SilentlyContinue
 }
 
-function Find-RepoProcesses {
+function Find-RepoProcesses([int]$ListenPort) {
   $escapedRoot = [regex]::Escape($InstallDir)
   $all = Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID }
+
+  # Cross-check PID listening on the configured server port (handles relative-path launches like "node src\index.mjs").
+  $portPids = @()
+  try {
+    $portPids = @(Get-NetTCPConnection -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue |
+      Select-Object -ExpandProperty OwningProcess -Unique)
+  } catch {
+    $portPids = @()
+  }
+
   $nodeProcs = @($all | Where-Object {
-    $_.Name -ieq "node.exe" -and
-    $_.CommandLine -and
-    $_.CommandLine -match $escapedRoot -and
-    $_.CommandLine -match 'src[\\/]index\.mjs'
+    if ($_.Name -ine "node.exe" -or -not $_.CommandLine) { return $false }
+    $byPath = ($_.CommandLine -match $escapedRoot) -and ($_.CommandLine -match 'src[\\/]index\.mjs')
+    $byPort = ($portPids -contains $_.ProcessId) -and ($_.CommandLine -match 'src[\\/]index\.mjs')
+    return $byPath -or $byPort
   })
+
   $ctrlProcs = @($all | Where-Object {
     $_.Name -ieq "controller.exe" -and
     $_.ExecutablePath -and
     $_.ExecutablePath -match $escapedRoot
   })
+
   return [pscustomobject]@{
     Node       = $nodeProcs
     Controller = $ctrlProcs
@@ -144,20 +161,20 @@ function Wait-Health([string]$Url, [int]$MaxSeconds) {
 
 Acquire-Lock
 try {
-  $targetHealth = Resolve-HealthUrl
-  Write-Log "Restart-Mcp started (PID=$PID, InstallDir=$InstallDir, DryRun=$DryRun, HealthUrl=$targetHealth)"
+  $ep = Resolve-ServerEndpoint
+  Write-Log "Restart-Mcp started (PID=$PID, InstallDir=$InstallDir, Port=$($ep.Port), DryRun=$DryRun, HealthUrl=$($ep.HealthUrl))"
 
   if ($DelaySeconds -gt 0 -and -not $DryRun) {
     Write-Log "Waiting $DelaySeconds second(s) before stopping service..."
     Start-Sleep -Seconds $DelaySeconds
   }
 
-  $found = Find-RepoProcesses
+  $found = Find-RepoProcesses -ListenPort $ep.Port
   Write-Log "Matched repo node.exe: $(@($found.Node | ForEach-Object { $_.ProcessId }) -join ', ')"
   Write-Log "Matched repo controller.exe: $(@($found.Controller | ForEach-Object { $_.ProcessId }) -join ', ')"
 
   if ($DryRun) {
-    $probe = Wait-Health -Url $targetHealth -MaxSeconds 3
+    $probe = Wait-Health -Url $ep.HealthUrl -MaxSeconds 3
     Write-Log "DryRun health check: $(if ($probe) { "OK (v$($probe.version))" } else { 'UNREACHABLE' })"
     Write-Log "DryRun complete; no processes were stopped or started."
     exit 0
@@ -174,24 +191,21 @@ try {
     Write-Log "Starting Scheduled Task '$ScheduledTask'..."
     Start-ScheduledTask -TaskName $ScheduledTask
   } else {
-    $runPs1 = Join-Path $InstallDir "run.ps1"
-    if (-not (Test-Path $runPs1)) {
-      throw "Launcher not found: $runPs1"
+    $entry = Join-Path $InstallDir "src\index.mjs"
+    if (-not (Test-Path $entry)) {
+      throw "Entrypoint not found: $entry"
     }
-    $pwshCmd = Get-Command powershell.exe -ErrorAction SilentlyContinue
-    $pwshExe = if ($pwshCmd) { $pwshCmd.Source } else { Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe" }
-    Write-Log "Starting service via $runPs1..."
-    Start-Process -FilePath $pwshExe -ArgumentList @(
-      "-NoProfile",
-      "-ExecutionPolicy", "Bypass",
-      "-WindowStyle", "Minimized",
-      "-File", "`"$runPs1`"",
-      "-InstallDir", "`"$InstallDir`""
-    ) -WorkingDirectory $InstallDir -WindowStyle Minimized | Out-Null
+    $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
+    if (-not $nodeCmd) {
+      throw "node.exe not found on PATH."
+    }
+    Write-Log "Starting detached node.exe directly ($entry)..."
+    $started = Start-Process -FilePath $nodeCmd.Source -ArgumentList @("`"$entry`"") -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru
+    Write-Log "Launched node.exe (PID $($started.Id))"
   }
 
-  Write-Log "Polling $targetHealth (timeout=${TimeoutSeconds}s)..."
-  $ok = Wait-Health -Url $targetHealth -MaxSeconds $TimeoutSeconds
+  Write-Log "Polling $($ep.HealthUrl) (timeout=${TimeoutSeconds}s)..."
+  $ok = Wait-Health -Url $ep.HealthUrl -MaxSeconds $TimeoutSeconds
   if (-not $ok) {
     Write-Log "ERROR: service did not report healthy within ${TimeoutSeconds}s."
     exit 1

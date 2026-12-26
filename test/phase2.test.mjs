@@ -323,8 +323,8 @@ test("Phase 2 core tools: read, write, edit, patch, glob, grep, shell over /mcp"
     assert.match(logContent, /bg-output-marker/);
   } finally {
     await env.close();
-    fs.rmSync(rootDir, { recursive: true, force: true });
-    fs.rmSync(workDir, { recursive: true, force: true });
-    fs.rmSync(outsideDir, { recursive: true, force: true });
+    fs.rmSync(rootDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
