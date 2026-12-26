@@ -499,3 +499,12 @@ npm test
 
 
 
+
+## 2026-12-26 R2-10/11/12 merged to main branch and pushed
+
+- R2-10 board pagination (total/hasMore/nextCursor, stable snapshot), incremental checkpoint recovery, bounded retention: b8d9328.
+- R2-11 OAuth lifecycle: local manage CLI (list/revoke client/family, no secret output), JWKS stale grace, explicit secret source: 7024a72.
+- R2-12 docs: current status, SDK exact pin, legacy examples voided, release checklist: a3d3359.
+- Cherry-picked onto 28a5d44 (PW-05 CDP + UI-03) with zero conflicts; PW-05/UI-03 preserved.
+- Remaining open board tasks: COMP-01 (claimed), UI-04.
+- Live service exposes 26 tools including browser; merged R2-10/11/12 code takes effect on next restart. Not deployed/restarted by this merge.
