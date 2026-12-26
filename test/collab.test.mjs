@@ -79,7 +79,7 @@ test("restart marks interrupted, does not replay",async t=>{
   await board.route(a,{...active,...complex});
   board.close();
   const reopened=new Board(config);
-  try { assert.equal(reopened.get(active.id).state,"interrupted"); } finally { reopened.close(); }
+  try { reopened.recoverStartup(); assert.equal(reopened.get(active.id).state,"interrupted"); } finally { reopened.close(); }
 });
 test("two OAuth clients share board across stateless HTTP calls",async t=>{
   const {base,board,config:repo}=setup(t);

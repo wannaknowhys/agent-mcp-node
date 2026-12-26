@@ -33,6 +33,7 @@ function leased(t,options={}) {
   function restart() {
     board.close();
     const copy=new Board(config,opts);
+    copy.recoverStartup();
     copies.push(copy);
     return copy;
   }

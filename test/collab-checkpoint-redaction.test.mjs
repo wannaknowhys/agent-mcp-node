@@ -349,6 +349,7 @@ test("long run crash, restart, corrupted checkpoints, read-only joint recovery, 
       getAccountKey: async () => "acct-test-redaction",
     });
 
+    board2.recoverStartup();
     // Startup interrupted the running task and recorded a system interrupt checkpoint
     assert.equal(board2.get(created.id).state, "interrupted");
 

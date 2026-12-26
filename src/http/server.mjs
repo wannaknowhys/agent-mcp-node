@@ -2,6 +2,7 @@
 
 import http from "node:http";
 import { Board } from "../collab/board.mjs";
+import { attachIntegration } from "../collab/integration.mjs";
 import { sameMachinePeer } from "./trial.mjs";
 import path from "node:path";
 import { handleOAuthRequest } from "../auth/oauth.mjs";
@@ -96,31 +97,41 @@ function sendJson(res, statusCode, body, extraHeaders = {}) {
 export function createHttpServer({ config, authStore, audit, controllerManager = undefined }) {
   const allowedHosts = buildAllowedHosts(config);
   // Shared across stateless transports, scoped to this HTTP server.
-  const board = config.collaboration === true ? new Board(config) : null;
   if (!config.public_url || config.public_url !== authStore.issuer) throw new Error("Invalid OAuth issuer");
   const workspace = new Workspace(config.work_dir, config.allow_outside_root);
   const stagingRoot = path.join(config.dataDir, "transfer-staging");
-  const transferStore = new TransferStore(workspace, stagingRoot, {
-    max_file_bytes: config.transfer_max_file_bytes,
-    max_bundle_bytes: config.transfer_max_bundle_bytes,
-    max_files: config.transfer_max_files,
-    min_rate_bps: config.transfer_min_rate_bps,
-    idle_timeout_s: config.transfer_idle_timeout_s,
-    ttl_base_s: config.transfer_ttl_base_s,
-    ttl_min_s: config.transfer_ttl_min_s,
-    ttl_max_s: config.transfer_ttl_max_s,
-    ttl_margin: config.transfer_ttl_margin,
-  });
+  const board = config.collaboration === true ? new Board(config) : null;
+  let transferStore, activeController;
+  try {
+    transferStore = new TransferStore(workspace, stagingRoot, {
+      max_file_bytes: config.transfer_max_file_bytes,
+      max_bundle_bytes: config.transfer_max_bundle_bytes,
+      max_files: config.transfer_max_files,
+      min_rate_bps: config.transfer_min_rate_bps,
+      idle_timeout_s: config.transfer_idle_timeout_s,
+      ttl_base_s: config.transfer_ttl_base_s,
+      ttl_min_s: config.transfer_ttl_min_s,
+      ttl_max_s: config.transfer_ttl_max_s,
+      ttl_margin: config.transfer_ttl_margin,
+    });
 
-  const activeController =
-    controllerManager !== undefined
-      ? controllerManager
-      : config.computer_controller
-        ? new ControllerManager(config.computer_controller)
-        : null;
+    activeController =
+      controllerManager !== undefined
+        ? controllerManager
+        : config.computer_controller
+          ? new ControllerManager(config.computer_controller)
+          : null;
+  } catch (error) {
+    try { transferStore?.close(); } finally { board?.close(); }
+    throw error;
+  }
 
   const server = http.createServer(async (req, res) => {
     try {
+      if (board && !server.collaborationReady) {
+        sendJson(res, 503, { error: "collaboration_starting" });
+        return;
+      }
       // Log before any peer, Host or Origin check. Never retain incoming URLs or headers.
       const consent = req.url?.split("?", 1)[0] === "/oauth/consent";
       const rejectAtEntry = (status, payload) => {
@@ -261,9 +272,30 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
     }
   });
 
+  // The listening event is synchronous before any request can be processed.
+  // Keep this hook ahead of callers' listen callbacks.
+  server.collaborationReady = !board;
+  server.collaborationInstanceId = board?.instance.id ?? null;
+  const dispose = () => {
+    try { transferStore.close(); } finally { board?.close(); }
+  };
+  const onBindError = () => dispose();
+  server.once("error", onBindError);
+  server.once("listening", () => {
+    server.off("error", onBindError);
+    if (!board) return;
+    try {
+      const integration = attachIntegration(board);
+      board.recoverStartup({ inspector: integration.tracker.inspector });
+      server.collaborationReady = true;
+    } catch (error) {
+      server.close();
+      server.emit("error", error);
+    }
+  });
   server.on("close", () => {
-    transferStore.close();
-    board?.close();
+    server.collaborationReady = false;
+    dispose();
   });
 
   return server;

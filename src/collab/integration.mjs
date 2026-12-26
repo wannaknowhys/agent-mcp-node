@@ -211,7 +211,7 @@ export class CollabIntegration {
           executionStore: board.executionStore,
         });
     }
-    // Capture restart-interrupted tasks that were transitioned during Board construction
+    // Capture restart-interrupted tasks that were transitioned by explicit startup recovery
     if (Array.isArray(board._startupInterrupted) && board._startupInterrupted.length > 0) {
       for (const interruptedTask of board._startupInterrupted) {
         this.checkpointHooks.onInterrupt({

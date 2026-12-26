@@ -1,5 +1,6 @@
 import { DEFAULT_LEASE_MS, leaseState, newLease, requireActive, requireActor } from "./lease.mjs";
-import { LeaseExecutionStore } from "./lease-guard.mjs";
+import { LeaseExecutionStore, createOsProcessInspector, verifyProcessRecordStopped } from "./lease-guard.mjs";
+import { acquireBoardInstance } from "./instance-lock.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -69,17 +70,42 @@ export class Board {
     this.integration = null;
     this._startupInterrupted = [];
     this.jobs = new Map();
-    fs.mkdirSync(this.home,{recursive:true});
-    this.db = new DatabaseSync(path.join(this.home,"board.sqlite"));
-    this.db.exec(`PRAGMA busy_timeout=3000;
+    this.instance = acquireBoardInstance(this.home);
+    this.home = this.instance.home;
+    try {
+      this.db = new DatabaseSync(path.join(this.home,"board.sqlite"));
+      this.db.exec(`PRAGMA busy_timeout=3000;
       CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, request TEXT UNIQUE, rev INTEGER, body TEXT);
       CREATE TABLE IF NOT EXISTS events(task TEXT, rev INTEGER, who TEXT, action TEXT, note TEXT, at TEXT,
         PRIMARY KEY(task,rev));`);
-    this.executionStore = new LeaseExecutionStore(this.db);
-    // A single production HTTP server owns this board. Never replay work on restart.
+      this.executionStore = new LeaseExecutionStore(this.db);
+    } catch (error) {
+      try { this.db?.close(); } finally { this.instance.release(); }
+      throw error;
+    }
+  }
+  // Called only after successful HTTP listen (or explicitly by standalone tests).
+  // Interruption means the previous server lost result tracking, not that its
+  // process tree stopped. The original lease and execution record stay intact.
+  recoverStartup({ inspector = createOsProcessInspector() } = {}) {
+    if (this.closed) throw Error("Board is closed");
+    if (this.startupRecovered) return;
+    // Reuse one lazily acquired OS snapshot across all recovery candidates.
+    let snapshot;
+    const sharedInspector = { snapshot: () => snapshot ??= inspector.snapshot() };
     for (const {body} of this.db.prepare("SELECT body FROM tasks WHERE json_extract(body,'$.state')='running'").all()) {
-      const interrupted = this.save(JSON.parse(body),"system","interrupted",{state:"interrupted"},"Check for leftover processes and inspect changes before retry.");
-      this._startupInterrupted.push(interrupted);
+      const task = JSON.parse(body);
+      const record = task.lease?.generation ? this.executionStore.get(task.id, task.lease.generation) : null;
+      let proof = { executorStopped: false, processTreeStopped: false, reason: "execution_record_missing_or_mismatched" };
+      if (record?.owner === task.owner && record?.executorType === "codex") {
+        try { proof = verifyProcessRecordStopped(record, sharedInspector); }
+        catch { proof.reason = "process_inspection_failed"; }
+      }
+      const stopped = proof.executorStopped === true && proof.processTreeStopped === true;
+      const interrupted = this.save(task,"system","interrupted",{state:"interrupted"},
+        `Previous server lost result tracking. Process tree ${stopped ? "verified stopped" : "stop not verified"} (${proof.reason}). Inspect worktree before retry; takeover requires fresh verification.`);
+      if (this.checkpointHooks) this.checkpointHooks.onInterrupt({task: interrupted, reason: "server_restart"});
+      else this._startupInterrupted.push(interrupted);
     }
     // Bound pre-lease assignments once, without granting fresh time on each restart.
     for (const {body} of this.db.prepare(`SELECT body FROM tasks
@@ -88,6 +114,7 @@ export class Board {
       if (leaseState(t,this.clock())==="legacy")
         this.save(t,"system","lease-migration",{lease:newLease(this.clock(),this.leaseMs)});
     }
+    this.startupRecovered = true;
   }
   get(id) {
     const row = this.db.prepare("SELECT body FROM tasks WHERE id=?").get(id);
@@ -442,6 +469,6 @@ export class Board {
     if (this.closed) return;
     this.closed=true;
     for (const job of this.jobs.values()) job.abort();
-    this.db.close();
+    try { this.db.close(); } finally { this.instance.release(); }
   }
 }

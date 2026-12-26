@@ -153,6 +153,7 @@ test("negative proofs: Web AI expiry, post-restart missing memory, and erroneous
     { clock: () => now, leaseMs: 100 },
     { processInspector: inspector },
   );
+  reopened.recoverStartup({ inspector });
   const interrupted = reopened.get(cRestart.id);
   assert.equal(interrupted.state, "interrupted");
   now = 15_000; // Lease expired

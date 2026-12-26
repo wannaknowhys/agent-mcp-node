@@ -264,6 +264,7 @@ test("auto-checkpointing covers Web AI updates, Codex CLI events/activity heartb
   const reopened = new Board(config, { clock: () => now, leaseMs: 1000 });
   try {
     const reopenedInt = attachIntegration(reopened);
+    reopened.recoverStartup();
     const rec3 = reopenedInt.recover(authA, { id: c3.id });
     assert.equal(rec3.task.state, "interrupted");
     assert.ok(rec3.anomalies.includes("interrupted"));
@@ -441,6 +442,7 @@ test("legacy pre-spec / pre-lease task rows remain compatible with new integrati
   const reopened = new Board(config);
   try {
     const reopenedInt = attachIntegration(reopened);
+    reopened.recoverStartup();
     const migrated = reopened.get(claimed.id);
     assert.equal(migrated.spec.execution, "auto");
     assert.ok(migrated.lease && migrated.lease.expiresAt > 0);
