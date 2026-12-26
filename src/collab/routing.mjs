@@ -24,3 +24,34 @@ export function validateRoute({complexity, model, effort, reason}, models = []) 
   }
   return "codex";
 }
+
+const effortOrder = {
+  standard: ["medium", "high", "low", "xhigh", "minimal", "max", "none"],
+  high: ["high", "xhigh", "max", "medium", "low", "minimal", "none"]
+};
+
+export function permitsMcpEvaluation(spec) {
+  return spec.execution !== "codex" && spec.model === "auto" && spec.reasoningEffort === "auto";
+}
+
+// The integration supplies current, account-scoped availability and optional
+// capability tiers. The legacy model catalog provides IDs and supported efforts.
+export function selectFallbackRoute({spec, difficulty, models, excluded = []}) {
+  const preferredTier = difficulty === "high" ? "strong" : "efficient";
+  const efforts = effortOrder[difficulty];
+  const available = models.filter(model => model.available === true && !excluded.includes(model.id) &&
+    (spec.model === "auto" || spec.model === model.id));
+  const options = available.flatMap(model => {
+    const effort = spec.reasoningEffort === "auto"
+      ? efforts.find(level => model.efforts.includes(level))
+      : spec.reasoningEffort;
+    if (!effort || !model.efforts.includes(effort)) return [];
+    return [{model: model.id, effort, tier: model.tier}];
+  });
+  options.sort((a, b) =>
+    Number(b.tier === preferredTier) - Number(a.tier === preferredTier) ||
+    efforts.indexOf(a.effort) - efforts.indexOf(b.effort) ||
+    a.model.localeCompare(b.model));
+  if (options.length) return {model: options[0].model, effort: options[0].effort};
+  return null;
+}

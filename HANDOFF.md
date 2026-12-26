@@ -1,5 +1,14 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25｜智能降级机制（Fallback）
+
+- 集成入口为 `new Fallback(board.db)`（`src/collab/fallback.mjs`），在同一 SQLite 库新增 `fallback_queue`，旧任务行无需迁移。调用方从现有 OAuth 验证结果传入 `auth = {mode, clientId}`，每个任务操作带当前 `{id, rev}`。队列在写事务内校验领取人、修订号和执行占位。无 `spec` 的旧记录使用自动路由默认值，旧版运行、失败、停止或中断记录视为原执行状态不明。
+- `start(auth, {...task, complexity, difficulty, model, effort}, context)` 建立一次复杂任务执行。每次仅在返回 `dispatch = {lease, model, effort}` 时启动 CLI。调用 `finish(auth, {...task, lease, outcome, error?})` 记录结果，`outcome` 为 `success` 或 `failure`。`status(auth, task)` 返回状态，`ready(auth, limit?)` 按到期时间列出当前领取人的等待任务。集成方用 `poll(auth, task, context)` 领取到期重试，用 `cancel(auth, task)` 取消等待。重复调用不会再次发放执行租约。队列表不保存提示词、原始诊断、OAuth 令牌或 CLI 凭据。
+- `context = {accountKey?, cli, models?, usage?}` 由集成方从可信本机信息构造。CLI 状态可为 `available`、`unavailable` 或 `unknown`。CLI 派发需要已验证、稳定的非密钥账号标识 `accountKey`，集成方须在启动时核对同一登录，队列拒绝已绑定任务的账号变化。确认 CLI 不可用时可以省略该字段并进入人工评估。模型候选需要当前账号实际可用的 `available: true`、ID 和支持的 `efforts`，可提供 `efficient` 或 `strong` 能力等级。标准工作优先中等推理与高效模型，高难度优先高推理与强模型，并遵守固定模型和强度。目录只提供 ID 与强度能力。额度需同账号、60 秒内的权威 `{source: "quota", accountKey, observedAt, status, resetAt?}`，时间为 Unix 毫秒。缺失、过期或仅有目录数据时 `quotaStatus` 返回 `unknown`。
+- 能确认原执行未开始时，额度耗尽进入等待，耗尽后须有新的可用额度观测才恢复。模型不可用时排除该模型并等待可用备选，固定模型不可用则停止。超时和网络异常使用指数退避，默认从 1 秒起、上限 30 秒，初次执行后最多重试 2 次。权威重试时间可延后下次检查。普通失败或取消停止。CLI 已启动而无法证明任务未执行时，分类仅用于诊断，队列进入 `blocked`。服务重启不会重发租约；领取人确认原执行已停止并检查工作树后，可用 `reconcile(auth, {...task, executionStopped: true, worktreeReviewed: true})` 关闭该执行记录。活动与未解决的占位共同计入 3 个并发名额。
+- CLI 不可用且执行方式、模型和推理限制允许时，`evaluate_mcp` 供同一领取人的网页 AI 评估 MCP 是否有权限和能力继续。集成方负责呈现评估请求、核对工作树和接管锁，并统一约束旧派单与任务交接路径。一条队列记录覆盖一次任务生命周期。当前模块没有后台派发、额度探测、自动接管或 MCP 工具注册，现有任务板尚未接入此接口。
+- 在独立工作树中运行 `node --test test/collab-fallback.test.mjs`，14 项全部通过，涵盖五类异常、等待与停止、额度证据、模型限制、OAuth 身份与任务所有权、租约、双 SQLite 连接并发、恢复、旧任务行，以及模拟 CLI 的错误和成功契约。`npm test` 为 31 通过、6 个既有测试文件因缺少 `zod` 未加载、3 个原生控制器构建测试跳过。离线安装依赖时访问 npm 缓存遭拒。真实 OAuth 回环、CLI 额度和网页接管未验证。
+
 ## 2026-12-25 | 任务检查点模块（Checkpoint，任务 fbf61100）
 
 - **交付文件**：仅改动 `src/collab/checkpoint.mjs`、`test/collab-checkpoint.test.mjs` 与本小节，开发在独立 worktree `collab/fbf61100-b2ca-4bf2-8786-c03149246ea4`（基线 `41619ee`）完成；未自动合并、推送、部署或重启服务，未改写其他任务记录。
