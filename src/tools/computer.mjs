@@ -76,7 +76,36 @@ export const COMPUTER_OPS = Object.freeze([
   "uia-invoke",
   "uia-set-value",
   "uia-focus",
+  "batch",
 ]);
+
+export const COMPUTER_BATCH_MAX_STEPS = 16;
+export const COMPUTER_BATCH_MAX_WAIT_MS = 10_000;
+export const COMPUTER_BATCH_MAX_TOTAL_MS = 90_000;
+
+export const COMPUTER_BATCH_OP_ALIASES = Object.freeze({
+  press: "key-press",
+  type: "key-type",
+});
+
+export const COMPUTER_BATCH_ALLOWED_OPS = Object.freeze([
+  ...COMPUTER_OPS.filter((op) => op !== "batch"),
+  "wait",
+]);
+
+const BATCH_ALLOWED_OPS_SET = new Set(COMPUTER_BATCH_ALLOWED_OPS);
+const BATCH_FOCUS_CHANGING_OPS = new Set([
+  "window-focus",
+  "window-minimize",
+  "window-maximize",
+  "window-restore",
+]);
+const BATCH_ALWAYS_CONFIRM_COMBOS = [
+  ["ctrl", "alt", "delete"],
+  ["ctrl", "alt", "del"],
+  ["win", "l"],
+  ["meta", "l"],
+];
 
 const OPS_SET = new Set(COMPUTER_OPS);
 const UIA_OPS_SET = new Set([
@@ -996,6 +1025,619 @@ async function doOp(manager, op, params, context = {}) {
   }
 }
 
+function resolveBatchOp(rawOp) {
+  if (typeof rawOp !== "string" || !rawOp.trim()) {
+    throw new ToolError("Each batch step needs a non-empty 'op' string");
+  }
+  const trimmed = rawOp.trim();
+  return COMPUTER_BATCH_OP_ALIASES[trimmed] ?? trimmed;
+}
+
+function normalizeBatchKey(key) {
+  const k = String(key).trim().toLowerCase();
+  if (k === "control") return "ctrl";
+  if (k === "super" || k === "windows" || k === "lwin" || k === "rwin") return "win";
+  if (k === "delete" || k === "del") return "del";
+  return k;
+}
+
+function comboMatches(keys, target) {
+  if (!Array.isArray(keys) || keys.length !== target.length) return false;
+  const normalized = new Set(keys.map(normalizeBatchKey));
+  return target.every((k) => normalized.has(k));
+}
+
+function detectDangerousBatchStep(op, params) {
+  if (op === "window-close") {
+    return {
+      category: "window-close",
+      reason: "window-close requires confirmation or explicit approval in batch mode",
+      alwaysConfirm: false,
+    };
+  }
+  if (op === "key-combo" && Array.isArray(params?.keys)) {
+    for (const combo of BATCH_ALWAYS_CONFIRM_COMBOS) {
+      if (comboMatches(params.keys, combo)) {
+        return {
+          category: "system-hotkey",
+          reason: `key-combo [${params.keys.join("+")}] requires confirmation`,
+          alwaysConfirm: true,
+        };
+      }
+    }
+    if (comboMatches(params.keys, ["alt", "f4"])) {
+      return {
+        category: "window-close",
+        reason: "key-combo [alt+f4] requires confirmation or explicit approval in batch mode",
+        alwaysConfirm: false,
+      };
+    }
+  }
+  return null;
+}
+
+function validateBatchStep(step, index) {
+  if (!step || typeof step !== "object" || Array.isArray(step)) {
+    throw new ToolError(`batch step ${index} must be an object`);
+  }
+  const rawOp = typeof step.op === "string" ? step.op : step.action;
+  const op = resolveBatchOp(rawOp);
+  if (op === "batch") {
+    throw new ToolError(`batch step ${index}: nested 'batch' is not allowed`);
+  }
+  if (!BATCH_ALLOWED_OPS_SET.has(op)) {
+    throw new ToolError(
+      `batch step ${index}: op '${rawOp}' is not allowed in batch (allowed: ${COMPUTER_BATCH_ALLOWED_OPS.join(", ")})`,
+    );
+  }
+  const { op: _op, action: _action, params: nested, ...inline } = step;
+  if (nested !== undefined && nested !== null && (typeof nested !== "object" || Array.isArray(nested))) {
+    throw new ToolError(`batch step ${index}: 'params' must be an object`);
+  }
+  const stepParams = { ...inline, ...(nested ?? {}) };
+
+  // Validate step-specific parameters up front so bad batches fail before touching the controller.
+  let preparedUia = null;
+  switch (op) {
+    case "wait": {
+      const ms = stepParams.ms;
+      if (typeof ms !== "number" || !Number.isInteger(ms)) {
+        throw new ToolError(`batch step ${index} (wait): param 'ms' must be an integer`);
+      }
+      if (ms < 0 || ms > COMPUTER_BATCH_MAX_WAIT_MS) {
+        throw new ToolError(
+          `batch step ${index} (wait): param 'ms' must be between 0 and ${COMPUTER_BATCH_MAX_WAIT_MS}`,
+        );
+      }
+      break;
+    }
+    case "mouse-move":
+      needInt(stepParams, "x");
+      needInt(stepParams, "y");
+      break;
+    case "mouse-click": {
+      const button = stepParams.button ?? "left";
+      if (typeof button !== "string") {
+        throw new ToolError("computer param 'button' must be a string");
+      }
+      if ("x" in stepParams && "y" in stepParams) {
+        needInt(stepParams, "x");
+        needInt(stepParams, "y");
+      }
+      if ("count" in stepParams) needInt(stepParams, "count");
+      break;
+    }
+    case "mouse-drag":
+      needInt(stepParams, "x1");
+      needInt(stepParams, "y1");
+      needInt(stepParams, "x2");
+      needInt(stepParams, "y2");
+      if ("button" in stepParams) needStr(stepParams, "button");
+      if ("steps" in stepParams) needInt(stepParams, "steps");
+      break;
+    case "mouse-wheel":
+      needInt(stepParams, "delta");
+      if ("x" in stepParams && "y" in stepParams) {
+        needInt(stepParams, "x");
+        needInt(stepParams, "y");
+      }
+      break;
+    case "key-press":
+      needStr(stepParams, "key");
+      break;
+    case "key-combo": {
+      const keys = stepParams.keys;
+      if (!Array.isArray(keys) || keys.length === 0 || !keys.every((k) => typeof k === "string" && k.length > 0)) {
+        throw new ToolError("computer param 'keys' must be a non-empty list of strings");
+      }
+      break;
+    }
+    case "key-type":
+    case "clipboard-set":
+      needText(stepParams, "text");
+      break;
+    case "window-focus":
+      if ("hwnd" in stepParams) {
+        needInt(stepParams, "hwnd");
+      } else {
+        needStr(stepParams, "title");
+      }
+      break;
+    case "window-info":
+    case "window-minimize":
+    case "window-maximize":
+    case "window-restore":
+    case "window-close":
+      needInt(stepParams, "hwnd");
+      break;
+    case "window-find":
+      if ("title" in stepParams) needStr(stepParams, "title");
+      if ("class" in stepParams) needStr(stepParams, "class");
+      if ("pid" in stepParams) needInt(stepParams, "pid");
+      if ("visible" in stepParams) needBool(stepParams, "visible");
+      break;
+    case "window-move":
+      needInt(stepParams, "hwnd");
+      needInt(stepParams, "x");
+      needInt(stepParams, "y");
+      optInt(stepParams, "w");
+      optInt(stepParams, "h");
+      break;
+    case "screenshot": {
+      const region = stepParams.region;
+      if (region !== undefined && region !== null) {
+        if (typeof region !== "object" || Array.isArray(region)) {
+          throw new ToolError("computer param 'region' must be an object");
+        }
+        needInt(region, "x");
+        needInt(region, "y");
+        const w = needInt(region, "w");
+        const h = needInt(region, "h");
+        if (w <= 0 || h <= 0) {
+          throw new ToolError("computer param 'region' needs w > 0 and h > 0");
+        }
+      }
+      break;
+    }
+    case "uia-tree":
+    case "uia-find":
+    case "uia-invoke":
+    case "uia-set-value":
+    case "uia-focus":
+      preparedUia = prepareUiaOp(op, stepParams);
+      break;
+    default:
+      break;
+  }
+
+  return {
+    index,
+    action: String(rawOp).trim(),
+    op,
+    params: stepParams,
+    preparedUia,
+  };
+}
+
+function extractHwndFromForeground(fg) {
+  if (!fg || typeof fg !== "object") return null;
+  if (Number.isInteger(fg.hwnd) && fg.hwnd > 0) return fg.hwnd;
+  if (fg.window && Number.isInteger(fg.window.hwnd) && fg.window.hwnd > 0) return fg.window.hwnd;
+  return null;
+}
+
+function formatBatchError(err) {
+  const code =
+    err && typeof err.code === "string" && err.code
+      ? err.code
+      : err instanceof ControllerError
+        ? "CONTROLLER_ERROR"
+        : "STEP_ERROR";
+  const out = {
+    code,
+    message: String(err?.message ?? err).split("\n")[0].slice(0, 500),
+    retryable: Boolean(err?.retryable),
+  };
+  if (err?.unknownOutcome) out.unknownOutcome = true;
+  return out;
+}
+
+function sleepWithAbort(ms, signal) {
+  if (signal?.aborted) {
+    const err = new ControllerError("batch wait aborted", { code: "ABORTED", retryable: false });
+    return Promise.reject(err);
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ControllerError("batch wait aborted", { code: "ABORTED", retryable: false }));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
+
+function withBatchTimeout(fn, timeoutMs, signal, message) {
+  if (signal?.aborted) {
+    return Promise.reject(new ControllerError("batch aborted before step", { code: "ABORTED", retryable: false }));
+  }
+  let timer = null;
+  let onAbort = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new ControllerError(message, {
+          code: "TIMEOUT",
+          retryable: false,
+          unknownOutcome: true,
+        }),
+      );
+    }, timeoutMs);
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer);
+        reject(
+          new ControllerError("batch aborted during step; outcome unknown and not replayed", {
+            code: "ABORTED",
+            retryable: false,
+            unknownOutcome: true,
+          }),
+        );
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  return Promise.race([Promise.resolve().then(fn), timeoutPromise]).finally(() => {
+    clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  });
+}
+
+export async function executeComputerBatch(manager, params = {}, context = {}) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw new ToolError("computer batch params must be an object");
+  }
+  const actions = params.actions;
+  if (!Array.isArray(actions) || actions.length === 0) {
+    throw new ToolError("computer batch requires a non-empty 'actions' array");
+  }
+  const maxSteps = params.maxSteps ?? COMPUTER_BATCH_MAX_STEPS;
+  if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > COMPUTER_BATCH_MAX_STEPS) {
+    throw new ToolError(`computer batch 'maxSteps' must be an integer between 1 and ${COMPUTER_BATCH_MAX_STEPS}`);
+  }
+  if (actions.length > maxSteps) {
+    throw new ToolError(
+      `computer batch has ${actions.length} steps, over the ${maxSteps} limit; split into smaller batches`,
+    );
+  }
+  const totalMs = params.timeoutMs ?? COMPUTER_BATCH_MAX_TOTAL_MS;
+  if (typeof totalMs !== "number" || !Number.isFinite(totalMs) || totalMs < 1 || totalMs > COMPUTER_BATCH_MAX_TOTAL_MS) {
+    throw new ToolError(`computer batch 'timeoutMs' must be between 1 and ${COMPUTER_BATCH_MAX_TOTAL_MS}`);
+  }
+  const stopOnForegroundChange = params.stopOnForegroundChange ?? true;
+  if (typeof stopOnForegroundChange !== "boolean") {
+    throw new ToolError("computer batch 'stopOnForegroundChange' must be a boolean");
+  }
+  const allowDangerous = params.allowDangerous ?? false;
+  if (typeof allowDangerous !== "boolean") {
+    throw new ToolError("computer batch 'allowDangerous' must be a boolean");
+  }
+  const explicitExpectedHwnd =
+    params.expectedHwnd !== undefined && params.expectedHwnd !== null
+      ? needHwnd(params.expectedHwnd, "expectedHwnd")
+      : null;
+
+  // Validate all steps before touching the controller so invalid batches have zero side effects.
+  const validatedSteps = actions.map((step, index) => validateBatchStep(step, index));
+
+  if (!manager) {
+    throw new ToolError(
+      "computer controller is not configured; set computer_controller in config/server.json or pass --computer-controller",
+    );
+  }
+
+  const info = await manager.ensure();
+  const startedAt = Date.now();
+  const signal = context.signal ?? null;
+  const confirmAction =
+    typeof context.confirmAction === "function"
+      ? context.confirmAction
+      : typeof context.checkAction === "function"
+        ? context.checkAction
+        : null;
+
+  let activeExpectedHwnd = explicitExpectedHwnd;
+  let trackForeground = stopOnForegroundChange;
+  let failedIndex = null;
+  let stoppedReason = null;
+  const results = [];
+  const attachments = [];
+
+  const readForegroundHwnd = async (budgetMs) => {
+    const fg = await withBatchTimeout(
+      () => manager.rpc("foreground"),
+      Math.max(1, Math.floor(budgetMs)),
+      signal,
+      `foreground check exceeded remaining batch budget (${Math.max(1, Math.floor(budgetMs))}ms)`,
+    );
+    return extractHwndFromForeground(fg);
+  };
+
+  if (trackForeground && explicitExpectedHwnd === null) {
+    try {
+      const initialHwnd = await readForegroundHwnd(Math.min(5000, totalMs));
+      if (initialHwnd !== null) {
+        activeExpectedHwnd = initialHwnd;
+      }
+    } catch (err) {
+      if (err?.code === "TIMEOUT" || err?.code === "ABORTED") {
+        throw err;
+      }
+      // Controller may not support foreground probing; disable implicit tracking only when expectedHwnd was not requested.
+      trackForeground = false;
+    }
+  }
+
+  const stopBatch = (index, action, op, reason, errorPayload, durationMs = 0) => {
+    failedIndex = index;
+    stoppedReason = reason;
+    results.push({
+      index,
+      action,
+      op,
+      ok: false,
+      status: reason === "step_error" || reason === "unknown_outcome" ? "error" : "stopped",
+      durationMs,
+      stoppedReason: reason,
+      error: errorPayload,
+    });
+  };
+
+  for (const step of validatedSteps) {
+    const { index, action, op, params: stepParams, preparedUia } = step;
+
+    if (failedIndex !== null) {
+      results.push({
+        index,
+        action,
+        op,
+        ok: false,
+        status: "skipped",
+        durationMs: 0,
+        skipped: true,
+      });
+      continue;
+    }
+
+    const remaining = totalMs - (Date.now() - startedAt);
+    if (remaining <= 0) {
+      stopBatch(index, action, op, "timeout", {
+        code: "TIMEOUT",
+        message: `Batch exceeded its ${totalMs}ms budget before step ${index}; remaining steps not run`,
+        retryable: false,
+      });
+      continue;
+    }
+
+    if (signal?.aborted) {
+      stopBatch(index, action, op, "aborted", {
+        code: "ABORTED",
+        message: "Batch aborted before this step",
+        retryable: false,
+      });
+      continue;
+    }
+
+    // Confirmation / dangerous-action gate check before executing the step.
+    const danger = detectDangerousBatchStep(op, stepParams);
+    if (confirmAction) {
+      try {
+        const decision = await confirmAction({ op, action, params: stepParams, index, dangerous: danger });
+        if (decision === false || (decision && typeof decision === "object" && decision.allowed === false)) {
+          stopBatch(index, action, op, "confirmation_required", {
+            code: (decision && typeof decision === "object" && decision.code) || "CONFIRMATION_REQUIRED",
+            message:
+              (decision && typeof decision === "object" && (decision.reason || decision.message)) ||
+              `Step ${index} (${op}) requires user confirmation before executing`,
+            retryable: false,
+          });
+          continue;
+        }
+      } catch (err) {
+        const reason =
+          err?.code === "CONFIRMATION_REQUIRED" || err?.requiresConfirmation
+            ? "confirmation_required"
+            : "step_error";
+        stopBatch(index, action, op, reason, formatBatchError(err));
+        continue;
+      }
+    } else if (danger && (danger.alwaysConfirm || !allowDangerous)) {
+      stopBatch(index, action, op, "confirmation_required", {
+        code: "CONFIRMATION_REQUIRED",
+        message: `Step ${index} (${op}) blocked: ${danger.reason}`,
+        retryable: false,
+      });
+      continue;
+    }
+
+    // Foreground window check before executing step.
+    if (trackForeground && activeExpectedHwnd !== null) {
+      const checkStart = Date.now();
+      let currentHwnd;
+      try {
+        currentHwnd = await readForegroundHwnd(Math.min(5000, remaining));
+      } catch (err) {
+        const reason =
+          err?.code === "TIMEOUT"
+            ? "timeout"
+            : err?.code === "ABORTED"
+              ? "aborted"
+              : "step_error";
+        stopBatch(index, action, op, reason, formatBatchError(err), Date.now() - checkStart);
+        continue;
+      }
+      if (currentHwnd !== null && currentHwnd !== activeExpectedHwnd) {
+        stopBatch(
+          index,
+          action,
+          op,
+          "foreground_changed",
+          {
+            code: "FOREGROUND_CHANGED",
+            message: `Foreground window changed before step ${index} (${op}): expected hwnd ${activeExpectedHwnd}, got ${currentHwnd}`,
+            retryable: false,
+          },
+          Date.now() - checkStart,
+        );
+        continue;
+      }
+    }
+
+    const stepRemaining = totalMs - (Date.now() - startedAt);
+    if (stepRemaining <= 0) {
+      stopBatch(index, action, op, "timeout", {
+        code: "TIMEOUT",
+        message: `Batch exceeded its ${totalMs}ms budget before step ${index}; remaining steps not run`,
+        retryable: false,
+      });
+      continue;
+    }
+
+    const stepStart = Date.now();
+    try {
+      if (op === "wait") {
+        if (stepParams.ms > stepRemaining) {
+          stopBatch(
+            index,
+            action,
+            op,
+            "timeout",
+            {
+              code: "TIMEOUT",
+              message: `wait (${stepParams.ms}ms) exceeds remaining batch budget (${Math.floor(stepRemaining)}ms)`,
+              retryable: false,
+            },
+            Date.now() - stepStart,
+          );
+          continue;
+        }
+        await sleepWithAbort(stepParams.ms, signal);
+        results.push({
+          index,
+          action,
+          op,
+          ok: true,
+          status: "ok",
+          durationMs: Date.now() - stepStart,
+          result: { waitedMs: stepParams.ms },
+        });
+        continue;
+      }
+
+      const rawResult = await withBatchTimeout(
+        () => (preparedUia ? callUiaRpc(manager, op, preparedUia) : doOp(manager, op, stepParams, context)),
+        Math.max(1, Math.floor(stepRemaining)),
+        signal,
+        `Batch step ${index} (${op}) exceeded remaining budget (${Math.max(1, Math.floor(stepRemaining))}ms); outcome unknown and not replayed`,
+      );
+
+      if (op === "screenshot" && rawResult && Array.isArray(rawResult.content)) {
+        const attachmentStart = attachments.length;
+        let textSummary = null;
+        let mimeType = null;
+        for (const block of rawResult.content) {
+          if (block.type === "text" && typeof block.text === "string") {
+            textSummary = block.text;
+          }
+          if (block.type === "image" || block.type === "resource") {
+            mimeType = block.mimeType ?? block.resource?.mimeType ?? null;
+          }
+          attachments.push(block);
+        }
+        const meta = {
+          hasImage: attachments.length > attachmentStart,
+          mimeType,
+          contentCount: rawResult.content.length,
+        };
+        if (textSummary) meta.text = textSummary;
+        results.push({
+          index,
+          action,
+          op,
+          ok: true,
+          status: "ok",
+          durationMs: Date.now() - stepStart,
+          result: meta,
+        });
+      } else {
+        results.push({
+          index,
+          action,
+          op,
+          ok: true,
+          status: "ok",
+          durationMs: Date.now() - stepStart,
+          result: rawResult,
+        });
+      }
+
+      // After an intentional window-focus/state op, refresh the tracked expected hwnd if tracking.
+      if (trackForeground && BATCH_FOCUS_CHANGING_OPS.has(op)) {
+        const afterRemaining = totalMs - (Date.now() - startedAt);
+        if (afterRemaining > 0) {
+          try {
+            const newHwnd = await readForegroundHwnd(Math.min(5000, afterRemaining));
+            if (newHwnd !== null) {
+              activeExpectedHwnd = newHwnd;
+            }
+          } catch {
+            // Keep previous hwnd if refresh probe fails.
+          }
+        }
+      }
+    } catch (err) {
+      const reason = err?.unknownOutcome
+        ? "unknown_outcome"
+        : err?.code === "TIMEOUT"
+          ? "timeout"
+          : err?.code === "ABORTED"
+            ? "aborted"
+            : "step_error";
+      stopBatch(index, action, op, reason, formatBatchError(err), Date.now() - stepStart);
+    }
+  }
+
+  const summary = {
+    ok: failedIndex === null,
+    op: "batch",
+    controller: info,
+    completed: results.filter((r) => r.ok).length,
+    total: validatedSteps.length,
+    failedIndex,
+    stoppedReason,
+    expectedHwnd: activeExpectedHwnd,
+    continued: false,
+    durationMs: Date.now() - startedAt,
+    results,
+  };
+
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(summary),
+      },
+      ...attachments,
+    ],
+  };
+}
+
 /**
  * MCP entry point for the computer tool.
  */
@@ -1006,6 +1648,9 @@ export async function runComputerOp(manager, { op, params = null }, context = {}
   const safeParams = params ?? {};
   if (typeof safeParams !== "object" || Array.isArray(safeParams)) {
     throw new ToolError("computer params must be an object");
+  }
+  if (op === "batch") {
+    return executeComputerBatch(manager, safeParams, context);
   }
   const preparedUia = UIA_OPS_SET.has(op) ? prepareUiaOp(op, safeParams) : null;
   if (!manager) {
