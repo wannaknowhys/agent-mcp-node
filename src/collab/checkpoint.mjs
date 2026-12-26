@@ -1,0 +1,935 @@
+// Shared task checkpoint module for Web AI (MCP) and Codex CLI paths.
+//
+// Responsibilities:
+// - Append-only SQLite checkpoint history with atomic sequence assignment.
+// - Automatic collection hooks for Web AI updates, Codex CLI events/completion,
+//   and catchable interruptions (process restart, timeout, cancellation).
+// - Read-only Git worktree inspection (never commits, resets, or modifies code).
+// - Recovery combining the latest valid checkpoint with live worktree state.
+// - Sensitive data redaction prior to persistence and sharing.
+// - OAuth identity, task ownership, parameter validation, and legacy compatibility.
+
+import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { z } from "zod";
+import { actor } from "./board.mjs";
+
+export const CHECKPOINT_SCHEMA_VERSION = 1;
+export const CHECKPOINT_SOURCES = Object.freeze(["mcp", "codex", "system"]);
+export const CHECKPOINT_TRIGGERS = Object.freeze([
+  "manual",
+  "progress",
+  "phase_end",
+  "interrupt",
+  "handoff",
+  "review",
+  "failed",
+  "stopped",
+  "complete",
+]);
+export const TEST_STATUSES = Object.freeze(["passed", "failed", "skipped", "partial", "missing"]);
+
+const ACTOR_RE = /^[a-f0-9]{24}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const REDACTED = "[REDACTED]";
+
+// Sensitive object key names (case-insensitive substring/exact check).
+const SENSITIVE_KEY_RE = /^(?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|auth(?:orization)?|cookie|set[_-]?cookie|private[_-]?key|session[_-]?id|bearer|credential(?:s)?)$/i;
+
+// Ordered patterns for scrubbing credentials/tokens from strings.
+const SECRET_PATTERNS = [
+  // PEM private keys
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  // Authorization headers / Bearer tokens
+  /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(Basic\s+)[A-Za-z0-9+/=]{8,}/gi,
+  // JWTs (header.payload.signature)
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+  // Well-known provider tokens (OpenAI, Anthropic, GitHub, Google, AWS, Slack, Stripe)
+  /\b(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b/g,
+  // URL embedded credentials: scheme://user:pass@host
+  /(\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi,
+  // JSON-style secret fields: "token": "value"
+  /("(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|cookie|private[_-]?key)"\s*:\s*")([^"\r\n]{1,})(")/gi,
+  // Key=value or Key: value pairs (env vars, headers, query strings)
+  /(\b(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|cookie|set-cookie|private[_-]?key)\s*[:=]\s*["']?)([^\s"',;}\r\n]{4,})(["']?)/gi,
+];
+
+/**
+ * Redact credentials, tokens, and secrets from strings, arrays, or plain objects.
+ * Returns { value, redactions } without mutating the input.
+ */
+export function redactSecretsWithCount(input) {
+  let redactions = 0;
+  const seen = new WeakSet();
+
+  function scrubString(str) {
+    let out = str;
+    for (let i = 0; i < SECRET_PATTERNS.length; i++) {
+      const re = SECRET_PATTERNS[i];
+      re.lastIndex = 0;
+      if (i === 1 || i === 2) {
+        out = out.replace(re, (_m, prefix) => {
+          redactions++;
+          return `${prefix}${REDACTED}`;
+        });
+      } else if (i === 5 || i === 6 || i === 7) {
+        out = out.replace(re, (_m, p1, _secret, p3) => {
+          redactions++;
+          return `${p1}${REDACTED}${p3 ?? ""}`;
+        });
+      } else {
+        out = out.replace(re, () => {
+          redactions++;
+          return REDACTED;
+        });
+      }
+    }
+    return out;
+  }
+
+  function walk(val) {
+    if (typeof val === "string") return scrubString(val);
+    if (val === null || val === undefined || typeof val !== "object") return val;
+    if (seen.has(val)) return "[Circular]";
+    seen.add(val);
+    if (Array.isArray(val)) return val.map(walk);
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (SENSITIVE_KEY_RE.test(k) && v !== null && v !== undefined && v !== "") {
+        redactions++;
+        out[k] = REDACTED;
+      } else {
+        out[k] = walk(v);
+      }
+    }
+    return out;
+  }
+
+  return { value: walk(input), redactions };
+}
+
+export function redactSecrets(input) {
+  return redactSecretsWithCount(input).value;
+}
+
+// Zod schemas for parameter validation and MCP integration reuse.
+const shortText = z.string().trim().max(500);
+const itemList = z.array(z.string().trim().min(1).max(300)).max(60);
+
+export const progressSchema = z.object({
+  percent: z.number().min(0).max(100).nullable().optional(),
+  phase: z.string().trim().max(120).nullable().optional(),
+  summary: z.string().trim().max(2000).nullable().optional(),
+}).strict();
+
+export const testResultsSchema = z.object({
+  status: z.enum(TEST_STATUSES).optional(),
+  passed: z.number().int().nonnegative().nullable().optional(),
+  failed: z.number().int().nonnegative().nullable().optional(),
+  skipped: z.number().int().nonnegative().nullable().optional(),
+  command: z.string().trim().max(300).nullable().optional(),
+  summary: z.string().trim().max(1000).nullable().optional(),
+}).strict();
+
+export const checkpointSaveSchema = z.object({
+  taskId: z.string().regex(UUID_RE, "Invalid taskId UUID"),
+  source: z.enum(CHECKPOINT_SOURCES).default("mcp"),
+  trigger: z.enum(CHECKPOINT_TRIGGERS).default("manual"),
+  progress: progressSchema.optional(),
+  completed: itemList.optional(),
+  remaining: itemList.optional(),
+  modifiedFiles: z.array(shortText).max(200).optional(),
+  testResults: testResultsSchema.optional(),
+  note: z.string().trim().max(2000).optional(),
+  directory: z.string().trim().min(1).max(1000).optional(),
+}).strict();
+
+export const checkpointListSchema = z.object({
+  taskId: z.string().regex(UUID_RE, "Invalid taskId UUID"),
+  limit: z.number().int().min(1).max(100).default(20),
+  offset: z.number().int().min(0).default(0),
+  includeInvalid: z.boolean().default(false),
+}).strict();
+
+export const checkpointRecoverSchema = z.object({
+  taskId: z.string().regex(UUID_RE, "Invalid taskId UUID"),
+  directory: z.string().trim().min(1).max(1000).optional(),
+  requireOwner: z.boolean().default(false),
+}).strict();
+
+export const checkpointToolSchemas = Object.freeze({
+  save: checkpointSaveSchema.shape,
+  list: checkpointListSchema.shape,
+  recover: checkpointRecoverSchema.shape,
+});
+
+/**
+ * Resolve OAuth actor identity and verify task ownership / access rules.
+ * - Write operations require a valid OAuth actor matching task.owner, unless
+ *   explicitly invoked by internal "system" for interrupt recovery.
+ * - Read/recover operations require a valid OAuth actor (or "system"); when
+ *   requireOwner is true, actor must also match task.owner.
+ */
+export function resolveActor({ who = null, clientId = null, allowSystem = false } = {}) {
+  if (who === "system") {
+    if (!allowSystem) throw new Error("OAuth client required");
+    return "system";
+  }
+  if (clientId !== null && clientId !== undefined) {
+    return actor(clientId);
+  }
+  if (typeof who === "string" && ACTOR_RE.test(who)) {
+    return who;
+  }
+  throw new Error("OAuth client required");
+}
+
+export function authorizeCheckpointAccess({
+  who = null,
+  clientId = null,
+  task = null,
+  mode = "read",
+  allowSystem = false,
+  requireOwner = false,
+} = {}) {
+  const identity = resolveActor({ who, clientId, allowSystem });
+  if (mode === "write") {
+    if (!task) throw new Error("Task is required to save a checkpoint");
+    if (identity !== "system") {
+      if (!task.owner) throw new Error("Task must be claimed before saving checkpoints");
+      if (task.owner !== identity) {
+        throw new Error("Only the current task owner can save checkpoints");
+      }
+    }
+  } else if (requireOwner && identity !== "system") {
+    if (!task || task.owner !== identity) {
+      throw new Error("Only the current task owner can access this checkpoint");
+    }
+  }
+  return identity;
+}
+
+function runGitReadOnly(cwd, args) {
+  return execFileSync("git", args, {
+    cwd,
+    timeout: 10_000,
+    windowsHide: true,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+/**
+ * Inspect a Git worktree strictly read-only. Never stages, commits, resets,
+ * or modifies any file.
+ */
+export function inspectWorktree(directory) {
+  if (!directory || typeof directory !== "string") {
+    return {
+      status: "missing",
+      staged: [],
+      unstaged: [],
+      untracked: [],
+      all: [],
+      head: null,
+      branch: null,
+      note: "worktree directory not provided",
+    };
+  }
+  if (!fs.existsSync(directory)) {
+    return {
+      status: "unavailable",
+      staged: [],
+      unstaged: [],
+      untracked: [],
+      all: [],
+      head: null,
+      branch: null,
+      note: "worktree directory does not exist",
+    };
+  }
+  try {
+    let head = null;
+    try {
+      head = runGitReadOnly(directory, ["rev-parse", "--verify", "HEAD"]).trim() || null;
+    } catch {
+      head = null;
+    }
+    let branch = null;
+    try {
+      branch = runGitReadOnly(directory, ["branch", "--show-current"]).trim() || null;
+    } catch {
+      branch = null;
+    }
+    const raw = runGitReadOnly(directory, ["status", "--porcelain=v1", "-z"]);
+    const staged = [];
+    const unstaged = [];
+    const untracked = [];
+    const tokens = raw.split("\0");
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i];
+      if (!entry) continue;
+      const xy = entry.slice(0, 2);
+      const filePath = entry.slice(3).replaceAll("\\", "/");
+      if (!filePath) continue;
+      if (xy === "??") {
+        untracked.push(filePath);
+      } else {
+        const x = xy[0];
+        const y = xy[1];
+        if (x && x !== " ") staged.push(filePath);
+        if (y && y !== " ") unstaged.push(filePath);
+        // For renames/copies in -z output, the next NUL-delimited token is the source path.
+        if (x === "R" || x === "C" || y === "R" || y === "C") {
+          i++;
+        }
+      }
+    }
+    const all = [...new Set([...staged, ...unstaged, ...untracked])].sort();
+    return {
+      status: "collected",
+      staged: [...new Set(staged)].sort(),
+      unstaged: [...new Set(unstaged)].sort(),
+      untracked: [...new Set(untracked)].sort(),
+      all,
+      head,
+      branch,
+      note: null,
+    };
+  } catch (err) {
+    return {
+      status: "unavailable",
+      staged: [],
+      unstaged: [],
+      untracked: [],
+      all: [],
+      head: null,
+      branch: null,
+      note: `git inspection failed: ${err?.message ? String(err.message).slice(0, 160) : "unknown error"}`,
+    };
+  }
+}
+
+function normalizeModifiedFiles(explicitFiles, directory) {
+  const worktree = inspectWorktree(directory);
+  if (Array.isArray(explicitFiles) && explicitFiles.length > 0) {
+    const normalized = [...new Set(explicitFiles.map((f) => f.replaceAll("\\", "/")))].sort();
+    if (worktree.status === "collected") {
+      const merged = [...new Set([...worktree.all, ...normalized])].sort();
+      return { ...worktree, all: merged };
+    }
+    return {
+      status: "collected",
+      staged: [],
+      unstaged: normalized,
+      untracked: [],
+      all: normalized,
+      head: worktree.head,
+      branch: worktree.branch,
+      note: worktree.note,
+    };
+  }
+  return worktree;
+}
+
+function buildPayload(parsed, task) {
+  const missingFields = [];
+
+  const progress = {
+    percent: parsed.progress?.percent ?? null,
+    phase: parsed.progress?.phase ?? task?.state ?? null,
+    summary: parsed.progress?.summary ?? parsed.note ?? null,
+  };
+  if (progress.summary === null || progress.summary === "") {
+    missingFields.push("progress.summary");
+  }
+
+  const hasCompleted = Array.isArray(parsed.completed);
+  const completed = hasCompleted ? [...new Set(parsed.completed)] : [];
+  if (!hasCompleted) missingFields.push("completed");
+
+  const hasRemaining = Array.isArray(parsed.remaining);
+  const remaining = hasRemaining ? [...new Set(parsed.remaining)] : [];
+  if (!hasRemaining) missingFields.push("remaining");
+
+  const dir = parsed.directory ?? task?.directory ?? null;
+  const modifiedFiles = normalizeModifiedFiles(parsed.modifiedFiles, dir);
+  if (modifiedFiles.status !== "collected") {
+    missingFields.push("modifiedFiles");
+  }
+
+  const hasTestResults = Boolean(parsed.testResults && Object.keys(parsed.testResults).length > 0);
+  const testResults = hasTestResults
+    ? {
+        status: parsed.testResults.status ?? "missing",
+        passed: parsed.testResults.passed ?? null,
+        failed: parsed.testResults.failed ?? null,
+        skipped: parsed.testResults.skipped ?? null,
+        command: parsed.testResults.command ?? null,
+        summary: parsed.testResults.summary ?? null,
+      }
+    : {
+        status: "missing",
+        passed: null,
+        failed: null,
+        skipped: null,
+        command: null,
+        summary: null,
+      };
+  if (!hasTestResults || testResults.status === "missing") {
+    missingFields.push("testResults");
+  }
+
+  return {
+    schemaVersion: CHECKPOINT_SCHEMA_VERSION,
+    taskRev: typeof task?.rev === "number" ? task.rev : null,
+    taskState: task?.state ?? null,
+    progress,
+    completed,
+    remaining,
+    modifiedFiles,
+    testResults,
+    note: parsed.note ?? null,
+    missingFields,
+  };
+}
+
+function isValidCheckpointBody(body) {
+  if (!body || typeof body !== "object") return false;
+  if (body.schemaVersion !== CHECKPOINT_SCHEMA_VERSION) return false;
+  if (!body.progress || typeof body.progress !== "object") return false;
+  if (!Array.isArray(body.completed) || !Array.isArray(body.remaining)) return false;
+  if (!body.modifiedFiles || typeof body.modifiedFiles !== "object" || !Array.isArray(body.modifiedFiles.all)) {
+    return false;
+  }
+  if (!body.testResults || typeof body.testResults !== "object") return false;
+  if (!Array.isArray(body.missingFields)) return false;
+  return true;
+}
+
+function parseRow(row) {
+  if (!row) return null;
+  try {
+    const body = JSON.parse(row.body);
+    const valid = row.valid === 1 && isValidCheckpointBody(body);
+    const sanitized = valid ? redactSecrets(body) : null;
+    return {
+      id: row.id,
+      taskId: row.task,
+      seq: row.seq,
+      createdAt: row.created_at,
+      actor: row.actor,
+      source: row.source,
+      trigger: row.trigger,
+      valid,
+      redactions: row.redactions ?? 0,
+      payload: sanitized,
+    };
+  } catch {
+    return {
+      id: row.id,
+      taskId: row.task,
+      seq: row.seq,
+      createdAt: row.created_at,
+      actor: row.actor,
+      source: row.source,
+      trigger: row.trigger,
+      valid: false,
+      redactions: row.redactions ?? 0,
+      payload: null,
+    };
+  }
+}
+
+export class CheckpointStore {
+  /**
+   * Accepts either an existing SQLite DatabaseSync (`db`, e.g. board.db) or a
+   * `dataDir` (opens `<dataDir>/collaboration/board.sqlite`).
+   * Does not alter existing `tasks` or `events` tables.
+   */
+  constructor({ db = null, dataDir = null, dbPath = null } = {}) {
+    if (db) {
+      this.db = db;
+      this.ownsDb = false;
+    } else {
+      const target = dbPath ?? (dataDir ? path.join(dataDir, "collaboration", "board.sqlite") : null);
+      if (!target) throw new Error("CheckpointStore requires db, dbPath, or dataDir");
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      this.db = new DatabaseSync(target);
+      this.ownsDb = true;
+    }
+    this.closed = false;
+    this.db.exec(`
+      PRAGMA busy_timeout=5000;
+      CREATE TABLE IF NOT EXISTS checkpoints (
+        task TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        id TEXT UNIQUE NOT NULL,
+        created_at TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        source TEXT NOT NULL,
+        trigger TEXT NOT NULL,
+        valid INTEGER NOT NULL DEFAULT 1,
+        redactions INTEGER NOT NULL DEFAULT 0,
+        body TEXT NOT NULL,
+        PRIMARY KEY (task, seq)
+      );
+      CREATE INDEX IF NOT EXISTS idx_checkpoints_task_created ON checkpoints(task, seq DESC);
+    `);
+  }
+
+  /**
+   * Save a redacted checkpoint atomically. Enforces OAuth identity, task
+   * ownership, and schema validation.
+   */
+  save({ who = null, clientId = null, task, allowSystem = false, ...input }) {
+    if (this.closed) throw new Error("CheckpointStore is closed");
+    const parsed = checkpointSaveSchema.parse({
+      ...input,
+      taskId: input.taskId ?? task?.id,
+    });
+    if (task && task.id && task.id !== parsed.taskId) {
+      throw new Error("taskId does not match provided task");
+    }
+    const isSystemTrigger = allowSystem && parsed.source === "system" && who === "system";
+    const identity = authorizeCheckpointAccess({
+      who,
+      clientId,
+      task,
+      mode: "write",
+      allowSystem: isSystemTrigger,
+    });
+
+    const rawPayload = buildPayload(parsed, task);
+    const { value: redactedPayload, redactions } = redactSecretsWithCount(rawPayload);
+    const id = randomUUID();
+    const createdAt = new Date().toISOString();
+    const serialized = JSON.stringify(redactedPayload);
+
+    // Atomic sequence assignment via BEGIN IMMEDIATE prevents concurrent write collisions.
+    let seq;
+    let attempts = 0;
+    while (true) {
+      attempts++;
+      try {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+          const row = this.db
+            .prepare("SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM checkpoints WHERE task = ?")
+            .get(parsed.taskId);
+          seq = (row?.maxSeq ?? 0) + 1;
+          this.db
+            .prepare(
+              "INSERT INTO checkpoints (task, seq, id, created_at, actor, source, trigger, valid, redactions, body) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+            )
+            .run(parsed.taskId, seq, id, createdAt, identity, parsed.source, parsed.trigger, redactions, serialized);
+          this.db.exec("COMMIT");
+          break;
+        } catch (err) {
+          try { this.db.exec("ROLLBACK"); } catch {}
+          throw err;
+        }
+      } catch (err) {
+        const msg = String(err?.message ?? "");
+        if (attempts < 5 && (msg.includes("SQLITE_BUSY") || msg.includes("database is locked"))) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    return {
+      id,
+      taskId: parsed.taskId,
+      seq,
+      createdAt,
+      actor: identity,
+      source: parsed.source,
+      trigger: parsed.trigger,
+      valid: true,
+      redactions,
+      payload: redactedPayload,
+    };
+  }
+
+  /**
+   * List checkpoint history for a task (newest first).
+   */
+  list({ who = null, clientId = null, task = null, allowSystem = false, ...input }) {
+    if (this.closed) throw new Error("CheckpointStore is closed");
+    const parsed = checkpointListSchema.parse({
+      ...input,
+      taskId: input.taskId ?? task?.id,
+    });
+    authorizeCheckpointAccess({ who, clientId, task, mode: "read", allowSystem });
+
+    const rows = this.db
+      .prepare(
+        "SELECT task, seq, id, created_at, actor, source, trigger, valid, redactions, body FROM checkpoints WHERE task = ? ORDER BY seq DESC LIMIT ? OFFSET ?",
+      )
+      .all(parsed.taskId, parsed.limit, parsed.offset);
+    const totalRow = this.db
+      .prepare("SELECT COUNT(*) AS total FROM checkpoints WHERE task = ?")
+      .get(parsed.taskId);
+    const parsedRows = rows.map(parseRow);
+    const checkpoints = parsed.includeInvalid ? parsedRows : parsedRows.filter((r) => r.valid);
+
+    return {
+      taskId: parsed.taskId,
+      total: totalRow?.total ?? 0,
+      checkpoints,
+    };
+  }
+
+  /**
+   * Return the latest valid checkpoint for a task, along with how many newer
+   * invalid/corrupted rows were skipped.
+   */
+  latestValid(taskId) {
+    if (this.closed) throw new Error("CheckpointStore is closed");
+    if (!UUID_RE.test(taskId)) throw new Error("Invalid taskId UUID");
+    const rows = this.db
+      .prepare(
+        "SELECT task, seq, id, created_at, actor, source, trigger, valid, redactions, body FROM checkpoints WHERE task = ? ORDER BY seq DESC",
+      )
+      .all(taskId);
+    let skippedInvalid = 0;
+    for (const row of rows) {
+      const parsed = parseRow(row);
+      if (parsed?.valid) {
+        return { checkpoint: parsed, skippedInvalid, totalRecords: rows.length };
+      }
+      skippedInvalid++;
+    }
+    return { checkpoint: null, skippedInvalid, totalRecords: rows.length };
+  }
+
+  /**
+   * Build a recovery snapshot combining the latest valid checkpoint (plus
+   * cumulative completed steps across valid history) with a live read-only
+   * Git worktree inspection. Never commits or overwrites files.
+   */
+  recover({ who = null, clientId = null, task = null, allowSystem = false, ...input }) {
+    if (this.closed) throw new Error("CheckpointStore is closed");
+    const parsed = checkpointRecoverSchema.parse({
+      ...input,
+      taskId: input.taskId ?? task?.id,
+    });
+    authorizeCheckpointAccess({
+      who,
+      clientId,
+      task,
+      mode: "read",
+      allowSystem,
+      requireOwner: parsed.requireOwner,
+    });
+
+    const dir = parsed.directory ?? task?.directory ?? null;
+    const worktree = inspectWorktree(dir);
+    const { checkpoint, skippedInvalid, totalRecords } = this.latestValid(parsed.taskId);
+
+    // Aggregate completed steps across all valid checkpoints to prevent duplicate work.
+    const allValidRows = this.db
+      .prepare(
+        "SELECT task, seq, id, created_at, actor, source, trigger, valid, redactions, body FROM checkpoints WHERE task = ? AND valid = 1 ORDER BY seq ASC",
+      )
+      .all(parsed.taskId)
+      .map(parseRow)
+      .filter((r) => r?.valid);
+
+    const completedSet = new Set();
+    for (const rec of allValidRows) {
+      for (const step of rec.payload.completed) completedSet.add(step);
+    }
+    const completedSteps = [...completedSet];
+
+    if (!checkpoint) {
+      const missingFields = ["checkpoint"];
+      if (worktree.status !== "collected") missingFields.push("modifiedFiles");
+      return {
+        taskId: parsed.taskId,
+        status: "no_checkpoint",
+        skippedInvalid,
+        totalRecords,
+        latestCheckpoint: null,
+        completedSteps: [],
+        remainingSteps: [],
+        testResults: { status: "missing", passed: null, failed: null, skipped: null, command: null, summary: null },
+        worktree,
+        worktreeDiff: {
+          addedSinceCheckpoint: worktree.all,
+          removedSinceCheckpoint: [],
+          unchanged: [],
+        },
+        missingFields,
+        resumeGuidance:
+          worktree.all.length > 0
+            ? `No valid checkpoint found; inspect ${worktree.all.length} uncommitted file(s) in the worktree before proceeding.`
+            : "No valid checkpoint found; start from the task specification.",
+      };
+    }
+
+    const cpFiles = new Set(checkpoint.payload.modifiedFiles.all);
+    const liveFiles = new Set(worktree.all);
+    const addedSinceCheckpoint = [...liveFiles].filter((f) => !cpFiles.has(f)).sort();
+    const removedSinceCheckpoint = [...cpFiles].filter((f) => !liveFiles.has(f)).sort();
+    const unchanged = [...liveFiles].filter((f) => cpFiles.has(f)).sort();
+
+    // Filter out steps already completed in any valid checkpoint to avoid repeating work.
+    const remainingSteps = checkpoint.payload.remaining.filter((s) => !completedSet.has(s));
+
+    const missingFields = [...checkpoint.payload.missingFields];
+    if (worktree.status !== "collected" && !missingFields.includes("modifiedFiles")) {
+      missingFields.push("modifiedFiles");
+    }
+
+    const guidanceParts = [
+      `Resume from checkpoint #${checkpoint.seq} (${checkpoint.source}/${checkpoint.trigger} at ${checkpoint.createdAt}).`,
+    ];
+    if (completedSteps.length > 0) {
+      guidanceParts.push(`Skip ${completedSteps.length} already-completed step(s).`);
+    }
+    if (remainingSteps.length > 0) {
+      guidanceParts.push(`Continue with ${remainingSteps.length} remaining step(s).`);
+    }
+    if (addedSinceCheckpoint.length > 0 || removedSinceCheckpoint.length > 0) {
+      guidanceParts.push(
+        `Worktree changed since checkpoint (+${addedSinceCheckpoint.length}/-${removedSinceCheckpoint.length} files); review diff before editing.`,
+      );
+    }
+    if (skippedInvalid > 0) {
+      guidanceParts.push(`Skipped ${skippedInvalid} newer invalid checkpoint record(s).`);
+    }
+
+    return {
+      taskId: parsed.taskId,
+      status: "recovered",
+      skippedInvalid,
+      totalRecords,
+      latestCheckpoint: checkpoint,
+      completedSteps,
+      remainingSteps,
+      testResults: checkpoint.payload.testResults,
+      worktree,
+      worktreeDiff: {
+        addedSinceCheckpoint,
+        removedSinceCheckpoint,
+        unchanged,
+      },
+      missingFields,
+      resumeGuidance: guidanceParts.join(" "),
+    };
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.ownsDb) this.db.close();
+  }
+}
+
+/**
+ * Parse optional structured hints from a free-text note or Codex summary
+ * (e.g., "Done: ...; Remaining: ...; Tests: 10 passed, 0 failed") so automatic
+ * hooks populate fields when present and clearly mark missing ones otherwise.
+ */
+export function extractStructuredHints(text) {
+  if (typeof text !== "string" || !text.trim()) return {};
+  const out = {};
+  const lines = text.split(/\r?\n/);
+  const completed = [];
+  const remaining = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const doneMatch = line.match(/^(?:done|completed|已完成)\s*[:：]\s*(.+)$/i);
+    if (doneMatch) {
+      completed.push(...doneMatch[1].split(/[;；]/).map((s) => s.trim()).filter(Boolean));
+      continue;
+    }
+    const remMatch = line.match(/^(?:remaining|todo|next|剩余|待办)\s*[:：]\s*(.+)$/i);
+    if (remMatch) {
+      remaining.push(...remMatch[1].split(/[;；]/).map((s) => s.trim()).filter(Boolean));
+      continue;
+    }
+  }
+  if (completed.length > 0) out.completed = completed;
+  if (remaining.length > 0) out.remaining = remaining;
+
+  const pctMatch = text.match(/\b(100|[1-9]?\d)\s*%/);
+  if (pctMatch) {
+    out.progress = { percent: Number(pctMatch[1]) };
+  }
+
+  const testMatch = text.match(/(\d+)\s*(?:passed|通过)(?:[^\n\d]*(\d+)\s*(?:failed|失败))?(?:[^\n\d]*(\d+)\s*(?:skipped|跳过))?/i);
+  if (testMatch) {
+    const passed = Number(testMatch[1]);
+    const failed = testMatch[2] !== undefined ? Number(testMatch[2]) : 0;
+    const skipped = testMatch[3] !== undefined ? Number(testMatch[3]) : 0;
+    out.testResults = {
+      status: failed > 0 ? "failed" : skipped > 0 ? "partial" : "passed",
+      passed,
+      failed,
+      skipped,
+      summary: testMatch[0],
+    };
+  }
+  return out;
+}
+
+const WEB_ACTION_TRIGGER = Object.freeze({
+  progress: "progress",
+  handoff: "handoff",
+  complete: "complete",
+  cancel: "interrupt",
+});
+
+const CODEX_STATE_TRIGGER = Object.freeze({
+  review: "phase_end",
+  failed: "interrupt",
+  stopped: "interrupt",
+  interrupted: "interrupt",
+});
+
+/**
+ * Event hooks for the integration task to wire into Board (Web AI updates) and
+ * Codex runner (JSONL turn events, completion, and catchable interrupts).
+ * Hooks are fault-isolated: they return { ok, checkpoint, error } and never
+ * throw into callers unless throwOnError is explicitly true.
+ */
+export function createCheckpointHooks(store, { throwOnError = false } = {}) {
+  function safeSave(args) {
+    try {
+      const checkpoint = store.save(args);
+      return { ok: true, checkpoint, error: null };
+    } catch (err) {
+      if (throwOnError) throw err;
+      return { ok: false, checkpoint: null, error: err?.message ?? String(err) };
+    }
+  }
+
+  return {
+    /**
+     * Wire into Board.update() after progress / handoff / complete / cancel.
+     */
+    onWebUpdate({ task, who = null, clientId = null, action, note = "", details = {} }) {
+      const trigger = WEB_ACTION_TRIGGER[action];
+      if (!trigger) return { ok: true, checkpoint: null, error: null, skipped: true };
+      const hints = extractStructuredHints(note);
+      return safeSave({
+        who: who ?? task?.owner ?? null,
+        clientId,
+        task,
+        taskId: task?.id,
+        source: "mcp",
+        trigger,
+        progress: {
+          percent: details.progress?.percent ?? hints.progress?.percent ?? (action === "complete" ? 100 : null),
+          phase: details.progress?.phase ?? task?.state ?? action,
+          summary: details.progress?.summary ?? (note || null),
+        },
+        completed: details.completed ?? hints.completed,
+        remaining: details.remaining ?? hints.remaining,
+        modifiedFiles: details.modifiedFiles,
+        testResults: details.testResults ?? hints.testResults,
+        note: note || undefined,
+        directory: details.directory ?? task?.directory,
+      });
+    },
+
+    /**
+     * Wire into runner.mjs JSONL stream for phase-level Codex auto-checkpoints.
+     */
+    onCodexEvent({ task, who = null, clientId = null, event }) {
+      if (!event || typeof event !== "object") {
+        return { ok: true, checkpoint: null, error: null, skipped: true };
+      }
+      if (event.type !== "turn.completed" && event.type !== "turn.failed") {
+        return { ok: true, checkpoint: null, error: null, skipped: true };
+      }
+      const trigger = event.type === "turn.failed" ? "interrupt" : "phase_end";
+      const summary =
+        typeof event.summary === "string"
+          ? event.summary
+          : event.type === "turn.failed"
+            ? `Codex turn failed${event.error ? `: ${String(event.error).slice(0, 300)}` : ""}`
+            : "Codex turn completed";
+      const hints = extractStructuredHints(summary);
+      return safeSave({
+        who: who ?? task?.owner ?? null,
+        clientId,
+        task,
+        taskId: task?.id,
+        source: "codex",
+        trigger,
+        progress: {
+          percent: hints.progress?.percent ?? null,
+          phase: event.type,
+          summary,
+        },
+        completed: hints.completed,
+        remaining: hints.remaining,
+        testResults: hints.testResults,
+        note: summary,
+        directory: task?.directory,
+      });
+    },
+
+    /**
+     * Wire into Board.route() finish callback when Codex finishes or aborts.
+     */
+    onCodexFinish({ task, who = null, clientId = null, state, result = "", error = null }) {
+      const trigger = CODEX_STATE_TRIGGER[state] ?? "phase_end";
+      const text = typeof result === "string" && result.trim()
+        ? result
+        : error
+          ? `Codex ${state}: ${String(error).slice(0, 500)}`
+          : `Codex finished with state=${state}`;
+      const hints = extractStructuredHints(text);
+      return safeSave({
+        who: who ?? task?.owner ?? null,
+        clientId,
+        task,
+        taskId: task?.id,
+        source: "codex",
+        trigger,
+        progress: {
+          percent: hints.progress?.percent ?? null,
+          phase: state,
+          summary: text.slice(0, 2000),
+        },
+        completed: hints.completed,
+        remaining: hints.remaining,
+        testResults: hints.testResults,
+        note: text.slice(0, 2000),
+        directory: task?.directory,
+      });
+    },
+
+    /**
+     * Wire into Board startup recovery or process/signal interrupt handlers.
+     */
+    onInterrupt({ task, who = "system", clientId = null, source = "system", reason = "interrupted" }) {
+      const allowSystem = who === "system" && source === "system";
+      return safeSave({
+        who,
+        clientId,
+        allowSystem,
+        task,
+        taskId: task?.id,
+        source,
+        trigger: "interrupt",
+        progress: {
+          percent: null,
+          phase: "interrupted",
+          summary: reason,
+        },
+        note: reason,
+        directory: task?.directory,
+      });
+    },
+  };
+}

@@ -1,5 +1,22 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25 | 任务检查点模块（Checkpoint，任务 fbf61100）
+
+- **交付文件**：仅改动 `src/collab/checkpoint.mjs`、`test/collab-checkpoint.test.mjs` 与本小节，开发在独立 worktree `collab/fbf61100-b2ca-4bf2-8786-c03149246ea4`（基线 `41619ee`）完成；未自动合并、推送、部署或重启服务，未改写其他任务记录。
+- **核心接口（供集成任务接线）**：
+  - `CheckpointStore({ db | dataDir | dbPath })`：复用现有 `board.sqlite`（新增独立 `checkpoints` 表与索引，不动既有 `tasks`/`events` 表），支持 `save()`、`list()`、`latestValid(taskId)`、`recover()`、`close()`。并发写入通过 `BEGIN IMMEDIATE` 原子分配递增 `seq` 并在锁竞争时重试。
+  - `createCheckpointHooks(store, { throwOnError })`：为两条执行路径提供容错隔离的事件接入点——`onWebUpdate`（接入 `Board.update` 的 `progress`/`handoff`/`complete`/`cancel`，注意 `handoff` 需传入清理 `owner` 前的 task 快照）、`onCodexEvent`（接入 `runner.mjs` JSONL 的 `turn.completed`/`turn.failed`）、`onCodexFinish`（接入 `Board.route` 结束回调 `review`/`failed`/`stopped`/`interrupted`）、`onInterrupt`（接入服务重启恢复或中断信号，支持内部 `who="system", source="system"`）。
+  - `checkpointToolSchemas`（`save`/`list`/`recover` 的 Zod schema）、`inspectWorktree(directory)`、`redactSecrets(input)` / `redactSecretsWithCount(input)`、`authorizeCheckpointAccess()`、`extractStructuredHints(text)`。
+- **安全与边界**：
+  - **脱敏**：持久化入库和读取共享前均执行 `redactSecretsWithCount`，过滤 Bearer/Basic、JWT、常见云/模型/GitHub/Google/AWS/Slack Token、PEM 私钥、URL 内嵌凭据、JSON 与键值格式密码/密钥及敏感对象键，并记录 `redactions` 计数（绝不存原值）。
+  - **只读工作树**：`inspectWorktree` 仅执行只读 `git rev-parse`、`git branch --show-current`、`git status --porcelain=v1 -z`，绝不自动 `add`/`commit`/`reset`/`checkout` 或覆盖任何未提交代码。
+  - **鉴权与兼容**：写操作强制校验 OAuth 身份与当前任务 `owner`（仅 `onInterrupt` 显式允许 `system`）；读/恢复要求合法 OAuth 身份并支持 `requireOwner: true`；支持旧版无 `spec` 任务行及无检查点历史的任务。
+- **恢复与失败行为**：
+  - 每次保存显式标注 `missingFields`（如缺少 `progress.summary`/`completed`/`remaining`/`modifiedFiles`/`testResults` 时不静默猜测）。
+  - `recover()` 从最新有效记录恢复（自动跳过最新位置损坏的 JSON 或 `valid=0` 记录并上报 `skippedInvalid`），合并全历史有效 `completedSteps` 并从 `remainingSteps` 中剔除已完成项避免重复开发，同时对比检查点文件列表与实时工作树生成 `worktreeDiff`（`addedSinceCheckpoint`/`removedSinceCheckpoint`/`unchanged`）及 `resumeGuidance`；无有效检查点时返回 `status: "no_checkpoint"` 与实时工作树状态。
+  - 事件钩子默认捕获异常返回 `{ ok: false, error }`，不会因检查点失败拖垮主流程。
+- **测试证据**：在独立 worktree 内运行 `npm test`（63 项：60 通过、0 失败、3 跳过；跳过项为 `test/admin-controller.test.mjs` 中原有的 3 个 native ping-only 构建用例）。新增 `test/collab-checkpoint.test.mjs` 6 项专项测试全部通过，覆盖双路径自动采集与缺失标注、损坏记录跳过与工作树恢复、敏感信息脱敏、双句柄 20 并发写入、中断前后工作树零改动验证、OAuth/所有权/参数校验与旧版表行兼容。
+
 ## 2026-12-25 | Lease 内部接口（f18ff457）
 
 - Board 领取时持久化 lease.generation、heartbeatAt、expiresAt（Unix 毫秒），默认 10 分钟，可用构造选项 leaseMs 调整。list/inspect 返回 leaseState，过期不释放目录。重启按原期限判断，旧版已领取任务首次启动补一次租约并推进 rev，running 转 interrupted，禁止直接重跑。
