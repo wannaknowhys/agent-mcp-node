@@ -314,3 +314,16 @@ test("runner parses CLI JSON failures conservatively and keeps its string succes
   ], 0));
   assert.equal(reply, "fixture result");
 });
+
+test("quota exhaustion observed during a model retry persists a quota gate even after an unknown read", t => {
+  const env = setup(t);
+  const task = env.task();
+  env.fail(task, env.start(task), new ExecutionFailure("model_unavailable", {notStarted: true}));
+  env.advance(10);
+  const exhausted = env.poll(task, {...runtime, usage: env.usage("exhausted")});
+  assert.equal(exhausted.reason, "quota_exhausted");
+  env.advance(10);
+  assert.equal(env.poll(task, {...runtime, usage: undefined}).reason, "quota_unknown");
+  env.advance(10);
+  assert.ok(env.poll(task, {...runtime, usage: env.usage("available")}).dispatch);
+});

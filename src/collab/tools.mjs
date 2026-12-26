@@ -135,7 +135,7 @@ export function registerCollaboration(board, server, register, audit, authContex
     (_, a, auth) => integration.takeover(auth, a));
 
   tool("collab_queue",
-    "Inspect or manage the restricted fallback queue (list waiting/ready items, check status, poll due retries, cancel waiting retry, or reconcile blocked execution after stop and worktree review).",
+    "Inspect or manage the restricted fallback queue (list waiting/ready items, check status, poll due retries, cancel waiting retry, or reconcile blocked execution after stop and worktree review). For quota recovery poll only with a prompt and fresh account-bound permission; nextActions provides safe alternatives. Cancel waiting or reconcile blocked execution before switching to direct MCP.",
     {
       action: z.enum(["list", "status", "poll", "cancel", "reconcile"]).optional(),
       id: id.optional(),
@@ -150,7 +150,7 @@ export function registerCollaboration(board, server, register, audit, authContex
     (_, a, auth) => integration.queue(auth, a));
 
   tool("collab_usage",
-    "Return observable local Codex CLI quota and usage status. Returns status 'unknown' whenever authoritative fresh quota telemetry is unavailable; never infers quota from the model catalog.",
+    "Read local Codex app-server account quota (no inference prompt or credit redemption). Reports available/exhausted only from fresh backend ordinaryUsageAllowed bound to the authenticated account, otherwise unknown with manual review options. Never infers quota from percent, model catalog or reset time.",
     {},
     (_, _a, auth) => integration.usage(auth));
 }

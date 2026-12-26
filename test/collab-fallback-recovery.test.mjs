@@ -488,3 +488,74 @@ test("OAuth multi-client HTTP /mcp loopback enforces poll prompt check, reconcil
     authStore.close();
   }
 });
+
+test("usage accepts an asynchronously observed timestamp and reports an unavailable provider safely", async t => {
+  let now = 1000;
+  let unavailable = false;
+  const { integration } = setup(t, { clock: () => now }, {
+    getQuotaObservation: async () => {
+      now += 100;
+      if (unavailable) throw Error("secret diagnostic");
+      const accountKey = "codex_acct_verified_0001";
+      return { accountKey, usage: { source: "quota", accountKey, observedAt: now, status: "available" } };
+    }
+  });
+  assert.equal((await integration.usage(authA)).status, "available");
+  unavailable = true;
+  const result = await integration.usage(authA);
+  assert.equal(result.status, "unknown");
+  assert.equal(result.reason, "quota_source_unavailable");
+  assert.doesNotMatch(JSON.stringify(result), /secret diagnostic/);
+});
+
+test("direct MCP cannot bypass a pending quota retry, but explicit cancellation allows safe auto fallback", async t => {
+  const { board, integration } = setup(t, {}, {
+    getQuotaObservation: async () => {
+      const accountKey = "codex_acct_verified_0001";
+      return { accountKey, usage: { source: "quota", accountKey, observedAt: Date.now(), status: "exhausted" } };
+    }
+  });
+  const task = board.create(whoA, { project: PROJECT, title: "Direct fallback", requestId: "quota-direct" });
+  const claimed = board.update(whoA, { id: task.id, rev: task.rev, action: "claim" });
+  const args = { id: claimed.id, rev: claimed.rev, reason: "Quota fallback" };
+  const queued = await integration.route(authA, {
+    ...args, complexity: "complex", model: "codex-mini", effort: "high", prompt: "Do work"
+  });
+  assert.equal(queued.fallback.state, "waiting");
+  assert.ok(queued.fallback.nextActions.includes("cancel_waiting"));
+  await assert.rejects(integration.route(authA, { ...args, complexity: "simple" }), /Fallback pending/);
+  await integration.queue(authA, { ...args, action: "cancel" });
+  const direct = await integration.route(authA, { ...args, complexity: "simple" });
+  assert.equal(direct.route, "mcp");
+  assert.equal((await integration.queue(authA, { id: task.id, rev: direct.rev, action: "status" })).state, "stopped");
+});
+
+test("reconcile cannot release a dispatch reservation while Board.route is awaiting model validation", async t => {
+  let resolveModels;
+  let validationEntered;
+  const entered = new Promise(resolve => { validationEntered = resolve; });
+  let calls = 0, runs = 0;
+  const { board, integration } = setup(t, {
+    models: async () => {
+      if (++calls === 1) return fakeModels;
+      validationEntered();
+      return new Promise(resolve => { resolveModels = resolve; });
+    },
+    run: async () => { runs++; return "done"; }
+  });
+  const task = board.create(whoA, { project: PROJECT, title: "Reservation", requestId: "pending-reconcile" });
+  const claimed = board.update(whoA, { id: task.id, rev: task.rev, action: "claim" });
+  const args = { id: claimed.id, rev: claimed.rev, reason: "Route" };
+  const routed = integration.route(authA, {
+    ...args, complexity: "complex", model: "codex-mini", effort: "high", prompt: "Do work"
+  });
+  await entered;
+  try {
+    assert.equal((await integration.queue(authA, { ...args, action: "status" })).state, "running");
+    await assert.rejects(integration.queue(authA, { ...args, action: "reconcile",
+      executionStopped: true, worktreeReviewed: true }), /execution is still running/);
+  } finally { resolveModels(fakeModels); }
+  assert.equal((await routed).dispatched, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(runs, 1);
+});

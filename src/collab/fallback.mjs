@@ -85,7 +85,8 @@ function transition(entry, changes) {
 
 function dispatch(entry, route) {
   const lease = randomUUID();
-  const next = transition(entry, {...route, state: "running", attempt: entry.attempt + 1, lease});
+  const next = transition(entry, {...route, state: "running", attempt: entry.attempt + 1, lease,
+    quotaSince: undefined});
   next.value.dispatch = {lease, model: route.model, effort: route.effort};
   return next;
 }
@@ -196,10 +197,14 @@ export class Fallback {
       if (runtime.cli === "unavailable") return cliUnavailable(entry, spec);
       if (spec.execution === "mcp") return cliUnavailable(entry, spec);
       const quota = quotaStatus(runtime.usage, runtime.accountKey, now);
-      const defer = (reason, due = 0) => transition(entry, {state: "waiting", reason,
-        retryAt: Math.max(now + this.baseDelayMs, due)});
-      if (quota.status === "exhausted") return defer("quota_exhausted", quota.resetAt);
-      if (entry.kind === "quota" && (quota.status !== "available" || runtime.usage.observedAt <= entry.quotaSince)) {
+      const defer = (reason, due = 0, extra = {}) => transition(entry, {state: "waiting", reason,
+        retryAt: Math.max(now + this.baseDelayMs, due), ...extra});
+      // A quota failure discovered during ANY retry (e.g. model or network
+      // failure) must persist the gate. A later unknown read cannot clear it.
+      if (quota.status === "exhausted") return defer("quota_exhausted", quota.resetAt,
+        {quotaSince: Math.max(entry.quotaSince ?? 0, runtime.usage.observedAt)});
+      if ((entry.kind === "quota" || entry.quotaSince !== undefined) &&
+          (quota.status !== "available" || runtime.usage.observedAt <= (entry.quotaSince ?? now))) {
         return defer("quota_unknown");
       }
       if (runtime.cli !== "available") return defer("cli_status_unknown");

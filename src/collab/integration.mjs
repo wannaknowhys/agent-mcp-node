@@ -13,7 +13,9 @@ import {
   verifyProcessRecordStoppedFromSnapshot,
 } from "./lease-guard.mjs";
 import { routeOptions } from "./spec.mjs";
-import { detectCodexAccountKey, quotaStatus } from "./usage.mjs";
+import { quotaStatus } from "./usage.mjs";
+import { createQuotaProvider } from "./usage-provider.mjs";
+import { permitsMcpEvaluation } from "./routing.mjs";
 
 export class ProcessTracker {
   constructor({ store = null, inspector = null, clock = Date.now } = {}) {
@@ -289,9 +291,18 @@ export class CollabIntegration {
       now: board.clock,
       ...(options.fallback ?? {})
     });
-    this.getUsage = options.getUsage ?? (() => null);
+    // Queue reservation precedes the async Board.route model check. A
+    // reconcile during that gap must not release the still-live reservation.
+    this.pendingDispatches = new Set();
     this.getCliStatus = options.getCliStatus ?? defaultCliStatus;
-    this.getAccountKey = options.getAccountKey ?? (() => detectCodexAccountKey());
+    // Keep injectable legacy test/custom adapters, but production reads the
+    // account and quota from a single authenticated app-server observation.
+    this.getQuotaObservation = options.getQuotaObservation ??
+      (options.getAccountKey || options.getUsage ? async () => {
+        const accountKey = await options.getAccountKey?.();
+        const usage = accountKey ? await options.getUsage?.(accountKey) : null;
+        return { accountKey, usage };
+      } : createQuotaProvider({ clock: board.clock }));
 
     // Wire lifecycle hooks onto the Board instance
     board.checkpointHooks = this.checkpointHooks;
@@ -317,10 +328,24 @@ export class CollabIntegration {
     }
   }
 
+  async _quotaContext(cli) {
+    if (cli !== "available") return { quotaReason: "cli_unavailable" };
+    try {
+      const observation = await this.getQuotaObservation();
+      const accountKey = typeof observation?.accountKey === "string" &&
+        /^[A-Za-z0-9_][\w.-]{0,119}$/.test(observation.accountKey) &&
+        observation.accountKey !== "unknown" ? observation.accountKey : undefined;
+      const usage = accountKey ? observation.usage : null;
+      return { accountKey, usage, quotaReason: observation?.reason ??
+        (quotaStatus(usage, accountKey, this.board.clock()).status === "unknown"
+          ? "quota_observation_unavailable" : null) };
+    } catch {
+      return { quotaReason: "quota_source_unavailable" };
+    }
+  }
+
   async _runtimeContext() {
     const cli = await this.getCliStatus();
-    const rawAccount = cli === "available" ? await this.getAccountKey() : undefined;
-    const accountKey = typeof rawAccount === "string" && rawAccount.trim() ? rawAccount.trim() : undefined;
     let models = [];
     if (cli === "available") {
       try {
@@ -332,8 +357,29 @@ export class CollabIntegration {
         models = [];
       }
     }
-    const usage = accountKey ? await this.getUsage(accountKey) : null;
+    const { accountKey, usage } = await this._quotaContext(cli);
     return { accountKey, cli, models, usage };
+  }
+
+  _queueTask(who, args) {
+    const task = this.board.get(args.id);
+    if (task.owner !== who || task.rev !== args.rev) throw Error("Current task owner and revision required");
+    requireActive(task, this.board.clock());
+    return task;
+  }
+
+  _fallbackGuidance(task, decision) {
+    const spec = { execution: "auto", model: "auto", reasoningEffort: "auto", ...task.spec };
+    if (decision.state === "blocked" || decision.state === "running") {
+      return { ...decision, nextActions: ["inspect_execution", "review_worktree", "reconcile_after_stop"] };
+    }
+    if (decision.state === "waiting" || decision.state === "unknown") {
+      return { ...decision, nextActions: ["wait_for_verified_quota", "manual_review",
+        ...(permitsMcpEvaluation(spec) ? [
+          ...(decision.state === "waiting" ? ["cancel_waiting"] : []), "evaluate_direct_mcp"
+        ] : [])] };
+    }
+    return decision;
   }
 
   _readFallbackEntry(taskId) {
@@ -765,13 +811,17 @@ export class CollabIntegration {
     }
 
     if (action === "status") {
-      return this.fallback.status(auth, { id: args.id, rev: args.rev });
+      const current = this.fallback.status(auth, { id: args.id, rev: args.rev });
+      return this._fallbackGuidance(this.board.get(args.id), current);
     }
     if (action === "cancel") {
+      this._queueTask(who, args);
       return this.fallback.cancel(auth, { id: args.id, rev: args.rev });
     }
     if (action === "reconcile") {
-      if (this.board.jobs.has(args.id) || this.tracker.isAlive(args.id)) {
+      const task = this._queueTask(who, args);
+      this.board.assertNoInflight(task, "fallback reconciliation");
+      if (this.pendingDispatches.has(args.id) || this.board.jobs.has(args.id) || this.tracker.isAlive(args.id)) {
         throw Error("Cannot reconcile while local execution is still running");
       }
       return this.fallback.reconcile(auth, {
@@ -783,6 +833,7 @@ export class CollabIntegration {
       });
     }
     if (action === "poll") {
+      this._queueTask(who, args);
       const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
       if (!prompt) {
         const current = this.fallback.status(auth, { id: args.id, rev: args.rev });
@@ -790,20 +841,23 @@ export class CollabIntegration {
           dispatched: false,
           promptRequired: true,
           reason: "prompt_required_for_dispatch",
-          fallback: current
+          fallback: this._fallbackGuidance(this.board.get(args.id), current)
         };
       }
       const context = await this._runtimeContext();
-      if (context.cli === "available" && !context.accountKey) {
+      const task = this._queueTask(who, args);
+      if (context.cli !== "unavailable" && !context.accountKey) {
         const current = this.fallback.status(auth, { id: args.id, rev: args.rev });
         return {
           dispatched: false,
           reason: "cli_account_unverifiable",
-          fallback: { ...current, accountStatus: "unknown" }
+          fallback: this._fallbackGuidance(task, { ...current, accountStatus: "unknown" })
         };
       }
+      this.board.assertNoInflight(task, "fallback retry");
       const decision = this.fallback.poll(auth, { id: args.id, rev: args.rev }, context);
       if (decision.dispatch) {
+        this.pendingDispatches.add(args.id);
         try {
           const routed = await this.board.route(who, {
             id: args.id,
@@ -824,13 +878,17 @@ export class CollabIntegration {
               rev: cur.rev,
               lease: decision.dispatch.lease,
               outcome: "failure",
-              error: new ExecutionFailure("execution_failed", { notStarted: true })
+              error: new ExecutionFailure("execution_failed", {
+                notStarted: cur.rev === args.rev && cur.state !== "running" && !this.board.jobs.has(args.id)
+              })
             });
           } catch { /* ignore cleanup error */ }
           throw err;
+        } finally {
+          this.pendingDispatches.delete(args.id);
         }
       }
-      return { dispatched: false, fallback: decision };
+      return { dispatched: false, fallback: this._fallbackGuidance(task, decision) };
     }
 
     throw Error("Invalid queue action");
@@ -838,12 +896,11 @@ export class CollabIntegration {
 
   async usage(authOrClientId) {
     actorFromAuth(authOrClientId);
-    const now = this.board.clock();
     const cli = await this.getCliStatus();
-    const rawAccount = cli === "available" ? await this.getAccountKey() : null;
-    const accountKey = typeof rawAccount === "string" && rawAccount.trim() ? rawAccount.trim() : null;
-    const rawObservation = accountKey ? await this.getUsage(accountKey) : null;
-    const quota = quotaStatus(rawObservation, accountKey, now);
+    const { accountKey, usage, quotaReason } = await this._quotaContext(cli);
+    // Capture now AFTER the async RPC, not before its observedAt timestamp.
+    const now = this.board.clock();
+    const quota = quotaStatus(usage, accountKey, now);
     const counts = this.board.db.prepare(`SELECT
       SUM(CASE WHEN q.state='waiting' THEN 1 ELSE 0 END) AS waiting,
       SUM(CASE WHEN q.state='blocked' THEN 1 ELSE 0 END) AS blocked,
@@ -856,6 +913,12 @@ export class CollabIntegration {
       status: quota.status,
       accountVerified: Boolean(accountKey),
       quota,
+      quotaSource: quota.status === "unknown" ? null : "verified_quota_observation",
+      ...(quota.status === "unknown" ? { reason: quotaReason ?? "quota_observation_unavailable",
+        nextActions: ["verify_cli_account", "manual_review", "evaluate_direct_mcp_if_allowed"] } : {}),
+      ...(quota.status === "exhausted" ? {
+        nextActions: ["wait_for_verified_quota", "manual_review", "evaluate_direct_mcp_if_allowed"]
+      } : {}),
       cli,
       activeJobs: this.board.jobs.size,
       maxConcurrentJobs: 3,
@@ -880,22 +943,34 @@ export class CollabIntegration {
 
     const { direct, model, effort } = routeOptions(task.spec, args);
     if (direct) {
+      const existing = this.fallback.status(auth, { id: args.id, rev: args.rev });
+      if (["waiting", "running", "blocked"].includes(existing.state)) {
+        throw Error("Fallback pending: cancel waiting or reconcile execution before direct MCP");
+      }
+      // Do not bypass explicit model/effort pins via direct fallback.
+      if (!permitsMcpEvaluation({
+        execution: "auto", model: "auto", reasoningEffort: "auto", ...task.spec
+      })) {
+        throw Error("Direct MCP violates task restrictions");
+      }
+      this.board.assertNoInflight(task, "direct fallback");
       return this.board.route(who, args);
     }
 
     // Complex Codex route goes through restricted Fallback to prevent duplicate execution
     // and handle quota exhaustion / unavailable CLI / unavailable model safely.
     const context = await this._runtimeContext();
-    if (context.cli === "available" && !context.accountKey) {
+    this._queueTask(who, args);
+    if (context.cli !== "unavailable" && !context.accountKey) {
       return {
         id: task.id,
         rev: task.rev,
         state: task.state,
         dispatched: false,
-        fallback: {
+        fallback: this._fallbackGuidance(task, {
           state: "unknown",
           reason: "cli_account_unverifiable"
-        }
+        })
       };
     }
     const difficulty = deriveDifficulty(effort, args.difficulty);
@@ -914,10 +989,11 @@ export class CollabIntegration {
         rev: task.rev,
         state: task.state,
         dispatched: false,
-        fallback: decision
+        fallback: this._fallbackGuidance(task, decision)
       };
     }
 
+    this.pendingDispatches.add(args.id);
     try {
       const routed = await this.board.route(who, {
         ...args,
@@ -938,10 +1014,14 @@ export class CollabIntegration {
           rev: cur.rev,
           lease: decision.dispatch.lease,
           outcome: "failure",
-          error: new ExecutionFailure("execution_failed", { notStarted: true })
+          error: new ExecutionFailure("execution_failed", {
+            notStarted: cur.rev === args.rev && cur.state !== "running" && !this.board.jobs.has(args.id)
+          })
         });
       } catch { /* ignore cleanup error */ }
       throw err;
+    } finally {
+      this.pendingDispatches.delete(args.id);
     }
   }
 }
