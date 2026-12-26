@@ -1,5 +1,14 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25 | 远程重启脚本 scripts/Restart-Mcp.ps1
+
+- **用途**：供 Muse / ChatGPT / Gemini 在还能连上 MCP 时远程触发重启。脚本以隐藏独立进程脱离 MCP 进程树运行，服务停掉、连接断开后仍能自动把服务拉回来；触发方只需在 shell 工具执行一行：
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\Coding\agent-mcp\src\agent-mcp-node\scripts\Restart-Mcp.ps1 -Detach`
+  立即返回子进程 PID 与日志路径。触发后等约 30–90 秒再重连查 health；连不上就看本机日志定位失败步骤。
+- **流程**：等 `-DelaySeconds`（默认 5，给触发方留返回时间）→ 按命令行精确识别并停止本仓库 node 服务（`src\index.mjs` + 启动器 cmd 父进程/8765 端口占用交叉确认，不杀其他 node，如 Codex 的）+ `Start-Muse-Desktop.bat` 的 cmd 父进程 + 桌面控制器 `controller-admin.exe` → 等 8765 端口释放 → 跑 `computer-use\build-private.bat` 重建控制器（UIA 新 exe 靠这一步替换；构建失败只记日志、仍用旧 exe 启动，不把服务留死；`-SkipBuild` 可跳过）→ `Start-ScheduledTask 'McpLin Node Autostart'` 最高权限启动（无 UAC）→ 轮询 `http://192.168.1.2:8765/healthz`（trial-host 从启动 bat 解析）最长 60 秒，失败则直接启动 bat 兜底再轮询 60 秒。
+- **防并发与日志**：互斥锁 `data\restart.lock`（已有活进程持锁则退出说明，僵尸锁自动清除）；每步带时间戳写 `data\logs\restart-<yyyyMMdd-HHmmss>.log`。
+- **验证（2026-12-25，未真重启）**：`-DryRun` 实跑正确识别 node 服务 PID 50168（parent cmd 33384）、启动器 cmd 33384、controller-admin.exe 50228、8765 占用者 50168，步骤顺序正确，health OK；`-Detach -DryRun` 立即返回隐藏子进程 PID 与日志路径，服务未受影响、无锁残留。真实重启（停服务→构建替换 UIA 控制器→计划任务拉起→health）待用户批准后首次实测。
+
 ## 2026-12-25 | UI Automation 集成合并（原生层子任务A + Node 层子任务B）
 
 - **合并结果**：两子任务已 cherry-pick 到 `feature/google-owner-oauth` 线性历史：原生层 `b729f42`→`4ec2eda`，Node 层 `0a3888e`→`f67339d`（base 均为 `5ea8a77`，文件零重叠、无冲突）。**尚未部署/重启在线服务、尚未 push**（remote `wannaknowhys/agent-mcp-node` 对 `swaggyp7` 403，待协作者权限）；新控制器 exe 需随服务重启才生效，端到端实测（经 MCP 调五 op）待重启后做。
