@@ -168,7 +168,9 @@ test("crash recovery occurs only after successful listen and never repeats inter
     assert.deepEqual(after.queue,before.queue);
     assert.match(after.events.at(-1).note,/stop not verified/);
     assert.equal(after.events.filter(e=>e.action==="interrupted").length,1);
-    assert.ok(after.checkpoints.length>=before.checkpoints.length);
+    assert.deepEqual(after.checkpoints.slice(0,before.checkpoints.length),before.checkpoints);
+    assert.equal(after.checkpoints.length,before.checkpoints.length+1);
+    assert.equal(after.checkpoints.at(-1).trigger,"interrupt");
     assert.equal(fs.readFileSync(path.join(after.task.directory,"wip.txt"),"utf8"),"preserve");
   } finally { await close(server); }
 
@@ -183,4 +185,21 @@ test("crash recovery occurs only after successful listen and never repeats inter
     board.clock = () => before.task.lease.expiresAt+1;
     await assert.rejects(board.takeover(owner,{id,rev:afterFirst.task.rev}),/Stop not verified/);
   } finally { board.close(); }
+});
+
+test("constructor failure releases directory lock and never recovers tasks", t => {
+  const config = setup(t);
+  const home = path.join(config.dataDir,"collaboration");
+  fs.mkdirSync(path.join(home,"board.sqlite"),{recursive:true});
+  assert.throws(()=>new Board(config), error=>error.code!=="ECOLLABLOCK");
+  fs.rmdirSync(path.join(home,"board.sqlite"));
+  const board = new Board(config);
+  board.close();
+  // HTTP construction after locking can fail on its staging directory too.
+  const staging = path.join(config.dataDir,"transfer-staging");
+  fs.writeFileSync(staging,"not a directory");
+  assert.throws(()=>makeServer(config), error=>error.code!=="ECOLLABLOCK");
+  fs.unlinkSync(staging);
+  const reopened = new Board(config);
+  reopened.close();
 });

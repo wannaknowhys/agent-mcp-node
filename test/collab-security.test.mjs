@@ -156,6 +156,7 @@ test("negative proofs: Web AI expiry, post-restart missing memory, and erroneous
   reopened.recoverStartup({ inspector });
   const interrupted = reopened.get(cRestart.id);
   assert.equal(interrupted.state, "interrupted");
+  assert.match(reopened.inspect(interrupted.id).history[0].note, /stop not verified.*executor_process_alive/);
   now = 15_000; // Lease expired
   // Process 62001 is STILL alive in OS -> MUST be rejected even though in-memory tracker is empty!
   await assert.rejects(
