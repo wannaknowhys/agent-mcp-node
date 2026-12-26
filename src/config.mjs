@@ -5,6 +5,8 @@ import path from "node:path";
 
 export const DEFAULT_CONFIG = Object.freeze({
   work_dir: ".",
+  collaboration: false,
+  require_pin: false,
   host: "127.0.0.1",
   port: 8766,
   public_url: "",
@@ -47,31 +49,83 @@ export const DEFAULT_CONFIG = Object.freeze({
   dangerous_confirm_popup: false,
 });
 
-function parseBool(value, fallback) {
+const BROWSER_ALIASES = {
+  browser_enabled: "enabled",
+  browser_mode: "defaultMode",
+  browser_channel: "defaultChannel",
+  browser_headless: "defaultHeadless",
+  browser_profile: "defaultProfile",
+  browser_data_dir: "dataDir",
+  browser_max_sessions: "maxSessions",
+  browser_max_tabs_per_session: "maxTabsPerSession",
+  browser_max_in_flight: "maxInFlight",
+  browser_action_timeout_ms: "actionTimeoutMs",
+  browser_nav_timeout_ms: "navTimeoutMs",
+  browser_drain_timeout_ms: "drainTimeoutMs",
+  browser_max_download_bytes: "maxDownloadBytes",
+};
+const FILE_KEYS = new Set([...Object.keys(DEFAULT_CONFIG), "owner_file", "browser"]);
+const BROWSER_KEYS = new Set(Object.values(BROWSER_ALIASES));
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+// Seconds within a signed 32-bit limit still fit in a Date after conversion to ms.
+const MAX_TRANSFER_SECONDS = 2 ** 31 - 1;
+const CLI_KEYS = new Set([
+  ...[...FILE_KEYS].filter((key) => key !== "browser" && key !== "collaboration"),
+  "config", "secrets_dir", "data_dir",
+  // Consumed by the launcher and runtime, not by loadConfig.
+  "verify_muse", "trial_host", "admin_controller", "muse_instance",
+]);
+
+function booleanValue(value) {
   if (typeof value === "boolean") return value;
   if (typeof value === "string") {
     const lower = value.trim().toLowerCase();
-    if (lower === "true" || lower === "1" || lower === "yes") return true;
-    if (lower === "false" || lower === "0" || lower === "no") return false;
+    if (["true", "1", "yes", "on"].includes(lower)) return true;
+    if (["false", "0", "no", "off"].includes(lower)) return false;
   }
-  return fallback;
 }
 
-function parseList(value) {
-  if (Array.isArray(value)) {
-    return value.map((s) => String(s).trim()).filter(Boolean);
+function parseBool(key, value) {
+  const parsed = booleanValue(value);
+  if (parsed === undefined) {
+    throw new Error(`Invalid ${key}: expected a boolean (true/false, 1/0, yes/no, on/off).`);
   }
-  if (typeof value === "string") {
-    return value
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+  return parsed;
+}
+
+function parseNumber(key, value, min, max = Number.MAX_SAFE_INTEGER) {
+  const num = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+  if (!Number.isSafeInteger(num) || num < min || num > max) {
+    throw new Error(`Invalid ${key}: expected a finite integer from ${min} to ${max}.`);
   }
-  return [];
+  return num;
+}
+
+function parseText(key, value) {
+  if (typeof value !== "string" || value.includes("\0")) {
+    throw new Error(`Invalid ${key}: expected a string without NUL characters.`);
+  }
+  return value;
+}
+
+function parseList(key, value) {
+  const items = typeof value === "string" ? value.split(",") : value;
+  if (!Array.isArray(items) || items.some((item) => typeof item !== "string")) {
+    throw new Error(`Invalid ${key}: expected an array of strings or a comma-separated string.`);
+  }
+  return items.map((item) => item.trim()).filter(Boolean);
+}
+
+function validateKeys(source, obj, allowed) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new Error(`Unknown ${source} configuration key ${JSON.stringify(key)}.`);
+    }
+  }
 }
 
 function parseCliArgs(argv) {
-  const out = {};
+  const out = Object.create(null);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (!arg.startsWith("--")) continue;
@@ -102,171 +156,205 @@ function parseCliArgs(argv) {
 export function loadConfig({ rootDir, argv = [], env = process.env } = {}) {
   const baseDir = path.resolve(rootDir ?? process.cwd());
   const cli = parseCliArgs(argv);
+  validateKeys("CLI", cli, CLI_KEYS);
 
-  const configPath = path.resolve(
-    baseDir,
-    cli.config ?? env.MCP_CONFIG ?? path.join("config", "server.json"),
-  );
-
-  let fileCfg = {};
-  if (fs.existsSync(configPath)) {
-    let raw;
-    try {
-      raw = fs.readFileSync(configPath, "utf8");
-      fileCfg = JSON.parse(raw);
-    } catch (err) {
-      throw new Error(`Failed to parse config file ${configPath}: ${err.message}`);
-    }
-    if (!fileCfg || typeof fileCfg !== "object" || Array.isArray(fileCfg)) {
-      throw new Error(`Config file ${configPath} must contain a JSON object.`);
+  const explicitConfigPath = cli.config ?? env.MCP_CONFIG;
+  const configPath = path.resolve(baseDir,
+    parseText("config", explicitConfigPath ?? path.join("config", "server.json")));
+  let rawConfig;
+  try {
+    rawConfig = fs.readFileSync(configPath, "utf8");
+  } catch (err) {
+    if (err.code !== "ENOENT" || explicitConfigPath !== undefined) {
+      throw new Error(`Could not read the server configuration file (${err.code ?? "read error"}).`);
     }
   }
+  let fileCfg = {};
+  if (rawConfig !== undefined) {
+    try {
+      fileCfg = JSON.parse(rawConfig);
+    } catch {
+      throw new Error("Could not parse the server configuration file as JSON.");
+    }
+  }
+  if (!fileCfg || typeof fileCfg !== "object" || Array.isArray(fileCfg)) {
+    throw new Error("Server configuration file must contain a JSON object.");
+  }
+  validateKeys("file", fileCfg, FILE_KEYS);
+  const browserCfg = Object.hasOwn(fileCfg, "browser") ? fileCfg.browser : {};
+  if (!browserCfg || typeof browserCfg !== "object" || Array.isArray(browserCfg)) {
+    throw new Error("Invalid browser: expected a JSON object.");
+  }
+  validateKeys("browser", browserCfg, BROWSER_KEYS);
+  // Keep collaboration file-only and require a literal JSON boolean.
+  const collaboration = Object.hasOwn(fileCfg, "collaboration")
+    ? fileCfg.collaboration
+    : DEFAULT_CONFIG.collaboration;
+  if (typeof collaboration !== "boolean") {
+    throw new Error("Invalid collaboration: expected a JSON boolean in the configuration file.");
+  }
 
+  // Flat browser keys take precedence over their nested equivalents.
   const pick = (key, envKey) => {
-    if (cli[key] !== undefined) return cli[key];
-    if (envKey && env[envKey] !== undefined && env[envKey] !== "") return env[envKey];
-    if (fileCfg[key] !== undefined) return fileCfg[key];
+    if (Object.hasOwn(cli, key)) return cli[key];
+    if (envKey && env[envKey] !== undefined) return env[envKey];
+    if (Object.hasOwn(fileCfg, key)) return fileCfg[key];
+    const alias = BROWSER_ALIASES[key];
+    if (alias && Object.hasOwn(browserCfg, alias)) return browserCfg[alias];
     return DEFAULT_CONFIG[key];
   };
+  const bool = (key, envKey) => parseBool(key, pick(key, envKey));
+  const int = (key, envKey, min = 1, max) => parseNumber(key, pick(key, envKey), min, max);
+  const str = (key, envKey) => parseText(key, pick(key, envKey));
+  const list = (key, envKey) => parseList(key, pick(key, envKey));
 
-  const port = Number(pick("port", "PORT"));
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid port: ${port}`);
-  }
-
-  const publicUrlRaw = String(pick("public_url", "PUBLIC_URL") ?? "").trim();
+  const port = int("port", "PORT", 1, 65535);
+  const publicUrlRaw = str("public_url", "PUBLIC_URL").trim();
   let publicUrl = "";
   if (publicUrlRaw) {
     let parsed;
     try {
       parsed = new URL(publicUrlRaw);
     } catch {
-      throw new Error(`Invalid public_url: ${publicUrlRaw}`);
+      throw new Error("Invalid public_url: expected an HTTP or HTTPS URL.");
     }
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      throw new Error(`public_url must use http:// or https://: ${publicUrlRaw}`);
+      throw new Error("Invalid public_url: expected an HTTP or HTTPS URL.");
     }
     publicUrl = publicUrlRaw.replace(/\/+$/, "");
   }
 
-  const workDirRaw = String(pick("work_dir", "WORK_DIR") ?? ".");
-  const workDir = path.resolve(baseDir, workDirRaw);
+  const workDir = path.resolve(baseDir, str("work_dir", "WORK_DIR"));
 
   const auditRaw = pick("audit_log", "AUDIT_LOG");
+  const auditEnabled = booleanValue(auditRaw);
   let auditLogPath = null;
-  if (auditRaw === true || auditRaw === "true" || auditRaw === "1") {
+  if (auditEnabled === true) {
     auditLogPath = path.join(baseDir, "data", "logs", "audit.jsonl");
-  } else if (typeof auditRaw === "string" && auditRaw.trim() && auditRaw.toLowerCase() !== "false" && auditRaw !== "0") {
-    auditLogPath = path.resolve(baseDir, auditRaw.trim());
+  } else if (auditEnabled === undefined) {
+    // A path is distinguishable from a misspelled boolean by its separator
+    // or file extension. Prefix extensionless filenames with "./".
+    const auditPath = parseText("audit_log", auditRaw).trim();
+    if (!/[\\/]/.test(auditPath) && !path.extname(auditPath)) {
+      throw new Error("Invalid audit_log: expected a boolean or file path (such as ./audit).");
+    }
+    auditLogPath = path.resolve(baseDir, auditPath);
   }
 
   const secretsDir = path.resolve(
     baseDir,
-    cli.secrets_dir ?? env.MCP_SECRETS_DIR ?? "secrets",
+    parseText("secrets_dir", cli.secrets_dir ?? env.MCP_SECRETS_DIR ?? "secrets"),
   );
   const dataDir = path.resolve(
     baseDir,
-    cli.data_dir ?? env.MCP_DATA_DIR ?? "data",
+    parseText("data_dir", cli.data_dir ?? env.MCP_DATA_DIR ?? "data"),
   );
 
-  const configuredController = String(pick("computer_controller", "COMPUTER_CONTROLLER") ?? "").trim();
+  const configuredController = str("computer_controller", "COMPUTER_CONTROLLER").trim();
   const defaultController = path.join(baseDir, "computer-use", "controller.exe");
   const computerController =
     configuredController ||
     (process.platform === "win32" && fs.existsSync(defaultController) ? defaultController : "");
 
-  // Browser keys: CLI > env > flat file key > nested "browser" object > default.
-  const pickBrowser = (key, envKey, nestedKey) => {
-    if (cli[key] !== undefined) return cli[key];
-    if (envKey && env[envKey] !== undefined && env[envKey] !== "") return env[envKey];
-    if (fileCfg[key] !== undefined) return fileCfg[key];
-    if (nestedKey && fileCfg.browser && typeof fileCfg.browser === "object"
-      && fileCfg.browser[nestedKey] !== undefined) return fileCfg.browser[nestedKey];
-    return DEFAULT_CONFIG[key];
+  const ttlMarginInput = pick("transfer_ttl_margin", "TRANSFER_TTL_MARGIN");
+  const ttlMargin = typeof ttlMarginInput === "number" || typeof ttlMarginInput === "string"
+    ? Number(ttlMarginInput)
+    : NaN;
+  const transfer = {
+    transfer_max_file_bytes: int("transfer_max_file_bytes", "TRANSFER_MAX_FILE_BYTES"),
+    transfer_max_bundle_bytes: int("transfer_max_bundle_bytes", "TRANSFER_MAX_BUNDLE_BYTES"),
+    transfer_max_files: int("transfer_max_files", "TRANSFER_MAX_FILES"),
+    transfer_min_rate_bps: int("transfer_min_rate_bps", "TRANSFER_MIN_RATE_BPS"),
+    transfer_idle_timeout_s: int("transfer_idle_timeout_s", "TRANSFER_IDLE_TIMEOUT_S", 1, MAX_TRANSFER_SECONDS),
+    // Zero removes the fixed TTL overhead. The minimum TTL still applies.
+    transfer_ttl_base_s: int("transfer_ttl_base_s", "TRANSFER_TTL_BASE_S", 0, MAX_TRANSFER_SECONDS),
+    transfer_ttl_min_s: int("transfer_ttl_min_s", "TRANSFER_TTL_MIN_S", 1, MAX_TRANSFER_SECONDS),
+    transfer_ttl_max_s: int("transfer_ttl_max_s", "TRANSFER_TTL_MAX_S", 1, MAX_TRANSFER_SECONDS),
+    transfer_ttl_margin: ttlMargin,
   };
+  if (transfer.transfer_max_file_bytes > transfer.transfer_max_bundle_bytes) {
+    throw new Error("Invalid transfer_max_file_bytes: must be at most transfer_max_bundle_bytes.");
+  }
+  if (transfer.transfer_ttl_min_s > transfer.transfer_ttl_max_s ||
+      transfer.transfer_ttl_base_s > transfer.transfer_ttl_max_s) {
+    throw new Error("Invalid transfer_ttl_max_s: must be at least transfer_ttl_min_s and transfer_ttl_base_s.");
+  }
+  const maxTtl = transfer.transfer_ttl_base_s +
+    (transfer.transfer_max_bundle_bytes / transfer.transfer_min_rate_bps) * ttlMargin;
+  if (ttlMargin <= 0 || !Number.isFinite(maxTtl)) {
+    throw new Error("Invalid transfer_ttl_margin: expected a positive finite number that keeps TTL calculation finite.");
+  }
 
-  return {
+  const browserMode = str("browser_mode", "BROWSER_MODE").trim().toLowerCase();
+  if (!["persistent", "ephemeral"].includes(browserMode)) {
+    throw new Error("Invalid browser_mode: expected persistent or ephemeral.");
+  }
+  const browserChannel = str("browser_channel", "BROWSER_CHANNEL").trim().toLowerCase();
+  if (!["", "chrome", "msedge"].includes(browserChannel)) {
+    throw new Error("Invalid browser_channel: expected an empty string, chrome or msedge.");
+  }
+  const browserProfile = str("browser_profile", "BROWSER_PROFILE").trim();
+  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(browserProfile) || browserProfile === "." || browserProfile.includes("..")) {
+    throw new Error("Invalid browser_profile: expected a 1–64 character profile name without path separators or traversal.");
+  }
+  const browserDataDir = str("browser_data_dir", "BROWSER_DATA_DIR").trim();
+  const ownerFile = pick("owner_file", "MCP_OWNER_FILE");
+  const stateless = bool("stateless", "STATELESS");
+  const trustedProxies = list("trusted_proxies", "TRUSTED_PROXIES");
+
+  const config = {
     rootDir: baseDir,
-    collaboration: fileCfg.collaboration === true && path.basename(baseDir) === "agent-mcp-node",
+    collaboration: collaboration && path.basename(baseDir) === "agent-mcp-node",
     configPath,
     secretsDir,
     dataDir,
-    ownerFile: path.resolve(baseDir, pick("owner_file", "MCP_OWNER_FILE") ?? path.join(secretsDir, "owner.json")),
-    require_pin: pick("require_pin") === true,
+    ownerFile: ownerFile === undefined
+      ? path.join(secretsDir, "owner.json")
+      : path.resolve(baseDir, parseText("owner_file", ownerFile)),
+    require_pin: bool("require_pin"),
     ownerDatabase: path.join(dataDir, "owner.sqlite"),
     work_dir: workDir,
-    host: String(pick("host", "HOST") ?? "127.0.0.1").trim(),
+    host: str("host", "HOST").trim(),
     port,
     public_url: publicUrl,
-    allowed_hosts: parseList(pick("allowed_hosts", "ALLOWED_HOSTS")),
-    allowed_origins: parseList(pick("allowed_origins", "ALLOWED_ORIGINS")),
-    trusted_proxies: parseList(pick("trusted_proxies", "TRUSTED_PROXIES")),
-    stateless: parseBool(pick("stateless", "STATELESS"), true),
-    json_response: parseBool(pick("json_response", "JSON_RESPONSE"), true),
+    allowed_hosts: list("allowed_hosts", "ALLOWED_HOSTS"),
+    allowed_origins: list("allowed_origins", "ALLOWED_ORIGINS"),
+    trusted_proxies: trustedProxies,
+    stateless: true,
+    json_response: bool("json_response", "JSON_RESPONSE"),
     audit_log_path: auditLogPath,
-    audit_max_bytes: Number(pick("audit_max_bytes", "AUDIT_MAX_BYTES")),
-    audit_rotate_daily: parseBool(pick("audit_rotate_daily", "AUDIT_ROTATE_DAILY"), true),
-    audit_max_files: Number(pick("audit_max_files", "AUDIT_MAX_FILES")),
-    allow_outside_root: parseBool(pick("allow_outside_root", "ALLOW_OUTSIDE_ROOT"), false),
-    allow_private_web: parseBool(pick("allow_private_web", "ALLOW_PRIVATE_WEB"), false),
-    max_read_bytes: Number(pick("max_read_bytes", "MAX_READ_BYTES")),
-    transfer_max_file_bytes: Number(pick("transfer_max_file_bytes")),
-    transfer_max_bundle_bytes: Number(pick("transfer_max_bundle_bytes")),
-    transfer_max_files: Number(pick("transfer_max_files")),
-    transfer_min_rate_bps: Number(pick("transfer_min_rate_bps")),
-    transfer_idle_timeout_s: Number(pick("transfer_idle_timeout_s")),
-    transfer_ttl_base_s: Number(pick("transfer_ttl_base_s")),
-    transfer_ttl_min_s: Number(pick("transfer_ttl_min_s")),
-    transfer_ttl_max_s: Number(pick("transfer_ttl_max_s")),
-    transfer_ttl_margin: Number(pick("transfer_ttl_margin")),
+    // Zero disables size-based rotation and archive pruning, respectively.
+    audit_max_bytes: int("audit_max_bytes", "AUDIT_MAX_BYTES", 0),
+    audit_rotate_daily: bool("audit_rotate_daily", "AUDIT_ROTATE_DAILY"),
+    audit_max_files: int("audit_max_files", "AUDIT_MAX_FILES", 0),
+    allow_outside_root: bool("allow_outside_root", "ALLOW_OUTSIDE_ROOT"),
+    allow_private_web: bool("allow_private_web", "ALLOW_PRIVATE_WEB"),
+    max_read_bytes: int("max_read_bytes", "MAX_READ_BYTES"),
+    ...transfer,
     computer_controller: computerController,
     // Playwright browser tool (PW-04). Flat browser_* keys win; a nested
     // "browser": {...} object in server.json is accepted as a fallback.
     // browser_data_dir empty means <dataDir>/browser. The browser launches
     // on demand only; health/readyz never start it.
-    browser_enabled: parseBool(
-      pickBrowser("browser_enabled", "BROWSER_ENABLED", "enabled"),
-      true,
-    ),
-    browser_mode: String(
-      pickBrowser("browser_mode", "BROWSER_MODE", "defaultMode") ?? "persistent",
-    ).trim().toLowerCase(),
-    browser_channel: String(
-      pickBrowser("browser_channel", "BROWSER_CHANNEL", "defaultChannel") ?? "",
-    ).trim().toLowerCase(),
-    browser_headless: parseBool(
-      pickBrowser("browser_headless", "BROWSER_HEADLESS", "defaultHeadless"),
-      false,
-    ),
-    browser_profile: String(
-      pickBrowser("browser_profile", "BROWSER_PROFILE", "defaultProfile") ?? "default",
-    ).trim(),
-    browser_data_dir: (() => {
-      const raw = String(
-        pickBrowser("browser_data_dir", "BROWSER_DATA_DIR", "dataDir") ?? "",
-      ).trim();
-      return raw ? path.resolve(baseDir, raw) : path.join(dataDir, "browser");
-    })(),
-    browser_max_sessions: Number(pick("browser_max_sessions", "BROWSER_MAX_SESSIONS")),
-    browser_max_tabs_per_session: Number(
-      pick("browser_max_tabs_per_session", "BROWSER_MAX_TABS_PER_SESSION"),
-    ),
-    browser_max_in_flight: Number(pick("browser_max_in_flight", "BROWSER_MAX_IN_FLIGHT")),
-    browser_action_timeout_ms: Number(
-      pick("browser_action_timeout_ms", "BROWSER_ACTION_TIMEOUT_MS"),
-    ),
-    browser_nav_timeout_ms: Number(pick("browser_nav_timeout_ms", "BROWSER_NAV_TIMEOUT_MS")),
-    browser_drain_timeout_ms: Number(
-      pick("browser_drain_timeout_ms", "BROWSER_DRAIN_TIMEOUT_MS"),
-    ),
+    browser_enabled: bool("browser_enabled", "BROWSER_ENABLED"),
+    browser_mode: browserMode,
+    browser_channel: browserChannel,
+    browser_headless: bool("browser_headless", "BROWSER_HEADLESS"),
+    browser_profile: browserProfile,
+    browser_data_dir: browserDataDir ? path.resolve(baseDir, browserDataDir) : path.join(dataDir, "browser"),
+    browser_max_sessions: int("browser_max_sessions", "BROWSER_MAX_SESSIONS"),
+    browser_max_tabs_per_session: int("browser_max_tabs_per_session", "BROWSER_MAX_TABS_PER_SESSION"),
+    browser_max_in_flight: int("browser_max_in_flight", "BROWSER_MAX_IN_FLIGHT"),
+    browser_action_timeout_ms: int("browser_action_timeout_ms", "BROWSER_ACTION_TIMEOUT_MS", 1, MAX_TIMEOUT_MS),
+    browser_nav_timeout_ms: int("browser_nav_timeout_ms", "BROWSER_NAV_TIMEOUT_MS", 1, MAX_TIMEOUT_MS),
+    browser_drain_timeout_ms: int("browser_drain_timeout_ms", "BROWSER_DRAIN_TIMEOUT_MS", 1, MAX_TIMEOUT_MS),
     // 0 = inherit transfer_max_file_bytes at the integration layer.
-    browser_max_download_bytes: Number(
-      pick("browser_max_download_bytes", "BROWSER_MAX_DOWNLOAD_BYTES"),
-    ),
-    dangerous_confirm: parseBool(pick("dangerous_confirm", "DANGEROUS_CONFIRM"), false),
-    dangerous_confirm_popup: parseBool(
-      pick("dangerous_confirm_popup", "DANGEROUS_CONFIRM_POPUP"),
-      false,
-    ),
+    browser_max_download_bytes: int("browser_max_download_bytes", "BROWSER_MAX_DOWNLOAD_BYTES", 0),
+    dangerous_confirm: bool("dangerous_confirm", "DANGEROUS_CONFIRM"),
+    dangerous_confirm_popup: bool("dangerous_confirm_popup", "DANGEROUS_CONFIRM_POPUP"),
   };
+  // Accept these legacy keys so existing files can still start.
+  if (!stateless) process.emitWarning("stateless is deprecated. HTTP transport always runs in stateless mode.");
+  if (trustedProxies.length > 0) process.emitWarning("trusted_proxies is deprecated and ignored.");
+  return config;
 }
