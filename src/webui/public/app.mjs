@@ -14,6 +14,64 @@ const COMPONENT_LABELS = {
 };
 
 const DEFAULT_PAGE_LIMIT = 200;
+const LEASE_EXPIRING_SOON_MS = 2 * 60 * 1000;
+
+export function formatLeaseCountdown(expiresAt, nowMs = Date.now()) {
+  const exp = Number(expiresAt);
+  if (!Number.isFinite(exp) || exp <= 0) return "";
+  const diffMs = exp - nowMs;
+  const absSec = Math.max(0, Math.floor(Math.abs(diffMs) / 1000));
+  const h = Math.floor(absSec / 3600);
+  const m = Math.floor((absSec % 3600) / 60);
+  const s = absSec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, "0")}s`;
+  return `${s}s`;
+}
+
+export function computeLeaseBadge(task, nowMs = Date.now()) {
+  const rawState = task?.leaseState ?? null;
+  const exp = Number(task?.leaseExpiresAt);
+  const hasExp = Number.isFinite(exp) && exp > 0;
+  if (!rawState && !hasExp) return null;
+
+  if (rawState === "expired" || (hasExp && exp <= nowMs && rawState !== null)) {
+    const ago = hasExp ? formatLeaseCountdown(exp, nowMs) : "";
+    return {
+      status: "expired",
+      className: "pill pill-lease-expired",
+      text: ago ? `租约已过期 ${ago}` : "租约过期",
+    };
+  }
+  if (rawState === "active") {
+    if (hasExp) {
+      const remaining = exp - nowMs;
+      const countdown = formatLeaseCountdown(exp, nowMs);
+      if (remaining <= LEASE_EXPIRING_SOON_MS) {
+        return {
+          status: "expiring",
+          className: "pill pill-lease-expiring",
+          text: `即将过期 ${countdown}`,
+        };
+      }
+      return {
+        status: "active",
+        className: "pill pill-lease-active",
+        text: `租约 ${countdown}`,
+      };
+    }
+    return {
+      status: "active",
+      className: "pill pill-lease-active",
+      text: "租约活跃",
+    };
+  }
+  return {
+    status: rawState || "other",
+    className: "pill pill-low",
+    text: `lease: ${rawState}`,
+  };
+}
 
 function isAbortError(err, signal) {
   return Boolean(signal?.aborted || err?.name === "AbortError");
@@ -48,6 +106,7 @@ function getElements(doc) {
     stateFilter: doc.getElementById("state-filter"),
     priorityFilter: doc.getElementById("priority-filter"),
     leaseFilter: doc.getElementById("lease-filter"),
+    presetBar: doc.getElementById("preset-bar"),
     autoRefresh: doc.getElementById("auto-refresh"),
     statusBanner: doc.getElementById("status-banner"),
     boardColumns: doc.getElementById("board-columns"),
@@ -55,6 +114,16 @@ function getElements(doc) {
     paginationInfo: doc.getElementById("pagination-info"),
     pagePrev: doc.getElementById("page-prev"),
     pageNext: doc.getElementById("page-next"),
+    collabStatusPanel: doc.getElementById("collab-status-panel"),
+    csBadgeQueue: doc.getElementById("cs-badge-queue"),
+    csBadgeModels: doc.getElementById("cs-badge-models"),
+    csBadgeQuota: doc.getElementById("cs-badge-quota"),
+    csUpdated: doc.getElementById("cs-updated"),
+    csRefreshBtn: doc.getElementById("cs-refresh-btn"),
+    csLiveBtn: doc.getElementById("cs-live-btn"),
+    csQueueContent: doc.getElementById("cs-queue-content"),
+    csModelsContent: doc.getElementById("cs-models-content"),
+    csQuotaContent: doc.getElementById("cs-quota-content"),
     ovStatusPill: doc.getElementById("ov-status-pill"),
     ovServerName: doc.getElementById("ov-server-name"),
     ovVersion: doc.getElementById("ov-version"),
@@ -101,18 +170,24 @@ export function initWebUi({
     tasks: [],
     summary: null,
     overview: null,
+    collabStatus: null,
+    collabStatusLoaded: false,
+    blockedOnly: false,
     pagination: null,
     offset: 0,
     limit: DEFAULT_PAGE_LIMIT,
     stale: false,
     drawerTaskId: null,
+    drawerTask: null,
     timer: null,
+    leaseTimer: null,
     theme: null,
     hidden: Boolean(doc.hidden),
     requests: {
       board: { seq: 0, controller: null, inFlight: false },
       overview: { seq: 0, controller: null, inFlight: false },
       detail: { seq: 0, controller: null, inFlight: false },
+      collabStatus: { seq: 0, controller: null, inFlight: false },
     },
   };
 
@@ -295,6 +370,7 @@ export function initWebUi({
     abortChannel("board");
     abortChannel("overview");
     abortChannel("detail");
+    abortChannel("collabStatus");
   }
 
   function clearSearchDebounce() {
@@ -304,26 +380,171 @@ export function initWebUi({
     }
   }
 
+  function stopLeaseTimer() {
+    if (state.leaseTimer !== null) {
+      clearIntervalImpl(state.leaseTimer);
+      state.leaseTimer = null;
+    }
+  }
+
+  function updateLeaseCountdowns() {
+    if (state.hidden) return;
+    const nowMs = Date.now();
+    const nodes = els.boardColumns?.querySelectorAll?.("[data-lease-state]") ?? [];
+    for (const node of nodes) {
+      const leaseState = node.dataset?.leaseState || null;
+      const exp = Number(node.dataset?.leaseExpiresAt);
+      const badge = computeLeaseBadge(
+        { leaseState, leaseExpiresAt: Number.isFinite(exp) && exp > 0 ? exp : null },
+        nowMs,
+      );
+      if (badge) {
+        node.className = badge.className;
+        node.textContent = badge.text;
+      }
+    }
+    const drawerNodes = els.drawerBody?.querySelectorAll?.("[data-lease-state]") ?? [];
+    for (const node of drawerNodes) {
+      const leaseState = node.dataset?.leaseState || null;
+      const exp = Number(node.dataset?.leaseExpiresAt);
+      const badge = computeLeaseBadge(
+        { leaseState, leaseExpiresAt: Number.isFinite(exp) && exp > 0 ? exp : null },
+        nowMs,
+      );
+      if (badge) {
+        node.className = badge.className;
+        node.textContent = badge.text;
+      }
+    }
+  }
+
+  function ensureLeaseTimer() {
+    const hasTimedLease =
+      state.tasks.some((t) => Number.isFinite(Number(t?.leaseExpiresAt)) && Number(t.leaseExpiresAt) > 0) ||
+      Boolean(state.drawerTask && Number.isFinite(Number(state.drawerTask.leaseExpiresAt)) && Number(state.drawerTask.leaseExpiresAt) > 0);
+    if (!hasTimedLease || state.hidden) {
+      stopLeaseTimer();
+      return;
+    }
+    if (state.leaseTimer === null && typeof setIntervalImpl === "function") {
+      state.leaseTimer = setIntervalImpl(updateLeaseCountdowns, 1000);
+    }
+  }
+
+  function syncPresetChips() {
+    if (!els.presetBar) return;
+    const st = els.stateFilter.value;
+    const pr = els.priorityFilter.value;
+    const lease = els.leaseFilter.value;
+    const q = els.searchInput.value.trim();
+    let activePreset = "";
+    if (!q && !pr && !state.blockedOnly) {
+      if (!st && !lease) activePreset = "all";
+      else if (st === "open" && !lease) activePreset = "open";
+      else if (!st && lease === "active") activePreset = "lease-active";
+      else if (!st && lease === "expired") activePreset = "lease-expired";
+    } else if (!q && !pr && !st && !lease && state.blockedOnly) {
+      activePreset = "blocked";
+    }
+    const buttons = els.presetBar.querySelectorAll?.("button[data-preset]") ?? [];
+    for (const btn of buttons) {
+      const isMatch = btn.dataset?.preset === activePreset;
+      btn.classList?.toggle?.("is-active", isMatch);
+      btn.setAttribute?.("aria-pressed", String(isMatch));
+    }
+  }
+
+  function hasActiveFilters() {
+    return Boolean(
+      els.searchInput.value.trim() ||
+      els.stateFilter.value ||
+      els.priorityFilter.value ||
+      els.leaseFilter.value ||
+      state.blockedOnly,
+    );
+  }
+
+  function clearFilters() {
+    clearSearchDebounce();
+    state.offset = 0;
+    state.blockedOnly = false;
+    els.searchInput.value = "";
+    els.stateFilter.value = "";
+    els.priorityFilter.value = "";
+    els.leaseFilter.value = "";
+    syncPresetChips();
+    return fetchBoard();
+  }
+
+  function applyPreset(presetKey) {
+    clearSearchDebounce();
+    state.offset = 0;
+    state.blockedOnly = false;
+    els.searchInput.value = "";
+    els.priorityFilter.value = "";
+    els.stateFilter.value = "";
+    els.leaseFilter.value = "";
+    if (presetKey === "open") {
+      els.stateFilter.value = "open";
+    } else if (presetKey === "lease-active") {
+      els.leaseFilter.value = "active";
+    } else if (presetKey === "lease-expired") {
+      els.leaseFilter.value = "expired";
+    } else if (presetKey === "blocked") {
+      state.blockedOnly = true;
+    }
+    syncPresetChips();
+    return fetchBoard();
+  }
+
+  async function copyText(text, btn, idleLabel) {
+    const value = String(text ?? "");
+    let copied = false;
+    try {
+      const clipboard = globalThis.navigator?.clipboard;
+      if (clipboard && typeof clipboard.writeText === "function") {
+        await clipboard.writeText(value);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (btn) {
+      btn.textContent = copied ? "已复制" : "请手动复制";
+      setTimeoutImpl(() => {
+        btn.textContent = idleLabel;
+      }, 1500);
+    }
+    if (!copied) showBanner(`已选中文本，请手动复制：${value}`);
+    return copied;
+  }
+
   function closeDrawer() {
     abortChannel("detail");
     state.drawerTaskId = null;
+    state.drawerTask = null;
     els.drawerBackdrop.classList.add("hidden");
     els.detailDrawer.classList.add("hidden");
     els.drawerTitle.textContent = "—";
     els.drawerBody.textContent = "";
+    ensureLeaseTimer();
   }
 
   function clearAllData({ resetOffset = false } = {}) {
     state.tasks = [];
     state.summary = null;
     state.overview = null;
+    state.collabStatus = null;
+    state.collabStatusLoaded = false;
     state.pagination = null;
     if (resetOffset) state.offset = 0;
+    stopLeaseTimer();
     setStale(false);
     renderSummary(null);
     renderBoard([]);
     renderPagination(null);
     renderOverview(null);
+    renderCollabStatus(null);
     closeDrawer();
     els.lastUpdated.textContent = "未同步";
   }
@@ -499,8 +720,17 @@ export function initWebUi({
     if (Array.isArray(task.blockedBy) && task.blockedBy.length > 0) {
       left.append(el("span", "pill pill-blocked", `阻塞 ${task.blockedBy.length}`));
     }
-    if (task.leaseState === "expired") {
-      left.append(el("span", "pill pill-blocked", "租约过期"));
+    if (Number(task.dependentsCount) > 0) {
+      left.append(el("span", "pill pill-dep-info", `被依赖 ${task.dependentsCount}`));
+    }
+    const leaseBadge = computeLeaseBadge(task);
+    if (leaseBadge) {
+      const leasePill = el("span", leaseBadge.className, leaseBadge.text);
+      leasePill.dataset.leaseState = task.leaseState || "";
+      if (Number.isFinite(Number(task.leaseExpiresAt)) && Number(task.leaseExpiresAt) > 0) {
+        leasePill.dataset.leaseExpiresAt = String(task.leaseExpiresAt);
+      }
+      left.append(leasePill);
     }
     top.append(left);
     top.append(el("span", "mono", `rev ${task.rev ?? 0}`));
@@ -510,7 +740,7 @@ export function initWebUi({
     const meta = el("div", "card-meta");
     meta.append(el("span", "mono", `#${shortId(task.id)}`));
     if (task.owner) meta.append(el("span", "", `owner: ${shortId(task.owner)}`));
-    if (task.leaseState) meta.append(el("span", "", `lease: ${task.leaseState}`));
+    if (task.leaseState && !leaseBadge) meta.append(el("span", "", `lease: ${task.leaseState}`));
     if (task.fileCount) meta.append(el("span", "", `${task.fileCount} files`));
     meta.append(el("span", "", formatTime(task.updated)));
 
@@ -522,6 +752,17 @@ export function initWebUi({
   function renderBoard(tasks) {
     els.boardColumns.textContent = "";
     const stateVal = els.stateFilter.value;
+
+    if (tasks.length === 0 && hasActiveFilters()) {
+      const box = el("div", "empty-state-box");
+      box.append(el("p", "meta-text", "当前筛选条件下没有匹配的任务。"));
+      const resetBtn = el("button", "btn btn-ghost btn-sm", "清除筛选");
+      resetBtn.type = "button";
+      resetBtn.addEventListener("click", clearFilters);
+      box.append(resetBtn);
+      els.boardColumns.append(box);
+      return;
+    }
 
     for (const col of COLUMNS) {
       const items = tasks.filter((t) => col.states.includes(t.state));
@@ -547,6 +788,155 @@ export function initWebUi({
 
       section.append(header, list);
       els.boardColumns.append(section);
+    }
+  }
+
+  function renderCollabStatus(data) {
+    if (!els.collabStatusPanel) return;
+    if (!data) {
+      if (els.csBadgeQueue) {
+        els.csBadgeQueue.className = "pill pill-state-cancelled";
+        els.csBadgeQueue.textContent = "队列 —";
+      }
+      if (els.csBadgeModels) {
+        els.csBadgeModels.className = "pill pill-state-cancelled";
+        els.csBadgeModels.textContent = "模型 —";
+      }
+      if (els.csBadgeQuota) {
+        els.csBadgeQuota.className = "pill pill-state-cancelled";
+        els.csBadgeQuota.textContent = "额度 —";
+      }
+      if (els.csUpdated) els.csUpdated.textContent = "展开时读取只读摘要（不触发模型/额度实时探测）";
+      if (els.csQueueContent) els.csQueueContent.textContent = "尚未加载";
+      if (els.csModelsContent) els.csModelsContent.textContent = "尚未加载";
+      if (els.csQuotaContent) els.csQuotaContent.textContent = "尚未加载";
+      return;
+    }
+
+    const q = data.queue ?? { available: false, counts: { total: 0, waiting: 0, running: 0, blocked: 0 }, items: [] };
+    const m = data.models ?? { available: false, status: "idle", count: 0, items: [], message: null };
+    const quota = data.quota ?? { status: "unknown", cli: "unknown", accountVerified: false, reason: null };
+
+    if (els.csUpdated) {
+      els.csUpdated.textContent = `更新于 ${formatTime(data.generatedAt)}${data.live ? "（含实时探测）" : "（轻量摘要）"}`;
+    }
+
+    if (els.csBadgeQueue) {
+      const qTotal = q.counts?.total ?? 0;
+      const hasBlocked = (q.counts?.blocked ?? 0) > 0;
+      els.csBadgeQueue.className = hasBlocked
+        ? "pill pill-lease-expired"
+        : qTotal > 0
+          ? "pill pill-lease-expiring"
+          : "pill pill-lease-active";
+      els.csBadgeQueue.textContent = `队列 ${qTotal}`;
+    }
+
+    if (els.csBadgeModels) {
+      if (m.status === "ok") {
+        els.csBadgeModels.className = "pill pill-lease-active";
+        els.csBadgeModels.textContent = `模型 ${m.count ?? m.items?.length ?? 0}`;
+      } else if (m.status === "idle") {
+        els.csBadgeModels.className = "pill pill-state-cancelled";
+        els.csBadgeModels.textContent = "模型 待探测";
+      } else {
+        els.csBadgeModels.className = "pill pill-lease-expiring";
+        els.csBadgeModels.textContent = "模型 不可用";
+      }
+    }
+
+    if (els.csBadgeQuota) {
+      if (quota.status === "available") {
+        els.csBadgeQuota.className = "pill pill-lease-active";
+        els.csBadgeQuota.textContent = "额度 可用";
+      } else if (quota.status === "exhausted") {
+        els.csBadgeQuota.className = "pill pill-lease-expired";
+        els.csBadgeQuota.textContent = "额度 耗尽";
+      } else {
+        els.csBadgeQuota.className = "pill pill-state-cancelled";
+        els.csBadgeQuota.textContent = "额度 未知";
+      }
+    }
+
+    if (els.csQueueContent) {
+      els.csQueueContent.textContent = "";
+      if (!q.available) {
+        els.csQueueContent.append(el("p", "meta-text", "当前无法读取 Fallback 队列。"));
+      } else {
+        const c = q.counts ?? {};
+        els.csQueueContent.append(
+          el(
+            "p",
+            "meta-text",
+            `共 ${c.total ?? 0} 项 · 等待 ${c.waiting ?? 0} · 运行 ${c.running ?? 0} · 阻塞 ${c.blocked ?? 0}`,
+          ),
+        );
+        if (Array.isArray(q.items) && q.items.length > 0) {
+          const ul = el("ul", "cs-list");
+          for (const item of q.items) {
+            const li = el("li", "cs-item");
+            const top = el("div", "cs-item-top");
+            const jumpBtn = el("button", "btn btn-ghost btn-sm mono", `#${shortId(item.id)}`);
+            jumpBtn.type = "button";
+            jumpBtn.addEventListener("click", () => openTaskDetail(item.id));
+            top.append(jumpBtn);
+            top.append(el("span", "pill pill-state-review", item.state || "unknown"));
+            li.append(top);
+            if (item.title) li.append(el("div", "", item.title));
+            if (item.reason) li.append(el("div", "meta-text", `原因：${item.reason}`));
+            if (item.retryAt) li.append(el("div", "meta-text mono", `重试：${formatTime(item.retryAt)}`));
+            ul.append(li);
+          }
+          els.csQueueContent.append(ul);
+        } else {
+          els.csQueueContent.append(el("p", "meta-text", "队列为空。"));
+        }
+      }
+    }
+
+    if (els.csModelsContent) {
+      els.csModelsContent.textContent = "";
+      if (Array.isArray(m.items) && m.items.length > 0) {
+        const ul = el("ul", "cs-list");
+        for (const model of m.items) {
+          const li = el("li", "cs-item");
+          const top = el("div", "cs-item-top");
+          top.append(el("span", "mono", model.id));
+          if (model.default) top.append(el("span", "pill pill-lease-active", "默认"));
+          li.append(top);
+          if (Array.isArray(model.efforts) && model.efforts.length > 0) {
+            li.append(el("div", "meta-text", `efforts: ${model.efforts.join(", ")}`));
+          }
+          if (model.description) {
+            li.append(el("div", "meta-text", model.description));
+          }
+          ul.append(li);
+        }
+        els.csModelsContent.append(ul);
+      } else {
+        els.csModelsContent.append(el("p", "meta-text", m.message || "暂无模型信息。"));
+      }
+    }
+
+    if (els.csQuotaContent) {
+      els.csQuotaContent.textContent = "";
+      const ul = el("ul", "cs-list");
+      const summaryLi = el("li", "cs-item");
+      summaryLi.append(el("div", "", `状态：${quota.status || "unknown"} · CLI：${quota.cli || "unknown"}`));
+      summaryLi.append(
+        el("div", "meta-text", `账号校验：${quota.accountVerified ? "已验证" : "未验证"} · 并发任务：${quota.activeJobs ?? 0}/${quota.maxConcurrentJobs ?? 3}`),
+      );
+      if (quota.observedAt) {
+        summaryLi.append(el("div", "meta-text mono", `观测时间：${formatTime(quota.observedAt)}`));
+      }
+      if (quota.resetAt) {
+        summaryLi.append(el("div", "meta-text mono", `预计重置：${formatTime(quota.resetAt)}`));
+      }
+      if (quota.reason) {
+        summaryLi.append(el("div", "meta-text", `说明：${quota.reason}`));
+      }
+      ul.append(summaryLi);
+      els.csQuotaContent.append(ul);
     }
   }
 
@@ -653,12 +1043,57 @@ export function initWebUi({
   function applyQuickFilter(filter, linkKey = "") {
     clearSearchDebounce();
     state.offset = 0;
+    state.blockedOnly = Boolean(filter?.blocked);
     els.searchInput.value = filter?.q ?? "";
     const nextState = linkKey === "active" ? "active" : (filter?.state ?? "");
     els.stateFilter.value = nextState;
     els.priorityFilter.value = filter?.priority ?? "";
     els.leaseFilter.value = filter?.lease ?? "";
+    syncPresetChips();
     return switchTab("board");
+  }
+
+  async function fetchCollabStatus({ live = false } = {}) {
+    if (!els.collabStatusPanel) return;
+    const ticket = beginRequest("collabStatus");
+    if (els.csRefreshBtn) els.csRefreshBtn.disabled = true;
+    if (els.csLiveBtn) els.csLiveBtn.disabled = true;
+    if (els.csUpdated) els.csUpdated.textContent = live ? "正在探测队列、模型与额度…" : "正在读取只读摘要…";
+    try {
+      const url = live ? "/api/collab/status?live=1" : "/api/collab/status";
+      const res = await fetchImpl(url, {
+        headers: authHeaders(),
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: ticket.signal,
+      });
+      if (!isTicketCurrent(ticket)) return;
+      if (res.status === 401) {
+        handleUnauthorized({
+          message: "登录会话已失效或未登录，请使用 Google 账号重新登录。",
+          authError: state.token
+            ? "令牌无效或已过期，请重新登录。"
+            : "当前会话未认证或已过期，请点击「使用 Google 登录」。",
+        });
+        return;
+      }
+      if (!res.ok) {
+        if (els.csUpdated) els.csUpdated.textContent = `读取队列与额度状态失败（HTTP ${res.status}）`;
+        return;
+      }
+      const data = await res.json();
+      if (!isTicketCurrent(ticket)) return;
+      state.collabStatus = data;
+      state.collabStatusLoaded = true;
+      renderCollabStatus(data);
+    } catch (err) {
+      if (isAbortError(err, ticket.signal) || !isTicketCurrent(ticket)) return;
+      if (els.csUpdated) els.csUpdated.textContent = "网络错误，未能读取队列与额度状态。";
+    } finally {
+      finishRequest(ticket);
+      if (els.csRefreshBtn) els.csRefreshBtn.disabled = false;
+      if (els.csLiveBtn) els.csLiveBtn.disabled = false;
+    }
   }
 
   async function fetchBoard({ isAuto = false } = {}) {
@@ -674,6 +1109,7 @@ export function initWebUi({
     if (st) params.set("state", st);
     if (pr) params.set("priority", pr);
     if (lease) params.set("lease", lease);
+    if (state.blockedOnly) params.set("blocked", "true");
     if (state.offset > 0) params.set("offset", String(state.offset));
     if (state.limit !== DEFAULT_PAGE_LIMIT) params.set("limit", String(state.limit));
 
@@ -726,6 +1162,8 @@ export function initWebUi({
       renderSummary(state.summary);
       renderBoard(state.tasks);
       renderPagination(state.pagination);
+      syncPresetChips();
+      ensureLeaseTimer();
       els.lastUpdated.textContent = `更新于 ${formatTime(data.generatedAt)}`;
     } catch (err) {
       if (isAbortError(err, ticket.signal) || !isTicketCurrent(ticket, "board")) return;
@@ -809,10 +1247,46 @@ export function initWebUi({
     grid.append(item);
   }
 
+  function buildDepJumpList(items) {
+    const ul = el("ul", "dep-link-list");
+    for (const item of items) {
+      const depId = typeof item === "string" ? item : item.id;
+      const depTitle = typeof item === "object" && item?.title ? item.title : "";
+      const depState = typeof item === "object" && item?.state ? item.state : "";
+      const li = el("li");
+      const btn = el("button", "dep-link-btn");
+      btn.type = "button";
+      btn.dataset.jumpTaskId = depId;
+      const main = el("div", "dep-link-main");
+      main.append(el("span", "dep-link-title", depTitle || `#${shortId(depId)}`));
+      main.append(el("span", "mono meta-text", depId));
+      btn.append(main);
+      if (depState) btn.append(el("span", `pill pill-state-${depState}`, depState));
+      btn.addEventListener("click", () => openTaskDetail(depId));
+      li.append(btn);
+      ul.append(li);
+    }
+    return ul;
+  }
+
   function renderTaskDetail(task) {
+    state.drawerTask = task;
     els.drawerEyebrow.textContent = `任务详情（只读） · ${task.project || "agent-mcp-node"}`;
     els.drawerTitle.textContent = task.title || "(无标题)";
     els.drawerBody.textContent = "";
+
+    const branchName = task.branch || `collab/${task.id}`;
+    const copyRow = el("div", "copy-actions");
+    const copyIdBtn = el("button", "btn btn-ghost btn-sm", "复制 Task ID");
+    copyIdBtn.type = "button";
+    copyIdBtn.dataset.copy = "task-id";
+    copyIdBtn.addEventListener("click", () => copyText(task.id, copyIdBtn, "复制 Task ID"));
+    const copyBranchBtn = el("button", "btn btn-ghost btn-sm", "复制分支名");
+    copyBranchBtn.type = "button";
+    copyBranchBtn.dataset.copy = "branch";
+    copyBranchBtn.addEventListener("click", () => copyText(branchName, copyBranchBtn, "复制分支名"));
+    copyRow.append(copyIdBtn, copyBranchBtn);
+    els.drawerBody.append(copyRow);
 
     const grid = el("div", "kv-grid");
     addKv(grid, "ID", task.id, true);
@@ -821,22 +1295,49 @@ export function initWebUi({
     addKv(grid, "优先级", task.priority || "—");
     addKv(grid, "execution", task.execution || "auto");
     addKv(grid, "route", task.route || "—");
+    addKv(grid, "分支名", branchName, true);
     addKv(grid, "owner", task.owner || "—", true);
-    addKv(grid, "leaseState", task.leaseState || "—");
+    const leaseItem = el("div", "kv-item");
+    leaseItem.append(el("div", "kv-label", "leaseState"));
+    const leaseVal = el("div", "kv-value");
+    const badge = computeLeaseBadge(task);
+    if (badge) {
+      const pill = el("span", badge.className, badge.text);
+      pill.dataset.leaseState = task.leaseState || "";
+      if (Number.isFinite(Number(task.leaseExpiresAt)) && Number(task.leaseExpiresAt) > 0) {
+        pill.dataset.leaseExpiresAt = String(task.leaseExpiresAt);
+      }
+      leaseVal.append(pill);
+    } else {
+      leaseVal.textContent = task.leaseState || "—";
+    }
+    leaseItem.append(leaseVal);
+    grid.append(leaseItem);
     addKv(grid, "更新时间", formatTime(task.updated));
     addKv(grid, "fileCount", String(task.fileCount ?? 0));
     els.drawerBody.append(grid);
 
     const blockedSection = el("section", "detail-section");
     blockedSection.append(el("h3", "", "blockedBy 依赖阻塞"));
-    if (Array.isArray(task.blockedBy) && task.blockedBy.length > 0) {
-      const ul = el("ul", "detail-list");
-      for (const dep of task.blockedBy) ul.append(el("li", "mono", dep));
-      blockedSection.append(ul);
+    const blockedItems = Array.isArray(task.blockedByDetails) && task.blockedByDetails.length > 0
+      ? task.blockedByDetails
+      : (Array.isArray(task.blockedBy) ? task.blockedBy : []);
+    if (blockedItems.length > 0) {
+      blockedSection.append(buildDepJumpList(blockedItems));
     } else {
       blockedSection.append(el("p", "meta-text", "无未完成阻塞依赖。"));
     }
     els.drawerBody.append(blockedSection);
+
+    const dependentsSection = el("section", "detail-section");
+    dependentsSection.append(el("h3", "", "dependents 被阻塞子任务"));
+    const dependents = Array.isArray(task.dependents) ? task.dependents : [];
+    if (dependents.length > 0) {
+      dependentsSection.append(buildDepJumpList(dependents));
+    } else {
+      dependentsSection.append(el("p", "meta-text", "无下游依赖任务。"));
+    }
+    els.drawerBody.append(dependentsSection);
 
     const scopeSection = el("section", "detail-section");
     scopeSection.append(el("h3", "", "fileScope"));
@@ -892,10 +1393,12 @@ export function initWebUi({
       histSection.append(el("p", "meta-text", "暂无历史记录。"));
     }
     els.drawerBody.append(histSection);
+    ensureLeaseTimer();
   }
 
   async function openTaskDetail(id) {
     state.drawerTaskId = id;
+    state.drawerTask = null;
     els.drawerBackdrop.classList.remove("hidden");
     els.detailDrawer.classList.remove("hidden");
     els.drawerTitle.textContent = "加载中…";
@@ -924,6 +1427,10 @@ export function initWebUi({
         els.drawerTitle.textContent = "无法加载任务详情";
         els.drawerBody.textContent = "";
         els.drawerBody.append(el("p", "error-text", `请求返回 HTTP ${res.status}`));
+        const retryBtn = el("button", "btn btn-ghost btn-sm", "重试");
+        retryBtn.type = "button";
+        retryBtn.addEventListener("click", () => openTaskDetail(id));
+        els.drawerBody.append(retryBtn);
         return;
       }
       const data = await res.json();
@@ -935,6 +1442,10 @@ export function initWebUi({
       els.drawerTitle.textContent = "加载失败";
       els.drawerBody.textContent = "";
       els.drawerBody.append(el("p", "error-text", "网络错误，未能获取任务详情。"));
+      const retryBtn = el("button", "btn btn-ghost btn-sm", "重试");
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", () => openTaskDetail(id));
+      els.drawerBody.append(retryBtn);
     } finally {
       finishRequest(ticket);
     }
@@ -964,9 +1475,11 @@ export function initWebUi({
     state.hidden = nowHidden;
     if (nowHidden) {
       stopAutoRefresh();
+      stopLeaseTimer();
       return;
     }
     if (wasHidden) {
+      ensureLeaseTimer();
       const seconds = Number(els.autoRefresh.value);
       if (Number.isFinite(seconds) && seconds > 0) {
         updateAutoRefresh();
@@ -978,12 +1491,15 @@ export function initWebUi({
   function onFilterChange() {
     clearSearchDebounce();
     state.offset = 0;
+    state.blockedOnly = false;
+    syncPresetChips();
     return fetchBoard();
   }
 
   els.searchInput.addEventListener("input", () => {
     clearSearchDebounce();
     state.offset = 0;
+    syncPresetChips();
     searchDebounce = setTimeoutImpl(() => {
       searchDebounce = null;
       fetchBoard();
@@ -994,6 +1510,29 @@ export function initWebUi({
   els.leaseFilter.addEventListener("change", onFilterChange);
   els.refreshBtn.addEventListener("click", () => refreshActive());
   els.autoRefresh.addEventListener("change", updateAutoRefresh);
+
+  if (els.presetBar) {
+    const buttons = els.presetBar.querySelectorAll?.("button[data-preset]") ?? [];
+    for (const btn of buttons) {
+      btn.addEventListener("click", () => {
+        applyPreset(btn.dataset?.preset || "all");
+      });
+    }
+  }
+
+  if (els.collabStatusPanel) {
+    els.collabStatusPanel.addEventListener("toggle", () => {
+      if (els.collabStatusPanel.open && !state.collabStatusLoaded) {
+        fetchCollabStatus({ live: false });
+      }
+    });
+  }
+  if (els.csRefreshBtn) {
+    els.csRefreshBtn.addEventListener("click", () => fetchCollabStatus({ live: false }));
+  }
+  if (els.csLiveBtn) {
+    els.csLiveBtn.addEventListener("click", () => fetchCollabStatus({ live: true }));
+  }
 
   if (els.pagePrev) {
     els.pagePrev.addEventListener("click", () => {
@@ -1079,14 +1618,19 @@ export function initWebUi({
     logout,
     fetchBoard,
     fetchOverview,
+    fetchCollabStatus,
     openTaskDetail,
     closeDrawer,
     switchTab,
     applyQuickFilter,
+    applyPreset,
+    clearFilters,
     clearToken,
     connectToken,
     updateAutoRefresh,
     stopAutoRefresh,
+    stopLeaseTimer,
+    updateLeaseCountdowns,
     handleVisibilityChange,
   };
 }

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { actor } from "../collab/board.mjs";
 import { redactSecrets } from "../audit.mjs";
 import { buildOverviewPayload } from "./overview.mjs";
+import { buildCollabStatusPayload } from "./collab-status.mjs";
 import {
   handleWebUiAuthRequest,
   isWebUiAuthRoute,
@@ -84,7 +85,72 @@ export function sanitizeText(value) {
   return out;
 }
 
-function sanitizeTaskSummary(task) {
+function buildTaskMetadataIndex(board) {
+  const byId = new Map();
+  const dependentsById = new Map();
+  const leaseExpiresById = new Map();
+  if (!board?.db) {
+    return { byId, dependentsById, leaseExpiresById };
+  }
+  let rows = [];
+  try {
+    rows = board.db
+      .prepare(
+        `SELECT id,
+                json_extract(body, '$.title') AS title,
+                json_extract(body, '$.state') AS state,
+                json_extract(body, '$.spec.priority') AS priority,
+                json_extract(body, '$.spec.dependencies') AS deps,
+                json_extract(body, '$.lease.expiresAt') AS leaseExpiresAt
+           FROM tasks`,
+      )
+      .all();
+  } catch {
+    return { byId, dependentsById, leaseExpiresById };
+  }
+
+  for (const row of rows) {
+    if (!row?.id) continue;
+    const ref = {
+      id: row.id,
+      title: sanitizeText(String(row.title ?? "")),
+      state: typeof row.state === "string" ? row.state : "open",
+      priority: typeof row.priority === "string" ? row.priority : "normal",
+    };
+    byId.set(row.id, ref);
+    const exp = Number(row.leaseExpiresAt);
+    leaseExpiresById.set(row.id, Number.isFinite(exp) && exp > 0 ? Math.trunc(exp) : null);
+  }
+
+  for (const row of rows) {
+    if (!row?.id || !row.deps) continue;
+    let deps;
+    try {
+      deps = JSON.parse(row.deps);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(deps)) continue;
+    const childRef = byId.get(row.id);
+    if (!childRef) continue;
+    for (const depId of deps) {
+      if (typeof depId !== "string") continue;
+      if (!dependentsById.has(depId)) dependentsById.set(depId, []);
+      dependentsById.get(depId).push(childRef);
+    }
+  }
+
+  return { byId, dependentsById, leaseExpiresById };
+}
+
+function sanitizeTaskSummary(task, metaIndex = null) {
+  const leaseExpiresAt =
+    metaIndex?.leaseExpiresById?.has(task.id)
+      ? metaIndex.leaseExpiresById.get(task.id)
+      : (Number.isFinite(Number(task.leaseExpiresAt)) && Number(task.leaseExpiresAt) > 0
+          ? Math.trunc(Number(task.leaseExpiresAt))
+          : null);
+  const dependents = metaIndex?.dependentsById?.get(task.id) ?? [];
   return {
     id: task.id,
     rev: task.rev,
@@ -95,14 +161,16 @@ function sanitizeTaskSummary(task) {
     owner: task.owner ?? null,
     target: task.target ?? null,
     leaseState: task.leaseState ?? null,
+    leaseExpiresAt,
     blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy.filter((x) => typeof x === "string") : [],
+    dependentsCount: dependents.length,
     fileScope: Array.isArray(task.fileScope) ? task.fileScope.map((x) => sanitizeText(String(x))) : [],
     fileCount: Number.isInteger(task.fileCount) ? task.fileCount : (Array.isArray(task.fileScope) ? task.fileScope.length : 0),
     updated: task.updated ?? null,
   };
 }
 
-function sanitizeTaskDetail(inspected) {
+function sanitizeTaskDetail(inspected, metaIndex = null) {
   const spec = inspected.spec ?? {};
   const fileScope = Array.isArray(spec.fileScope) ? spec.fileScope.map((x) => sanitizeText(String(x))) : [];
   const acceptanceCriteria = Array.isArray(spec.acceptanceCriteria)
@@ -111,6 +179,23 @@ function sanitizeTaskDetail(inspected) {
   const dependencies = Array.isArray(spec.dependencies)
     ? spec.dependencies.filter((x) => typeof x === "string")
     : [];
+  const blockedBy = Array.isArray(inspected.blockedBy)
+    ? inspected.blockedBy.filter((x) => typeof x === "string")
+    : [];
+  const blockedByDetails = blockedBy.map((depId) => {
+    const found = metaIndex?.byId?.get(depId);
+    return found ?? { id: depId, title: "", state: "unknown", priority: "normal" };
+  });
+  const dependents = metaIndex?.dependentsById?.get(inspected.id) ?? [];
+  const rawExp = Number(inspected.lease?.expiresAt);
+  const leaseExpiresAt =
+    Number.isFinite(rawExp) && rawExp > 0
+      ? Math.trunc(rawExp)
+      : (metaIndex?.leaseExpiresById?.get(inspected.id) ?? null);
+  const branch =
+    typeof inspected.branch === "string" && inspected.branch.trim()
+      ? sanitizeText(inspected.branch.trim())
+      : `collab/${inspected.id}`;
   const history = Array.isArray(inspected.history)
     ? inspected.history.map((row) => ({
         rev: row.rev,
@@ -132,10 +217,14 @@ function sanitizeTaskDetail(inspected) {
     model: spec.model ?? "auto",
     reasoningEffort: spec.reasoningEffort ?? "auto",
     route: inspected.route ?? null,
+    branch,
     owner: inspected.owner ?? null,
     target: inspected.target ?? null,
     leaseState: inspected.leaseState ?? null,
-    blockedBy: Array.isArray(inspected.blockedBy) ? inspected.blockedBy.filter((x) => typeof x === "string") : [],
+    leaseExpiresAt,
+    blockedBy,
+    blockedByDetails,
+    dependents,
     dependencies,
     fileScope,
     fileCount: fileScope.length,
@@ -311,9 +400,10 @@ export async function handleWebUiRequest(
   const isUiRoute = pathname === "/ui" || pathname.startsWith("/ui/");
   const isOverviewApi = pathname === "/api/overview";
   const isBoardApi = pathname === "/api/board";
+  const isCollabStatusApi = pathname === "/api/collab/status";
   const isTaskApi = pathname.startsWith("/api/tasks/");
 
-  if (!isUiRoute && !isOverviewApi && !isBoardApi && !isTaskApi) {
+  if (!isUiRoute && !isOverviewApi && !isBoardApi && !isCollabStatusApi && !isTaskApi) {
     return false;
   }
 
@@ -394,11 +484,29 @@ export async function handleWebUiRequest(
     return true;
   }
 
+  if (isCollabStatusApi) {
+    const liveParam = (url.searchParams.get("live") ?? "").trim().toLowerCase();
+    const includeLive = liveParam === "1" || liveParam === "true";
+    const payload = await buildCollabStatusPayload({
+      board,
+      clientId: verified.clientId ?? null,
+      sanitizeText,
+      includeLive,
+      now: typeof board.clock === "function" ? board.clock() : Date.now(),
+    });
+    sendJson(res, 200, redactSecrets(payload), SECURITY_HEADERS);
+    return true;
+  }
+
+  const metaIndex = buildTaskMetadataIndex(board);
+
   if (isBoardApi) {
     const rawQ = (url.searchParams.get("q") ?? "").trim();
     const stateParam = (url.searchParams.get("state") ?? "").trim().toLowerCase();
     const priorityParam = (url.searchParams.get("priority") ?? "").trim().toLowerCase();
     const leaseParam = (url.searchParams.get("lease") ?? "").trim().toLowerCase();
+    const blockedParam = (url.searchParams.get("blocked") ?? "").trim().toLowerCase();
+    const blockedOnly = blockedParam === "1" || blockedParam === "true";
     const offsetParam = Number.parseInt(url.searchParams.get("offset") ?? "0", 10);
     const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "200", 10);
 
@@ -420,19 +528,44 @@ export async function handleWebUiRequest(
         byPriority: boardSummary.byPriority,
         blockedCount: boardSummary.blockedCount,
       };
-      const queried = board.query({
-        state: effectiveState,
-        priority: effectivePriority,
-        lease: effectiveLease,
-        q: rawQ,
-        offset: safeOffset,
-        limit: safeLimit,
-      });
-      tasks = queried.tasks.map(sanitizeTaskSummary);
-      pagination = queried.pagination;
+      if (blockedOnly) {
+        const queried = board.query({
+          state: effectiveState,
+          priority: effectivePriority,
+          lease: effectiveLease,
+          q: rawQ,
+          offset: 0,
+          limit: 500,
+        });
+        const filtered = queried.tasks
+          .filter((task) => Array.isArray(task.blockedBy) && task.blockedBy.length > 0)
+          .map((task) => sanitizeTaskSummary(task, metaIndex));
+        tasks = filtered.slice(safeOffset, safeOffset + safeLimit);
+        const hasMore = safeOffset + tasks.length < filtered.length;
+        pagination = {
+          offset: safeOffset,
+          limit: safeLimit,
+          total: filtered.length,
+          returned: tasks.length,
+          hasMore,
+          nextOffset: hasMore ? safeOffset + tasks.length : null,
+          truncated: hasMore,
+        };
+      } else {
+        const queried = board.query({
+          state: effectiveState,
+          priority: effectivePriority,
+          lease: effectiveLease,
+          q: rawQ,
+          offset: safeOffset,
+          limit: safeLimit,
+        });
+        tasks = queried.tasks.map((task) => sanitizeTaskSummary(task, metaIndex));
+        pagination = queried.pagination;
+      }
     } else {
       const q = rawQ.toLowerCase();
-      const allTasks = loadAllBoardTasks(board, who);
+      const allTasks = loadAllBoardTasks(board, who).map((task) => sanitizeTaskSummary(task, metaIndex));
       summary = buildSummary(allTasks);
       const matched = allTasks.filter((task) => {
         if (effectiveState === "active" && task.state !== "claimed" && task.state !== "running") return false;
@@ -442,6 +575,7 @@ export async function handleWebUiRequest(
           if (effectiveLease === "none" && task.leaseState) return false;
           if (effectiveLease !== "none" && task.leaseState !== effectiveLease) return false;
         }
+        if (blockedOnly && !(Array.isArray(task.blockedBy) && task.blockedBy.length > 0)) return false;
         if (q) {
           const haystack = [
             task.id,
@@ -486,6 +620,7 @@ export async function handleWebUiRequest(
           state: effectiveState,
           priority: effectivePriority,
           lease: effectiveLease,
+          blocked: blockedOnly,
         },
         tasks,
       }),
@@ -516,7 +651,7 @@ export async function handleWebUiRequest(
       {
         ok: true,
         readOnly: true,
-        task: redactSecrets(sanitizeTaskDetail(inspected)),
+        task: redactSecrets(sanitizeTaskDetail(inspected, metaIndex)),
       },
       SECURITY_HEADERS,
     );

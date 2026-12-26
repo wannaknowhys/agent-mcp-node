@@ -145,6 +145,14 @@
           </div>
         </section>
 
+        <section id="preset-bar" class="preset-bar" aria-label="快捷筛选预设">
+          <button class="chip-btn is-active" type="button" data-preset="all" aria-pressed="true">全部</button>
+          <button class="chip-btn" type="button" data-preset="open" aria-pressed="false">仅待认领</button>
+          <button class="chip-btn" type="button" data-preset="lease-active" aria-pressed="false">仅活跃租约</button>
+          <button class="chip-btn" type="button" data-preset="lease-expired" aria-pressed="false">仅过期租约</button>
+          <button class="chip-btn" type="button" data-preset="blocked" aria-pressed="false">有依赖阻塞</button>
+        </section>
+
         <section id="board-columns" class="board-grid" aria-label="任务看板列"></section>
         <nav id="board-pagination" class="pagination-bar hidden" aria-label="看板分页">
           <span id="pagination-info" class="meta-text" aria-live="polite"></span>
@@ -153,6 +161,40 @@
             <button id="page-next" class="btn btn-ghost" type="button">下一页</button>
           </div>
         </nav>
+
+        <details id="collab-status-panel" class="collab-status-panel">
+          <summary class="collab-status-summary">
+            <span class="collab-status-title">队列与额度状态（只读）</span>
+            <span class="collab-status-badges">
+              <span id="cs-badge-queue" class="pill pill-state-cancelled">队列 —</span>
+              <span id="cs-badge-models" class="pill pill-state-cancelled">模型 —</span>
+              <span id="cs-badge-quota" class="pill pill-state-cancelled">额度 —</span>
+            </span>
+          </summary>
+          <div class="collab-status-body">
+            <div class="collab-status-actions">
+              <span id="cs-updated" class="meta-text">展开时读取只读摘要（不触发模型/额度实时探测）</span>
+              <div class="collab-status-btns">
+                <button id="cs-refresh-btn" class="btn btn-ghost" type="button">刷新队列</button>
+                <button id="cs-live-btn" class="btn btn-primary" type="button">刷新实时状态</button>
+              </div>
+            </div>
+            <div class="collab-status-grid">
+              <section class="collab-status-card" aria-label="Fallback 队列">
+                <h4>Fallback 队列</h4>
+                <div id="cs-queue-content" class="meta-text">尚未加载</div>
+              </section>
+              <section class="collab-status-card" aria-label="可用模型目录">
+                <h4>可用模型目录</h4>
+                <div id="cs-models-content" class="meta-text">尚未加载</div>
+              </section>
+              <section class="collab-status-card" aria-label="Codex 额度观测">
+                <h4>Codex 额度观测</h4>
+                <div id="cs-quota-content" class="meta-text">尚未加载</div>
+              </section>
+            </div>
+          </div>
+        </details>
       </section>
 
       <section id="overview-view" class="overview-view hidden" role="tabpanel" aria-labelledby="tab-overview">
