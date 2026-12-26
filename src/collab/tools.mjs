@@ -34,9 +34,19 @@ export function registerCollaboration(board, server, register, audit, authContex
 
   // Existing 6 collaboration tools (preserved with backward-compatible schemas)
   tool("collab_board",
-    "Start here for coding tasks. " + policy + " Board entries, notes and results are shared. Do not put secrets here.",
-    { offset: z.number().int().nonnegative().optional() },
-    (who, a) => board.list(who, a.offset));
+    "Start here for coding tasks. " + policy + " Board entries, notes and results are shared. Do not put secrets here. " +
+    "Pagination: page size 25 by default (limit 1-100), returns total/hasMore/nextOffset/nextCursor. " +
+    "Filter with state (open, claimed, running, review, failed, interrupted, stopped, done, cancelled, or active=claimed+running). " +
+    "For stable paging while tasks update, follow nextCursor: the first page freezes membership/order (fields stay live, new tasks need a fresh scan); " +
+    "offset-only paging starts a fresh snapshot each call. An expired cursor fails explicitly; restart from the first page.",
+    {
+      offset: z.number().int().nonnegative().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+      state: z.enum(["open", "claimed", "running", "review", "failed",
+        "interrupted", "stopped", "done", "cancelled", "active"]).optional(),
+      cursor: z.string().min(1).max(512).optional()
+    },
+    (who, a) => board.list(who, a));
 
   tool("collab_create",
     "Create a shared agent-mcp-node task. Include description, acceptance checks and file scope. Default auto leaves choice to assignee. Pin only at user request. Retry with identical requirements and requestId. Ask first for any other project.",
@@ -103,7 +113,7 @@ export function registerCollaboration(board, server, register, audit, authContex
     (_, a, auth) => integration.checkpoint(auth, a));
 
   tool("collab_resume",
-    "Recover task context from the latest valid checkpoint (skipping corrupted entries), merged completed steps, and live read-only worktree diff. Never commits or overwrites code.",
+    "Recover task context from the latest valid checkpoint (skipping corrupted entries), merged completed steps, and live read-only worktree diff. Reports unknownCount/summary for unknown/unverified files; never assume those are unchanged. Never commits or overwrites code.",
     {
       id,
       requireOwner: z.boolean().optional(),
@@ -137,7 +147,7 @@ export function registerCollaboration(board, server, register, audit, authContex
     (_, a, auth) => integration.takeover(auth, a));
 
   tool("collab_queue",
-    "Inspect or manage the restricted fallback queue (list waiting/ready items, check status, poll due retries, cancel waiting retry, or reconcile blocked execution after stop and worktree review). For quota recovery poll only with a prompt and fresh account-bound permission; nextActions provides safe alternatives. Cancel waiting or reconcile blocked execution before switching to direct MCP.",
+    "Inspect or manage the restricted fallback queue (list waiting/ready items with taskState/leaseState/actionable/blockedReason and expired/interrupted/unknown summary counts, check status, poll due retries, cancel waiting retry, or reconcile blocked execution after stop and worktree review). Ready excludes expired-lease and interrupted tasks. For quota recovery poll only with a prompt and fresh account-bound permission; nextActions provides safe alternatives. Cancel waiting or reconcile blocked execution before switching to direct MCP.",
     {
       action: z.enum(["list", "status", "poll", "cancel", "reconcile"]).optional(),
       id: id.optional(),

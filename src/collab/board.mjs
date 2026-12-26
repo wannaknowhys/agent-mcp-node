@@ -17,6 +17,48 @@ import { makeSpec, routeOptions, assignment } from "./spec.mjs";
 
 export const PROJECT = "agent-mcp-node";
 
+export const BOARD_PAGE_SIZE = 25;
+export const BOARD_MAX_PAGE_SIZE = 100;
+export const BOARD_STATES = Object.freeze([
+  "open", "claimed", "running", "review", "failed",
+  "interrupted", "stopped", "done", "cancelled", "active",
+]);
+
+/**
+ * Retention policy (R2-10). Only proven-terminal records older than
+ * `retentionMs` are pruned, in bounded batches, at startup
+ * (recoverStartup) or on demand via pruneRetention(). Tasks themselves
+ * are never deleted (dependencies/audit), active or unverified records
+ * (active inflight ops, executions without exit proof, checkpoints of
+ * non-terminal tasks, the newest checkpoints/events of terminal tasks,
+ * and the latest valid checkpoint) are always kept. Every field is
+ * configurable via Board options `{ retention: {...} }` or per-call
+ * overrides to pruneRetention(); retentionMs <= 0 disables pruning.
+ */
+export const BOARD_RETENTION_DEFAULTS = Object.freeze({
+  retentionMs: 90 * 24 * 60 * 60 * 1000,
+  keepCheckpointsPerTerminalTask: 10,
+  keepEventsPerTerminalTask: 20,
+  maxDeletePerTable: 1000,
+});
+
+function normalizeRetention(input = {}) {
+  const src = input && typeof input === "object" ? input : {};
+  const pick = (key, min) => {
+    const v = src[key];
+    return Number.isSafeInteger(v) && v >= min ? v : BOARD_RETENTION_DEFAULTS[key];
+  };
+  return {
+    // Explicit 0/negative retentionMs is the documented off switch.
+    retentionMs: Number.isSafeInteger(src.retentionMs)
+      ? src.retentionMs
+      : BOARD_RETENTION_DEFAULTS.retentionMs,
+    keepCheckpointsPerTerminalTask: pick("keepCheckpointsPerTerminalTask", 1),
+    keepEventsPerTerminalTask: pick("keepEventsPerTerminalTask", 1),
+    maxDeletePerTable: pick("maxDeletePerTable", 1),
+  };
+}
+
 function sanitizeSpec(spec) {
   if (!spec || typeof spec !== "object") return spec;
   return {
@@ -54,7 +96,16 @@ export function actor(clientId) {
 export class Board {
   constructor({rootDir,dataDir}, {models=listModels,run=runCodex,timeout=1800000,
     clock=Date.now,leaseMs=DEFAULT_LEASE_MS,verifyStopped,
-    periodicCheckpointMs=60000,maxPeriodicCheckpoints=30}={}) {
+    periodicCheckpointMs=60000,maxPeriodicCheckpoints=30,
+    retention=null,boardSnapshotTtlMs=10*60_000,maxBoardSnapshots=32}={}) {
+    this.retention = normalizeRetention(retention ?? {});
+    this.boardSnapshotTtlMs = Number.isSafeInteger(boardSnapshotTtlMs) && boardSnapshotTtlMs > 0
+      ? boardSnapshotTtlMs : 10*60_000;
+    this.maxBoardSnapshots = Number.isSafeInteger(maxBoardSnapshots) && maxBoardSnapshots >= 1
+      ? Math.min(maxBoardSnapshots, 256) : 32;
+    // Bounded stable-pagination snapshots: id -> {ids,state,createdAt,expiresAt}.
+    this._boardSnapshots = new Map();
+    this.lastRetentionPrune = null;
     this.root = fs.realpathSync(rootDir);
     this.home = path.join(dataDir,"collaboration");
     this.models = models;
@@ -89,10 +140,91 @@ export class Board {
       throw error;
     }
   }
+  _tableExists(name) {
+    return Boolean(this.db.prepare(
+      "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?").get(name));
+  }
+
+  /**
+   * Bounded retention prune (see BOARD_RETENTION_DEFAULTS). Deletes only
+   * proven-terminal records older than the cutoff (stale terminal
+   * fallback-queue rows of terminal tasks have no timestamp and are
+   * removed as already-terminal), at most
+   * maxDeletePerTable rows per table per call; repeat calls drain more.
+   * Never deletes tasks, active/unverified inflight operations,
+   * executions without exit proof, checkpoints of non-terminal tasks,
+   * the newest keep* checkpoints/events of a terminal task, or a task's
+   * latest valid-flagged checkpoint. `dryRun` reports counts only.
+   */
+  pruneRetention({ now = this.clock(), dryRun = false, ...overrides } = {}) {
+    const policy = normalizeRetention({ ...this.retention, ...overrides });
+    const result = {
+      policy, dryRun: Boolean(dryRun), now,
+      cutoff: policy.retentionMs > 0 ? now - policy.retentionMs : null,
+      deleted: {}, candidates: {},
+    };
+    if (policy.retentionMs <= 0 || !Number.isSafeInteger(now)) {
+      result.disabled = true;
+      return result;
+    }
+    const cutoff = result.cutoff;
+    const cutoffIso = new Date(cutoff).toISOString();
+    const limit = policy.maxDeletePerTable;
+    // Each entry: [table, rowid-select SQL, params]. The rowid subquery
+    // bounds every DELETE; the same predicate drives dry-run counts.
+    const jobs = [];
+    if (this._tableExists("inflight_operations")) jobs.push(["inflight_operations",
+      `SELECT rowid FROM inflight_operations
+       WHERE state='finished' AND finished_at IS NOT NULL AND finished_at < ?`, [cutoff]]);
+    if (this._tableExists("lease_executions")) jobs.push(["lease_executions",
+      `SELECT le.rowid FROM lease_executions le JOIN tasks t ON t.id=le.task
+       WHERE json_extract(t.body,'$.state') IN ('done','cancelled')
+         AND le.updated_at < ?
+         AND (le.exited_at IS NOT NULL OR le.not_started=1)
+         AND le.generation IS NOT json_extract(t.body,'$.lease.generation')`, [cutoff]]);
+    if (this._tableExists("takeover_requests")) jobs.push(["takeover_requests",
+      `SELECT rowid FROM takeover_requests WHERE expires_at < ?`, [cutoff]]);
+    if (this._tableExists("fallback_queue")) jobs.push(["fallback_queue",
+      `SELECT q.rowid FROM fallback_queue q JOIN tasks t ON t.id=q.task
+       WHERE json_extract(t.body,'$.state') IN ('done','cancelled')
+         AND q.state IN ('succeeded','stopped')`, []]);
+    if (this._tableExists("checkpoints")) jobs.push(["checkpoints",
+      `SELECT c.rowid FROM checkpoints c JOIN tasks t ON t.id=c.task
+       WHERE json_extract(t.body,'$.state') IN ('done','cancelled')
+         AND c.created_at < ?
+         AND (SELECT COUNT(*) FROM checkpoints newer
+              WHERE newer.task=c.task AND newer.seq>c.seq) >= ?
+         AND c.seq IS NOT (SELECT MAX(seq) FROM checkpoints lv
+              WHERE lv.task=c.task AND lv.valid=1)`,
+      [cutoffIso, policy.keepCheckpointsPerTerminalTask]]);
+    jobs.push(["events",
+      `SELECT e.rowid FROM events e JOIN tasks t ON t.id=e.task
+       WHERE json_extract(t.body,'$.state') IN ('done','cancelled')
+         AND e.at < ?
+         AND (SELECT COUNT(*) FROM events newer
+              WHERE newer.task=e.task AND newer.rev>e.rev) >= ?`,
+      [cutoffIso, policy.keepEventsPerTerminalTask]]);
+    for (const [table, select, params] of jobs) {
+      const count = this.db.prepare(
+        `SELECT COUNT(*) AS n FROM (${select})`).get(...params).n;
+      result.candidates[table] = count;
+      result.deleted[table] = 0;
+      if (!dryRun && count > 0) {
+        result.deleted[table] = this.db.prepare(
+          `DELETE FROM ${table} WHERE rowid IN (${select} LIMIT ?)`)
+          .run(...params, limit).changes;
+      }
+    }
+    result.totalDeleted = Object.values(result.deleted).reduce((a, b) => a + b, 0);
+    result.totalCandidates = Object.values(result.candidates).reduce((a, b) => a + b, 0);
+    if (!dryRun) this.lastRetentionPrune = result;
+    return result;
+  }
+
   // Called only after successful HTTP listen (or explicitly by standalone tests).
   // Interruption means the previous server lost result tracking, not that its
   // process tree stopped. The original lease and execution record stay intact.
-  recoverStartup({ inspector = createOsProcessInspector() } = {}) {
+  recoverStartup({ inspector = createOsProcessInspector(), prune = true } = {}) {
     if (this.closed) throw Error("Board is closed");
     if (this.startupRecovered) return;
     // Old in-memory artifact sessions cannot commit in this instance. Keep
@@ -121,6 +253,11 @@ export class Board {
       const t=JSON.parse(body);
       if (leaseState(t,this.clock())==="legacy")
         this.save(t,"system","lease-migration",{lease:newLease(this.clock(),this.leaseMs)});
+    }
+    // Bounded retention prune once at startup; a prune failure must never
+    // block recovery, and active/unverified records are never candidates.
+    if (prune) {
+      try { this.pruneRetention(); } catch { /* retention is best-effort */ }
     }
     this.startupRecovered = true;
   }
@@ -251,16 +388,117 @@ export class Board {
     const history=this.db.prepare("SELECT * FROM events WHERE task=? ORDER BY rev DESC LIMIT 20").all(id).map(sanitizeEventRow);
     return {...task,leaseState:leaseState(task,this.clock()),blockedBy:this.blockedBy(task.spec),history};
   }
-  list(who,offset=0) {
-    const rows=this.db.prepare(`SELECT body FROM tasks ORDER BY
-      CASE json_extract(body,'$.spec.priority') WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'low' THEN 3 ELSE 2 END,
-      json_extract(body,'$.updated') DESC,id LIMIT 25 OFFSET ?`).all(offset);
-    return {you:who, tasks:rows.map(({body})=>{
-      const task=sanitizeTaskFields(JSON.parse(body));
-      const {id,rev,title,owner,state,updated,target,spec=makeSpec({})}=task;
-      return {id,rev,title,owner,state,updated,target,leaseState:leaseState(task,this.clock()),priority:spec.priority,execution:spec.execution,
-        blockedBy:this.blockedBy(spec),fileScope:spec.fileScope.slice(0,5),fileCount:spec.fileScope.length};
-    })};
+  _pruneBoardSnapshots(now) {
+    for (const [id, snap] of this._boardSnapshots) {
+      if (now >= snap.expiresAt) this._boardSnapshots.delete(id);
+    }
+    while (this._boardSnapshots.size >= this.maxBoardSnapshots) {
+      const oldest = this._boardSnapshots.keys().next().value;
+      if (oldest === undefined) break;
+      this._boardSnapshots.delete(oldest);
+    }
+  }
+
+  /**
+   * Backward-compatible board pagination (R2-10).
+   * Legacy calls list(who) / list(who, offset) keep the 25-task page and
+   * {you,tasks} shape, with total/hasMore/nextOffset/nextCursor added.
+   * Options form: list(who, {offset, limit, state, cursor}); limit is
+   * 1..100 (default 25), state filters by task state ("active" =
+   * claimed+running; "open"/"claimed" are the common cases).
+   * Stable snapshot semantics: the first page (no cursor) freezes the
+   * ordered task-id membership for the filter; following nextCursor
+   * pages through that frozen order, so updates/heartbeats/new tasks
+   * between pages can neither duplicate nor skip rows. Task fields are
+   * read live (rev/state/lease may be newer than the snapshot), newly
+   * created tasks appear only in a fresh scan, and a task whose state
+   * changed after the snapshot is still returned in its snapshot slot.
+   * Snapshots are bounded (maxBoardSnapshots, boardSnapshotTtlMs); an
+   * expired/unknown cursor fails explicitly instead of drifting.
+   * Offset-only paging remains available for legacy clients but each
+   * call starts a fresh snapshot, so cursor paging is the stable path.
+   */
+  list(who, offsetOrOptions = 0) {
+    const opts = typeof offsetOrOptions === "number"
+      ? { offset: offsetOrOptions }
+      : (offsetOrOptions && typeof offsetOrOptions === "object" ? offsetOrOptions : {});
+    const limit = opts.limit === undefined ? BOARD_PAGE_SIZE : opts.limit;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > BOARD_MAX_PAGE_SIZE)
+      throw Error(`Invalid board page limit (1-${BOARD_MAX_PAGE_SIZE})`);
+    const state = opts.state === undefined || opts.state === null || opts.state === ""
+      ? null : String(opts.state).trim().toLowerCase();
+    if (state !== null && !BOARD_STATES.includes(state))
+      throw Error("Invalid board state filter: " + state);
+    const now = this.clock();
+    let snapshot;
+    let offset;
+    if (opts.cursor !== undefined && opts.cursor !== null && opts.cursor !== "") {
+      let decoded;
+      try {
+        decoded = JSON.parse(Buffer.from(String(opts.cursor), "base64url").toString("utf8"));
+      } catch { throw Error("Invalid board cursor"); }
+      if (!decoded || decoded.v !== 1 || typeof decoded.snap !== "string" ||
+          !Number.isSafeInteger(decoded.pos) || decoded.pos < 0)
+        throw Error("Invalid board cursor");
+      snapshot = this._boardSnapshots.get(decoded.snap);
+      if (!snapshot || now >= snapshot.expiresAt) {
+        this._boardSnapshots.delete(decoded.snap);
+        throw Error("Board cursor expired; restart pagination from the first page");
+      }
+      if ((snapshot.state ?? null) !== state)
+        throw Error("Board cursor does not match state filter");
+      offset = decoded.pos;
+    } else {
+      offset = opts.offset === undefined ? 0 : opts.offset;
+      if (!Number.isSafeInteger(offset) || offset < 0)
+        throw Error("Invalid board offset");
+      const where = state === null ? ""
+        : state === "active"
+          ? "WHERE COALESCE(json_extract(body,'$.state'),'open') IN ('claimed','running')"
+          : "WHERE COALESCE(json_extract(body,'$.state'),'open') = ?";
+      const params = state === null || state === "active" ? [] : [state];
+      // Ids only: a snapshot never loads every task body.
+      const ids = this.db.prepare(`SELECT id FROM tasks ${where} ORDER BY
+        CASE json_extract(body,'$.spec.priority') WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'low' THEN 3 ELSE 2 END,
+        json_extract(body,'$.updated') DESC,id`).all(...params).map(r => r.id);
+      this._pruneBoardSnapshots(now);
+      snapshot = {
+        id: randomUUID(), ids, state,
+        createdAt: now, expiresAt: now + this.boardSnapshotTtlMs,
+      };
+      this._boardSnapshots.set(snapshot.id, snapshot);
+    }
+    const total = snapshot.ids.length;
+    const pageIds = snapshot.ids.slice(offset, offset + limit);
+    const getBody = this.db.prepare("SELECT body FROM tasks WHERE id=?");
+    const tasks = [];
+    for (const id of pageIds) {
+      const row = getBody.get(id);
+      if (!row) continue; // deleted after snapshot: slot advances, no drift
+      const task = sanitizeTaskFields(JSON.parse(row.body));
+      const {rev,title,owner,state:taskState,updated,target,spec=makeSpec({})}=task;
+      tasks.push({id,rev,title,owner,state:taskState,updated,target,
+        leaseState:leaseState(task,now),priority:spec.priority,execution:spec.execution,
+        blockedBy:this.blockedBy(spec),fileScope:spec.fileScope.slice(0,5),
+        fileCount:spec.fileScope.length});
+    }
+    const returned = pageIds.length;
+    const hasMore = offset + returned < total;
+    const nextOffset = hasMore ? offset + returned : null;
+    const nextCursor = hasMore
+      ? Buffer.from(JSON.stringify({v:1, snap:snapshot.id, pos:nextOffset}), "utf8")
+          .toString("base64url")
+      : null;
+    return {
+      you: who, tasks, total, hasMore, nextOffset, nextCursor,
+      offset, limit, state,
+      pagination: { offset, limit, total, returned: tasks.length, hasMore, nextOffset, nextCursor },
+      snapshot: {
+        id: snapshot.id, createdAt: snapshot.createdAt, expiresAt: snapshot.expiresAt,
+        total, state: snapshot.state,
+        semantics: "frozen membership/order; live fields; new tasks need a fresh scan",
+      },
+    };
   }
   /**
    * Compute full-board counts in a single SQL pass without constructing task DTOs
@@ -343,16 +581,26 @@ export class Board {
     const leaseFilter = String(lease ?? "").trim().toLowerCase();
     const needle = String(q ?? "").trim().toLowerCase();
 
+    // Prefilter state/priority in SQL so non-matching bodies are never
+    // parsed; lease/search filters still need JS leaseState() semantics.
+    // Ordering and pagination shape are unchanged for the WebUI.
+    const where = [];
+    const params = [];
+    if (stFilter === "active") where.push("COALESCE(json_extract(body,'$.state'),'open') IN ('claimed','running')");
+    else if (stFilter) { where.push("COALESCE(json_extract(body,'$.state'),'open') = ?"); params.push(stFilter); }
+    if (prFilter) {
+      where.push("COALESCE(json_extract(body,'$.spec.priority'),'normal') = ?");
+      params.push(prFilter);
+    }
     const rows = this.db.prepare(`SELECT id, body, json_extract(body,'$.state') AS state
-      FROM tasks
+      FROM tasks ${where.length ? "WHERE " + where.join(" AND ") : ""}
       ORDER BY
         CASE json_extract(body,'$.spec.priority') WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'low' THEN 3 ELSE 2 END,
-        json_extract(body,'$.updated') DESC, id`).all();
+        json_extract(body,'$.updated') DESC, id`).all(...params);
 
-    const doneIds = new Set();
-    for (const r of rows) {
-      if (r.state === "done") doneIds.add(r.id);
-    }
+    const doneIds = new Set(
+      this.db.prepare("SELECT id FROM tasks WHERE json_extract(body,'$.state')='done'")
+        .all().map(r => r.id));
 
     const matched = [];
     for (const row of rows) {

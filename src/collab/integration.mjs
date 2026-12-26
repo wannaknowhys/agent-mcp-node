@@ -23,11 +23,50 @@ function isDecisiveStopProof(verdict) {
 }
 
 export class ProcessTracker {
-  constructor({ store = null, inspector = null, clock = Date.now } = {}) {
+  /**
+   * Bounded retention (R2-10): exited entries are deleted after
+   * exitedRetentionMs (timer + pruneExited on track), and the map is
+   * capped at maxTracked by evicting oldest exited entries first.
+   * Active entries and exited entries whose stop is not otherwise
+   * proven (a pid with no persisted execution store) are never
+   * evicted; in production the store record remains for OS stop
+   * verification after the in-memory entry is gone.
+   */
+  constructor({ store = null, inspector = null, clock = Date.now,
+    exitedRetentionMs = 5 * 60_000, maxTracked = 512 } = {}) {
     this.store = store;
     this.inspector = inspector ?? createOsProcessInspector();
     this.clock = clock;
     this.active = new Map();
+    this.exitedRetentionMs = Number.isSafeInteger(exitedRetentionMs) && exitedRetentionMs >= 0
+      ? exitedRetentionMs : 5 * 60_000;
+    this.maxTracked = Number.isSafeInteger(maxTracked) && maxTracked >= 1
+      ? maxTracked : 512;
+  }
+
+  _evictable(entry) {
+    return entry.exited && (this.store !== null || entry.pid === null);
+  }
+
+  pruneExited(now = this.clock()) {
+    let removed = 0;
+    for (const [taskId, entry] of this.active) {
+      if (this._evictable(entry) && entry.exitedAt !== null &&
+          now - entry.exitedAt >= this.exitedRetentionMs) {
+        this.active.delete(taskId);
+        removed++;
+      }
+    }
+    if (this.active.size > this.maxTracked) {
+      for (const [taskId, entry] of this.active) {
+        if (this.active.size <= this.maxTracked) break;
+        if (this._evictable(entry)) {
+          this.active.delete(taskId);
+          removed++;
+        }
+      }
+    }
+    return removed;
   }
 
   bind({ store = null, inspector = null, clock = null } = {}) {
@@ -51,13 +90,16 @@ export class ProcessTracker {
         now,
       });
     }
+    this.pruneExited(now);
     this.active.set(taskId, {
       pid,
       generation: generation ?? null,
       startTime: recorded?.startTime ?? null,
       exited: false,
       startedAt: now,
+      exitedAt: null,
     });
+    this.pruneExited(now);
   }
 
   refreshChildren(taskId, generation = null) {
@@ -96,6 +138,15 @@ export class ProcessTracker {
     if (!entry) return;
     if (pid !== null && entry.pid !== null && entry.pid !== pid) return;
     entry.exited = true;
+    entry.exitedAt = now;
+    if (this._evictable(entry)) {
+      // Delayed deletion keeps a short window for late isAlive checks;
+      // the persisted execution record outlives the in-memory entry.
+      const timer = setTimeout(() => {
+        if (this.active.get(taskId) === entry) this.pruneExited();
+      }, this.exitedRetentionMs);
+      timer.unref?.();
+    }
   }
 
   isAliveWithSnapshot(taskId, generation = null, sharedSnapshot = null) {
@@ -334,6 +385,13 @@ export class CollabIntegration {
       }
       board._startupInterrupted = [];
     }
+  }
+
+  /** Bounded retention prune: board tables + in-memory tracker. */
+  pruneRetention(options = {}) {
+    const board = this.board.pruneRetention(options);
+    const trackerRemoved = options.dryRun ? 0 : this.tracker.pruneExited();
+    return { ...board, trackerRemoved, trackerTracked: this.tracker.active.size };
   }
 
   async _quotaContext(cli) {
@@ -584,7 +642,9 @@ export class CollabIntegration {
         trigger: latestCheckpoint.trigger,
         createdAt: latestCheckpoint.createdAt,
         summary: latestCheckpoint.payload?.progress?.summary ?? null,
-        missingFields: latestCheckpoint.payload?.missingFields ?? []
+        missingFields: latestCheckpoint.payload?.missingFields ?? [],
+        unknownCount: latestCheckpoint.payload?.modifiedFiles?.fingerprintStats?.unknown ?? 0,
+        skippedInvalid: latest.skippedInvalid ?? 0
       } : null,
       fallback: fb ? {
         state: fb.state,
@@ -797,15 +857,39 @@ export class CollabIntegration {
 
     if (action === "list") {
       const limit = args.limit ?? 25;
+      const now = this.board.clock();
       const ready = this.fallback.ready(auth, limit);
       const rows = this.board.db.prepare(
-        "SELECT task, state, due, body FROM fallback_queue WHERE owner=? ORDER BY COALESCE(due, 9223372036854775807), task LIMIT ?"
+        `SELECT q.task, q.state, q.due, q.body,
+                json_extract(t.body,'$.state') AS taskState,
+                json_extract(t.body,'$.owner') AS taskOwner,
+                json_extract(t.body,'$.lease') AS lease
+         FROM fallback_queue q LEFT JOIN tasks t ON t.id=q.task
+         WHERE q.owner=? ORDER BY COALESCE(q.due, 9223372036854775807), q.task LIMIT ?`
       ).all(who, limit);
       const entries = rows.map(row => {
         const body = JSON.parse(row.body);
+        const lease = row.lease ? JSON.parse(row.lease) : null;
+        const ls = row.taskState === null ? "unknown"
+          : leaseState({ owner: row.taskOwner, state: row.taskState, lease }, now);
+        // Accurate status: an expired/interrupted/unknown-lease waiting
+        // entry is visible here but never actionable or "ready".
+        let blockedReason = null;
+        if (row.taskState === null) blockedReason = "task_missing";
+        else if (row.taskOwner !== who) blockedReason = "owner_changed";
+        else if (row.taskState === "interrupted") blockedReason = "task_interrupted";
+        else if (ls === "expired") blockedReason = "lease_expired";
+        else if (ls !== "active") blockedReason = "lease_" + (ls ?? "none");
+        else if (row.state === "waiting" && row.due !== null && row.due > now)
+          blockedReason = "not_due";
+        else if (row.state !== "waiting") blockedReason = "queue_" + row.state;
         return {
           id: row.task,
           state: row.state,
+          taskState: row.taskState ?? null,
+          leaseState: ls,
+          actionable: blockedReason === null,
+          blockedReason,
           retryAt: row.due ?? null,
           kind: typeof body.kind === "string" ? redactSecrets(body.kind) : (body.kind ?? null),
           reason: typeof body.reason === "string" ? redactSecrets(body.reason) : (body.reason ?? null),
@@ -814,6 +898,14 @@ export class CollabIntegration {
           effort: body.effort ?? null
         };
       });
+      const summary = {
+        returned: entries.length,
+        actionable: entries.filter(e => e.actionable).length,
+        expiredLease: entries.filter(e => e.leaseState === "expired").length,
+        interrupted: entries.filter(e => e.taskState === "interrupted").length,
+        unknownLease: entries.filter(e =>
+          ["unknown", "legacy"].includes(e.leaseState)).length,
+      };
       const activeCount = this.board.db.prepare(
         `SELECT count(*) AS count FROM fallback_queue q
          JOIN tasks t ON t.id = q.task
@@ -825,6 +917,7 @@ export class CollabIntegration {
         you: who,
         ready,
         entries,
+        summary,
         activeCount,
         capacity: 3
       };

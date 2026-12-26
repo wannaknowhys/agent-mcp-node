@@ -80,6 +80,9 @@ export const checkpointSaveSchema = z.object({
   testResults: testResultsSchema.optional(),
   note: z.string().trim().max(2000).optional(),
   directory: z.string().trim().min(1).max(1000).optional(),
+  // Internal: automatic-checkpoint dedup fingerprint, persisted so dedup
+  // state can be rebuilt after a restart instead of re-saving duplicates.
+  autoFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict();
 
 export const checkpointListSchema = z.object({
@@ -764,6 +767,7 @@ function buildPayload(parsed, task) {
     testResults,
     note: parsed.note ?? null,
     missingFields,
+    ...(parsed.autoFingerprint ? { autoFingerprint: parsed.autoFingerprint } : {}),
   };
 }
 
@@ -1021,23 +1025,119 @@ export class CheckpointStore {
    * Return the latest valid checkpoint for a task, along with how many newer
    * invalid/corrupted rows were skipped.
    */
-  latestValid(taskId) {
+  latestValid(taskId, { batchSize = 20 } = {}) {
     if (this.closed) throw new Error("CheckpointStore is closed");
     if (!UUID_RE.test(taskId)) throw new Error("Invalid taskId UUID");
-    const rows = this.db
-      .prepare(
-        "SELECT task, seq, id, created_at, actor, source, trigger, valid, redactions, body FROM checkpoints WHERE task = ? ORDER BY seq DESC",
-      )
-      .all(taskId);
+    const batch = Number.isSafeInteger(batchSize) && batchSize >= 1
+      ? Math.min(batchSize, 100) : 20;
+    const totalRecords = this.db
+      .prepare("SELECT COUNT(*) AS n FROM checkpoints WHERE task = ?")
+      .get(taskId).n;
+    // Incremental scan newest-first: only bodies up to the first valid
+    // record are loaded, however long the task history is. The seq
+    // cursor keeps batches stable if a checkpoint lands mid-scan.
     let skippedInvalid = 0;
-    for (const row of rows) {
-      const parsed = parseRow(row);
-      if (parsed?.valid) {
-        return { checkpoint: parsed, skippedInvalid, totalRecords: rows.length };
+    let scannedRecords = 0;
+    let scannedBytes = 0;
+    let beforeSeq = null;
+    while (true) {
+      const rows = beforeSeq === null
+        ? this.db.prepare(
+            `SELECT task, seq, id, created_at, actor, source, trigger, valid, redactions, body,
+                    LENGTH(body) AS body_bytes
+             FROM checkpoints WHERE task = ? ORDER BY seq DESC LIMIT ?`)
+            .all(taskId, batch)
+        : this.db.prepare(
+            `SELECT task, seq, id, created_at, actor, source, trigger, valid, redactions, body,
+                    LENGTH(body) AS body_bytes
+             FROM checkpoints WHERE task = ? AND seq < ? ORDER BY seq DESC LIMIT ?`)
+            .all(taskId, beforeSeq, batch);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        scannedRecords++;
+        scannedBytes += row.body_bytes ?? 0;
+        const parsed = parseRow(row);
+        if (parsed?.valid) {
+          return { checkpoint: parsed, skippedInvalid, totalRecords, scannedRecords, scannedBytes };
+        }
+        skippedInvalid++;
       }
-      skippedInvalid++;
+      beforeSeq = rows[rows.length - 1].seq;
+      if (rows.length < batch) break;
     }
-    return { checkpoint: null, skippedInvalid, totalRecords: rows.length };
+    return { checkpoint: null, skippedInvalid, totalRecords, scannedRecords, scannedBytes };
+  }
+
+  /**
+   * Cumulative completed steps without loading full checkpoint bodies:
+   * SQL extracts only $.completed (plus cheap validity shape checks
+   * mirroring isValidCheckpointBody) in seq-cursor batches.
+   */
+  completedSteps(taskId, { batchSize = 100 } = {}) {
+    if (this.closed) throw new Error("CheckpointStore is closed");
+    if (!UUID_RE.test(taskId)) throw new Error("Invalid taskId UUID");
+    const batch = Number.isSafeInteger(batchSize) && batchSize >= 1
+      ? Math.min(batchSize, 500) : 100;
+    const completedSet = new Set();
+    let scannedRecords = 0;
+    let scannedBytes = 0;
+    let afterSeq = 0;
+    while (true) {
+      const rows = this.db.prepare(
+        `SELECT seq, json_extract(body,'$.completed') AS completed,
+                LENGTH(json_extract(body,'$.completed')) AS completed_bytes
+         FROM checkpoints
+         WHERE task = ? AND seq > ? AND valid = 1 AND json_valid(body)
+           AND json_extract(body,'$.schemaVersion') = ?
+           AND json_type(body,'$.progress') = 'object'
+           AND json_type(body,'$.completed') = 'array'
+           AND json_type(body,'$.remaining') = 'array'
+           AND json_type(body,'$.modifiedFiles') = 'object'
+           AND json_type(body,'$.modifiedFiles.all') = 'array'
+           AND json_type(body,'$.testResults') = 'object'
+           AND json_type(body,'$.missingFields') = 'array'
+         ORDER BY seq ASC LIMIT ?`)
+        .all(taskId, afterSeq, CHECKPOINT_SCHEMA_VERSION, batch);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        scannedRecords++;
+        scannedBytes += row.completed_bytes ?? 0;
+        let steps = null;
+        try { steps = JSON.parse(row.completed); } catch { steps = null; }
+        if (Array.isArray(steps)) {
+          for (const step of steps) if (typeof step === "string") completedSet.add(step);
+        }
+      }
+      afterSeq = rows[rows.length - 1].seq;
+      if (rows.length < batch) break;
+    }
+    return { completedSteps: [...completedSet], scannedRecords, scannedBytes };
+  }
+
+  /**
+   * Restart dedup state for automatic checkpoints: latest valid
+   * checkpoint (incremental), its persisted autoFingerprint when
+   * present, and auto-trigger count/last time from indexed columns
+   * only. Legacy checkpoints without a fingerprint return null here;
+   * callers reconstruct a best-effort fingerprint from the payload.
+   */
+  dedupState(taskId) {
+    const { checkpoint, totalRecords, scannedRecords } = this.latestValid(taskId);
+    const auto = this.db.prepare(
+      `SELECT COUNT(*) AS n, MAX(created_at) AS last_at FROM checkpoints
+       WHERE task = ? AND (trigger IN ('heartbeat','periodic')
+         OR (json_valid(body) AND json_extract(body,'$.autoFingerprint') IS NOT NULL))`)
+      .get(taskId);
+    const lastAutoAt = auto?.last_at ? Date.parse(auto.last_at) : null;
+    return {
+      checkpoint,
+      fingerprint: typeof checkpoint?.payload?.autoFingerprint === "string"
+        ? checkpoint.payload.autoFingerprint : null,
+      autoCount: auto?.n ?? 0,
+      lastAutoAt: Number.isSafeInteger(lastAutoAt) ? lastAutoAt : null,
+      totalRecords,
+      scannedRecords,
+    };
   }
 
   /**
@@ -1062,31 +1162,33 @@ export class CheckpointStore {
 
     const dir = parsed.directory ?? task?.directory ?? null;
     const worktree = inspectWorktree(dir);
-    const { checkpoint, skippedInvalid, totalRecords } = this.latestValid(parsed.taskId);
+    const { checkpoint, skippedInvalid, totalRecords, scannedRecords } =
+      this.latestValid(parsed.taskId);
 
-    // Aggregate completed steps across all valid checkpoints to prevent duplicate work.
-    const allValidRows = this.db
-      .prepare(
-        "SELECT task, seq, id, created_at, actor, source, trigger, valid, redactions, body FROM checkpoints WHERE task = ? AND valid = 1 ORDER BY seq ASC",
-      )
-      .all(parsed.taskId)
-      .map(parseRow)
-      .filter((r) => r?.valid);
-
-    const completedSet = new Set();
-    for (const rec of allValidRows) {
-      for (const step of rec.payload.completed) completedSet.add(step);
-    }
-    const completedSteps = [...completedSet];
+    // Aggregate completed steps across valid history without loading
+    // full bodies (SQL extracts only $.completed, in seq batches).
+    const completedScan = this.completedSteps(parsed.taskId);
+    const completedSteps = completedScan.completedSteps;
+    const completedSet = new Set(completedSteps);
+    const scan = {
+      totalRecords,
+      latestScannedRecords: scannedRecords,
+      completedScannedRecords: completedScan.scannedRecords,
+      completedScannedBytes: completedScan.scannedBytes,
+    };
 
     if (!checkpoint) {
       const missingFields = ["checkpoint"];
       if (worktree.status !== "collected") missingFields.push("modifiedFiles");
+      const unknownCount = worktree.fingerprintStats?.unknown ?? 0;
       return {
         taskId: parsed.taskId,
         status: "no_checkpoint",
         skippedInvalid,
         totalRecords,
+        scan,
+        unknownCount,
+        summary: { unknownCount, skippedInvalid, totalRecords },
         latestCheckpoint: null,
         completedSteps: [],
         remainingSteps: [],
@@ -1097,14 +1199,19 @@ export class CheckpointStore {
           removedSinceCheckpoint: [],
           modifiedSinceCheckpoint: [],
           unknown: [],
+          unknownCount,
           unchanged: [],
           details: {},
         },
         missingFields,
-        resumeGuidance:
+        resumeGuidance: [
           worktree.all.length > 0
             ? `No valid checkpoint found; inspect ${worktree.all.length} uncommitted file(s) in the worktree before proceeding.`
             : "No valid checkpoint found; start from the task specification.",
+          ...(unknownCount > 0
+            ? [`${unknownCount} file(s) have unknown/unverified fingerprints; do not assume they are unchanged.`]
+            : []),
+        ].join(" "),
       };
     }
 
@@ -1242,12 +1349,29 @@ export class CheckpointStore {
     if (skippedInvalid > 0) {
       guidanceParts.push(`Skipped ${skippedInvalid} newer invalid checkpoint record(s).`);
     }
+    const unknownCount = unknown.length;
+    if (unknownCount > 0) {
+      guidanceParts.push(
+        `${unknownCount} file(s) are unknown/unverified (not proven unchanged): ` +
+        `${unknown.slice(0, 10).join(", ")}${unknownCount > 10 ? ", ..." : ""}.`);
+    }
 
     return {
       taskId: parsed.taskId,
       status: "recovered",
       skippedInvalid,
       totalRecords,
+      scan,
+      unknownCount,
+      summary: {
+        unknownCount,
+        added: addedSinceCheckpoint.length,
+        removed: removedSinceCheckpoint.length,
+        modified: modifiedSinceCheckpoint.length,
+        unchanged: unchanged.length,
+        skippedInvalid,
+        totalRecords,
+      },
       latestCheckpoint: checkpoint,
       completedSteps,
       remainingSteps,
@@ -1258,6 +1382,7 @@ export class CheckpointStore {
         removedSinceCheckpoint,
         modifiedSinceCheckpoint,
         unknown,
+        unknownCount,
         unchanged,
         details: diffDetails,
       },
@@ -1342,11 +1467,21 @@ function canonicalFingerprintList(worktree) {
   for (const key of Object.keys(fps).sort()) {
     const entry = fps[key];
     if (!entry) continue;
+    // Include every recorded signal so non-hashed files (symlink,
+    // too_large, timeout) still change the dedup fingerprint when their
+    // size/status/git state changes; unknown is never treated as equal
+    // to a proven hash.
     out.push([
       key,
       entry.status ?? "unknown",
       entry.digest ?? null,
+      entry.size ?? null,
+      entry.reason ?? null,
       entry.gitStatus ?? null,
+      entry.staged ?? null,
+      entry.unstaged ?? null,
+      entry.untracked ?? null,
+      entry.renamed ?? null,
       entry.indexOid ?? null,
       entry.from ?? null,
     ]);
@@ -1397,16 +1532,63 @@ function worktreeSignature(worktree) {
  */
 export function createCheckpointHooks(
   store,
-  { throwOnError = false, clock = Date.now, throttleMs = 15_000, maxAutoPerTask = 200 } = {},
+  { throwOnError = false, clock = Date.now, throttleMs = 15_000, maxAutoPerTask = 200,
+    maxTrackedTasks = 1000 } = {},
 ) {
   const taskAutoState = new Map();
+  const trackedCap = Number.isSafeInteger(maxTrackedTasks) && maxTrackedTasks >= 1
+    ? maxTrackedTasks : 1000;
 
   function getAutoState(taskId) {
     let st = taskAutoState.get(taskId);
     if (!st) {
-      st = { lastAutoAt: null, lastFingerprint: null, lastWorktreeSig: null, autoCount: 0 };
+      st = {
+        lastAutoAt: null, lastFingerprint: null, lastWorktreeSig: null,
+        autoCount: 0, initialized: false,
+      };
       taskAutoState.set(taskId, st);
+      // Bounded memory: evict oldest tracked tasks. Eviction is safe
+      // because dedup state is re-initialized from the persisted latest
+      // checkpoint (autoFingerprint + auto count) on next use.
+      while (taskAutoState.size > trackedCap) {
+        const oldest = taskAutoState.keys().next().value;
+        if (oldest === undefined || oldest === taskId) break;
+        taskAutoState.delete(oldest);
+      }
     }
+    return st;
+  }
+
+  // Rebuild dedup/throttle/count state from persisted checkpoints once
+  // per task per process, so a restart does not re-save an identical
+  // periodic/heartbeat checkpoint or reset the per-task auto cap.
+  function ensureInitialized(taskId) {
+    const st = getAutoState(taskId);
+    if (st.initialized || !taskId || typeof store?.dedupState !== "function") return st;
+    st.initialized = true;
+    try {
+      const persisted = store.dedupState(taskId);
+      st.autoCount = Math.max(st.autoCount, persisted.autoCount ?? 0);
+      if (st.lastAutoAt === null) st.lastAutoAt = persisted.lastAutoAt ?? null;
+      const latest = persisted.checkpoint;
+      if (latest && st.lastFingerprint === null) {
+        st.lastFingerprint = persisted.fingerprint ??
+          fingerprintAutoState({
+            source: latest.source,
+            taskState: latest.payload?.taskState ?? null,
+            phase: latest.payload?.progress?.phase ?? null,
+            summary: latest.payload?.progress?.summary ?? null,
+            worktree: latest.payload?.modifiedFiles ?? null,
+            completed: latest.payload?.completed ?? [],
+            remaining: latest.payload?.remaining ?? [],
+            testResults: latest.payload?.testResults?.status === "missing"
+              ? null : (latest.payload?.testResults ?? null),
+          });
+        if (st.lastWorktreeSig === null) {
+          st.lastWorktreeSig = worktreeSignature(latest.payload?.modifiedFiles);
+        }
+      }
+    } catch { /* dedup init is best-effort; saving still works */ }
     return st;
   }
 
@@ -1435,7 +1617,8 @@ export function createCheckpointHooks(
 
   function safeSave(args, { isAuto = false, fingerprint = null } = {}) {
     try {
-      const checkpoint = store.save(args);
+      const checkpoint = store.save(
+        fingerprint ? { ...args, autoFingerprint: fingerprint } : args);
       recordSaved(args.taskId ?? args.task?.id, checkpoint, { isAuto, fingerprint });
       return { ok: true, checkpoint, error: null };
     } catch (err) {
@@ -1446,7 +1629,7 @@ export function createCheckpointHooks(
 
   function checkAutoGate({ taskId, fingerprint }) {
     if (!taskId) return null;
-    const st = getAutoState(taskId);
+    const st = ensureInitialized(taskId);
     if (st.autoCount >= maxAutoPerTask) return "limit_reached";
     if (fingerprint && st.lastFingerprint === fingerprint) return "deduplicated";
     const now = clock();
@@ -1495,17 +1678,9 @@ export function createCheckpointHooks(
       const trimmedActivity = typeof activity === "string" ? activity.trim() : "";
       const worktree = inspectWorktree(task?.directory);
       const wtSig = worktreeSignature(worktree);
-      const st = getAutoState(taskId);
-
-      // Initialize baseline worktree signature from latest persisted valid checkpoint if not cached yet.
-      if (st.lastWorktreeSig === null && st.lastFingerprint === null) {
-        try {
-          const latest = store.latestValid(taskId)?.checkpoint;
-          if (latest) {
-            st.lastWorktreeSig = worktreeSignature(latest.payload?.modifiedFiles);
-          }
-        } catch { /* ignore lookup errors */ }
-      }
+      // Restart-safe baseline: fingerprint, worktree signature, auto
+      // count and throttle clock come from persisted checkpoints.
+      const st = ensureInitialized(taskId);
 
       const worktreeChanged = wtSig !== null && wtSig !== st.lastWorktreeSig && (worktree.all.length > 0 || st.lastWorktreeSig !== null);
       if (!trimmedActivity && !worktreeChanged) {

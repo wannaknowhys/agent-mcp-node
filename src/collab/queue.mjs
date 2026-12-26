@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { leaseState } from "./lease.mjs";
 
 export const taskIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
@@ -26,10 +27,20 @@ export class FallbackQueue {
       WHERE q.state IN ('running', 'blocked')
         AND json_extract(t.body,'$.owner')=q.owner
         AND json_extract(t.body,'$.state') IN ('claimed','running','failed','stopped','interrupted','review')`);
-    this.waiting = db.prepare(`SELECT q.task AS id, t.rev, q.due AS retryAt
+    // Ready excludes proven-unpollable rows (expired lease, interrupted
+    // task). Legacy/unknown leases stay visible with actionable=false
+    // and an explicit leaseState, never silently presented as pollable;
+    // expired/interrupted rows remain visible in the entries list.
+    this.waiting = db.prepare(`SELECT q.task AS id, t.rev, q.due AS retryAt,
+        json_extract(t.body,'$.state') AS taskState,
+        json_extract(t.body,'$.owner') AS taskOwner,
+        json_extract(t.body,'$.lease') AS lease
       FROM fallback_queue q JOIN tasks t ON t.id=q.task
       WHERE q.owner=? AND json_extract(t.body,'$.owner')=q.owner
-        AND json_extract(t.body,'$.state') IN ('claimed','running','failed','stopped','interrupted','review')
+        AND json_extract(t.body,'$.state') IN ('claimed','running','failed','stopped','review')
+        AND NOT (json_extract(t.body,'$.lease.generation') IS NOT NULL
+          AND json_extract(t.body,'$.lease.heartbeatAt') <= ?
+          AND json_extract(t.body,'$.lease.expiresAt') <= ?)
         AND q.state='waiting' AND q.due<=? ORDER BY q.due, q.task LIMIT ?`);
   }
 
@@ -67,6 +78,16 @@ export class FallbackQueue {
   }
 
   ready(auth, now, limit) {
-    return this.waiting.all(ownerFor(auth), now, limit).map(row => ({...row}));
+    return this.waiting.all(ownerFor(auth), now, now, now, limit).map(row => {
+      const lease = row.lease ? JSON.parse(row.lease) : null;
+      const ls = leaseState({ owner: row.taskOwner, state: row.taskState, lease }, now);
+      return {
+        id: row.id, rev: row.rev, retryAt: row.retryAt,
+        taskState: row.taskState,
+        leaseState: ls,
+        actionable: ls === "active",
+        ...(ls === "active" ? {} : { blockedReason: "lease_" + (ls ?? "none") }),
+      };
+    });
   }
 }

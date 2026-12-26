@@ -3,6 +3,7 @@ import { redactSecrets } from "./checkpoint.mjs";
 import { classifyExecutionFailure } from "./fallback-errors.mjs";
 import { FallbackQueue, taskIdPattern } from "./queue.mjs";
 import { permitsMcpEvaluation, selectFallbackRoute } from "./routing.mjs";
+import { leaseState } from "./lease.mjs";
 import { quotaStatus } from "./usage.mjs";
 
 const option = /^[A-Za-z0-9_][\w.-]{0,119}$/;
@@ -69,11 +70,21 @@ function status(entry) {
   return {state, attempt, model, effort, kind: sanitizeDiag(kind), retryAt, reason: sanitizeDiag(reason)};
 }
 
-function taskStatus(task, entry) {
-  if (!entry && uncertainStates.includes(task.state)) {
-    return {state: "blocked", reason: "legacy_execution_unknown"};
-  }
-  return status(entry);
+function taskStatus(task, entry, now = null) {
+  const base = !entry && uncertainStates.includes(task.state)
+    ? {state: "blocked", reason: "legacy_execution_unknown"}
+    : status(entry);
+  if (now === null) return base;
+  const ls = leaseState(task, now);
+  return {
+    ...base,
+    taskState: task.state,
+    leaseState: ls,
+    // Waiting is only pollable with an active lease on a live,
+    // non-interrupted task; expired/interrupted/unknown stay explicit.
+    actionable: base.state === "waiting" && ls === "active" &&
+      task.state !== "interrupted" && liveStates.includes(task.state),
+  };
 }
 
 function transition(entry, changes) {
@@ -189,7 +200,7 @@ export class Fallback {
     const runtime = capabilities(context);
     return this.queue.forTask(auth, request, (task, entry, active) => {
       checkAccount(entry, runtime);
-      if (entry?.state !== "waiting") return {value: taskStatus(task, entry)};
+      if (entry?.state !== "waiting") return {value: taskStatus(task, entry, this.time())};
       if (!liveStates.includes(task.state)) throw Error("Task unavailable");
       const now = this.time();
       if (now < entry.retryAt) return {value: status(entry)};
@@ -226,7 +237,7 @@ export class Fallback {
 
   status(auth, request) {
     fields(request, ["id", "rev"]);
-    return this.queue.forTask(auth, request, (task, entry) => ({value: taskStatus(task, entry)}));
+    return this.queue.forTask(auth, request, (task, entry) => ({value: taskStatus(task, entry, this.time())}));
   }
 
   ready(auth, limit = 25) {

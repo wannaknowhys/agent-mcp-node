@@ -83,7 +83,10 @@ test("quota waits through reset and unknown readings, then resumes with verified
   assert.equal(waiting.retryAt, 1030);
   assert.deepEqual(env.fallback.ready(owner), []);
   env.advance(30);
-  assert.deepEqual(env.fallback.ready(owner), [{...task, retryAt: 1030}]);
+  // Legacy no-lease fixture: visible in ready but explicitly not actionable.
+  assert.deepEqual(env.fallback.ready(owner), [{...task, retryAt: 1030,
+    taskState: "claimed", leaseState: "legacy", actionable: false,
+    blockedReason: "lease_legacy"}]);
   assert.deepEqual(env.fallback.ready(other), []);
   assert.equal(env.poll(task, {...runtime, usage: oldReading}).reason, "quota_unknown");
   env.advance(10);
