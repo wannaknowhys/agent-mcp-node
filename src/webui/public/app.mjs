@@ -25,6 +25,10 @@ function getElements(doc) {
     tabOverview: doc.getElementById("tab-overview"),
     boardView: doc.getElementById("board-view"),
     overviewView: doc.getElementById("overview-view"),
+    userBadge: doc.getElementById("user-badge"),
+    logoutBtn: doc.getElementById("logout-btn"),
+    googleLoginBtn: doc.getElementById("google-login-btn"),
+    authDiagnostic: doc.getElementById("auth-diagnostic"),
     lastUpdated: doc.getElementById("last-updated"),
     themeToggle: doc.getElementById("theme-toggle"),
     tokenToggle: doc.getElementById("token-toggle"),
@@ -83,6 +87,15 @@ export function initWebUi({
 
   const state = {
     token: "",
+    auth: {
+      authenticated: false,
+      displayName: null,
+      maskedEmail: null,
+      expiresAt: null,
+      oauthAvailable: true,
+      localHttpTrial: false,
+      message: null,
+    },
     authVersion: 0,
     activeTab: "board",
     tasks: [],
@@ -159,6 +172,7 @@ export function initWebUi({
   }
 
   function showAuthError(msg) {
+    if (!els.authError) return;
     if (!msg) {
       els.authError.classList.add("hidden");
       els.authError.textContent = "";
@@ -166,6 +180,42 @@ export function initWebUi({
     }
     els.authError.textContent = msg;
     els.authError.classList.remove("hidden");
+  }
+
+  function showAuthDiagnostic(msg) {
+    if (!els.authDiagnostic) return;
+    if (!msg) {
+      els.authDiagnostic.classList.add("hidden");
+      els.authDiagnostic.textContent = "";
+      return;
+    }
+    els.authDiagnostic.textContent = msg;
+    els.authDiagnostic.classList.remove("hidden");
+  }
+
+  function updateAuthUi() {
+    const auth = state.auth;
+    if (els.userBadge) {
+      if (auth.authenticated && (auth.displayName || auth.maskedEmail)) {
+        els.userBadge.textContent = auth.displayName || auth.maskedEmail;
+        if (auth.expiresAt) {
+          els.userBadge.title = `会话过期时间：${formatTime(auth.expiresAt)}`;
+        }
+        els.userBadge.classList.remove("hidden");
+      } else {
+        els.userBadge.textContent = "";
+        els.userBadge.title = "";
+        els.userBadge.classList.add("hidden");
+      }
+    }
+    if (els.logoutBtn) {
+      els.logoutBtn.classList.toggle("hidden", !auth.authenticated);
+    }
+    if (els.googleLoginBtn) {
+      const disabled = auth.oauthAvailable === false;
+      els.googleLoginBtn.classList.toggle("hidden", disabled);
+    }
+    showAuthDiagnostic(auth.message || "");
   }
 
   function setLoading(channel, loading) {
@@ -278,8 +328,16 @@ export function initWebUi({
     els.lastUpdated.textContent = "未同步";
   }
 
-  function handleUnauthorized({ message = "需要 OAuth Bearer 访问令牌才能读取数据。", authError = "" } = {}) {
+  function handleUnauthorized({ message = "请使用 Google 账号登录以查看控制台。", authError = "" } = {}) {
     state.authVersion += 1;
+    state.auth = {
+      ...state.auth,
+      authenticated: false,
+      displayName: null,
+      maskedEmail: null,
+      expiresAt: null,
+    };
+    updateAuthUi();
     clearSearchDebounce();
     abortAllRequests();
     clearAllData();
@@ -294,8 +352,8 @@ export function initWebUi({
     clearSearchDebounce();
     abortAllRequests();
     clearAllData({ resetOffset: true });
-    els.tokenInput.value = "";
-    els.tokenClear.classList.add("hidden");
+    if (els.tokenInput) els.tokenInput.value = "";
+    if (els.tokenClear) els.tokenClear.classList.add("hidden");
     els.authPanel.classList.remove("hidden");
     showAuthError("");
     showBanner("已清除当前标签页中的访问令牌。");
@@ -305,7 +363,7 @@ export function initWebUi({
     const nextToken = String(rawValue ?? "").trim();
     const tokenChanged = nextToken !== state.token;
     state.token = nextToken;
-    els.tokenInput.value = "";
+    if (els.tokenInput) els.tokenInput.value = "";
     if (!nextToken) {
       clearToken();
       return Promise.resolve();
@@ -317,9 +375,69 @@ export function initWebUi({
       clearAllData({ resetOffset: true });
       showAuthError("");
       showBanner("");
-      els.tokenClear.classList.remove("hidden");
+      if (els.tokenClear) els.tokenClear.classList.remove("hidden");
     }
     return refreshActive();
+  }
+
+  async function checkAuthStatus() {
+    try {
+      const res = await fetchImpl("/ui/auth/me", {
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!res.ok) return state.auth;
+      const data = await res.json();
+      state.auth = {
+        authenticated: Boolean(data?.authenticated),
+        displayName: data?.displayName ?? null,
+        maskedEmail: data?.maskedEmail ?? null,
+        expiresAt: data?.expiresAt ?? null,
+        oauthAvailable: data?.oauthAvailable !== false,
+        localHttpTrial: Boolean(data?.localHttpTrial),
+        message: data?.message ?? null,
+      };
+      updateAuthUi();
+      if (state.auth.authenticated) {
+        els.authPanel.classList.add("hidden");
+        showAuthError("");
+      } else {
+        els.authPanel.classList.remove("hidden");
+      }
+      return state.auth;
+    } catch {
+      return state.auth;
+    }
+  }
+
+  async function logout() {
+    state.authVersion += 1;
+    clearSearchDebounce();
+    abortAllRequests();
+    try {
+      await fetchImpl("/ui/auth/logout", {
+        method: "POST",
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+    } catch {
+      // Clear local UI state even if network request fails.
+    }
+    state.token = "";
+    state.auth = {
+      ...state.auth,
+      authenticated: false,
+      displayName: null,
+      maskedEmail: null,
+      expiresAt: null,
+    };
+    updateAuthUi();
+    clearAllData({ resetOffset: true });
+    els.authPanel.classList.remove("hidden");
+    showAuthError("");
+    showBanner("已退出登录。");
   }
 
   function renderSummary(summary) {
@@ -565,6 +683,7 @@ export function initWebUi({
     try {
       const res = await fetchImpl(url, {
         headers: authHeaders(),
+        credentials: "same-origin",
         cache: "no-store",
         signal: ticket.signal,
       });
@@ -572,8 +691,10 @@ export function initWebUi({
 
       if (res.status === 401) {
         handleUnauthorized({
-          message: "需要 OAuth Bearer 访问令牌才能读取看板数据。",
-          authError: state.token ? "令牌无效或已过期，请重新输入。" : "",
+          message: "登录会话已失效或未登录，请使用 Google 账号重新登录。",
+          authError: state.token
+            ? "令牌无效或已过期，请重新登录。"
+            : "当前会话未认证或已过期，请点击「使用 Google 登录」。",
         });
         return;
       }
@@ -598,8 +719,8 @@ export function initWebUi({
       if (state.pagination && Number.isFinite(Number(state.pagination.offset))) {
         state.offset = Math.max(0, Number(state.pagination.offset));
       }
-      if (state.token) {
-        els.authPanel.classList.add("hidden");
+      els.authPanel.classList.add("hidden");
+      if (state.token && els.tokenClear) {
         els.tokenClear.classList.remove("hidden");
       }
       renderSummary(state.summary);
@@ -626,6 +747,7 @@ export function initWebUi({
     try {
       const res = await fetchImpl("/api/overview", {
         headers: authHeaders(),
+        credentials: "same-origin",
         cache: "no-store",
         signal: ticket.signal,
       });
@@ -633,8 +755,10 @@ export function initWebUi({
 
       if (res.status === 401) {
         handleUnauthorized({
-          message: "需要 OAuth Bearer 访问令牌才能读取服务总览。",
-          authError: state.token ? "令牌无效或已过期，请重新输入。" : "",
+          message: "登录会话已失效或未登录，请使用 Google 账号重新登录。",
+          authError: state.token
+            ? "令牌无效或已过期，请重新登录。"
+            : "当前会话未认证或已过期，请点击「使用 Google 登录」。",
         });
         return;
       }
@@ -654,8 +778,8 @@ export function initWebUi({
       showBanner("");
       setStale(false);
       state.overview = data;
-      if (state.token) {
-        els.authPanel.classList.add("hidden");
+      els.authPanel.classList.add("hidden");
+      if (state.token && els.tokenClear) {
         els.tokenClear.classList.remove("hidden");
       }
       renderOverview(data);
@@ -781,6 +905,7 @@ export function initWebUi({
     try {
       const res = await fetchImpl(`/api/tasks/${encodeURIComponent(id)}`, {
         headers: authHeaders(),
+        credentials: "same-origin",
         cache: "no-store",
         signal: ticket.signal,
       });
@@ -788,8 +913,10 @@ export function initWebUi({
 
       if (res.status === 401) {
         handleUnauthorized({
-          message: "需要 OAuth Bearer 访问令牌才能读取任务详情。",
-          authError: state.token ? "令牌无效或已过期，请重新输入。" : "",
+          message: "登录会话已失效或未登录，请使用 Google 账号重新登录。",
+          authError: state.token
+            ? "令牌无效或已过期，请重新登录。"
+            : "当前会话未认证或已过期，请点击「使用 Google 登录」。",
         });
         return;
       }
@@ -896,23 +1023,37 @@ export function initWebUi({
     state.theme = next;
   });
 
-  els.tokenToggle.addEventListener("click", () => {
-    els.authPanel.classList.toggle("hidden");
-  });
+  if (els.logoutBtn) {
+    els.logoutBtn.addEventListener("click", () => {
+      logout();
+    });
+  }
 
-  els.tokenConnect.addEventListener("click", () => {
-    connectToken(els.tokenInput.value);
-  });
+  if (els.tokenToggle) {
+    els.tokenToggle.addEventListener("click", () => {
+      els.authPanel.classList.toggle("hidden");
+    });
+  }
 
-  els.tokenInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
+  if (els.tokenConnect && els.tokenInput) {
+    els.tokenConnect.addEventListener("click", () => {
       connectToken(els.tokenInput.value);
-    }
-  });
+    });
+  }
 
-  els.tokenClear.addEventListener("click", () => {
-    clearToken();
-  });
+  if (els.tokenInput) {
+    els.tokenInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        connectToken(els.tokenInput.value);
+      }
+    });
+  }
+
+  if (els.tokenClear) {
+    els.tokenClear.addEventListener("click", () => {
+      clearToken();
+    });
+  }
 
   els.drawerClose.addEventListener("click", closeDrawer);
   els.drawerBackdrop.addEventListener("click", closeDrawer);
@@ -924,12 +1065,18 @@ export function initWebUi({
   doc.addEventListener("visibilitychange", handleVisibilityChange);
 
   if (autoStart) {
-    fetchBoard();
+    checkAuthStatus().then((auth) => {
+      if (auth.authenticated) {
+        fetchBoard();
+      }
+    });
   }
 
   return {
     state,
     els,
+    checkAuthStatus,
+    logout,
     fetchBoard,
     fetchOverview,
     openTaskDetail,

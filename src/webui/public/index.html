@@ -43,34 +43,27 @@
       </nav>
 
       <div class="topbar-actions">
+        <span id="user-badge" class="user-badge hidden" aria-live="polite"></span>
         <span id="last-updated" class="meta-text" aria-live="polite">未同步</span>
         <button id="theme-toggle" class="btn btn-ghost" type="button" title="切换浅色/深色主题" aria-label="切换主题">
           主题
         </button>
-        <button id="token-toggle" class="btn btn-ghost" type="button">令牌</button>
+        <button id="logout-btn" class="btn btn-ghost hidden" type="button">退出登录</button>
         <button id="refresh-btn" class="btn btn-primary" type="button">刷新</button>
       </div>
     </header>
 
     <main class="container">
-      <section id="auth-panel" class="auth-panel hidden" aria-label="访问令牌">
+      <section id="auth-panel" class="auth-panel hidden" aria-label="Google 登录">
         <div class="auth-card">
-          <h2>输入访问令牌以查看控制台</h2>
+          <h2>使用 Google 账号登录</h2>
           <p>
-            看板与总览 API 沿用服务现有 OAuth Bearer 鉴权。令牌仅保存在当前标签页内存中，不会写入 URL、日志或持久化存储，页面本身不提供任何写操作。
+            控制台直接复用服务现有的 Google OAuth Owner 登录流程，登录后通过安全的 HttpOnly Session Cookie 访问只读看板与服务总览，无需手动粘贴令牌。
           </p>
-          <div class="auth-row">
-            <input
-              id="token-input"
-              type="password"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="粘贴 OAuth Bearer Access Token"
-              aria-label="OAuth Bearer Access Token"
-            />
-            <button id="token-connect" class="btn btn-primary" type="button">连接</button>
-            <button id="token-clear" class="btn btn-ghost hidden" type="button">清除</button>
+          <div class="auth-row auth-actions">
+            <a id="google-login-btn" class="btn btn-primary btn-google" href="/ui/auth/login">使用 Google 登录</a>
           </div>
+          <p id="auth-diagnostic" class="meta-text hidden"></p>
           <p id="auth-error" class="error-text hidden" role="alert"></p>
         </div>
       </section>

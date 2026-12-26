@@ -82,9 +82,9 @@ export class GoogleLogin {
     this.fetching = null;
   }
 
-  url({ state, nonce, verifier }) {
+  url({ state, nonce, verifier }, redirectUri = this.owner.issuer + CALLBACK) {
     return "https://accounts.google.com/o/oauth2/v2/auth?" + new URLSearchParams({
-      client_id: this.owner.clientId, redirect_uri: this.owner.issuer + CALLBACK,
+      client_id: this.owner.clientId, redirect_uri: redirectUri,
       response_type: "code", scope: "openid email", prompt: "select_account", state, nonce,
       code_challenge: digest(verifier, "base64url"), code_challenge_method: "S256",
     });
@@ -133,12 +133,12 @@ export class GoogleLogin {
     return c.sub;
   }
 
-  async exchange(code, login) {
+  async exchange(code, login, redirectUri = this.owner.issuer + CALLBACK) {
     const response = await googleJson(TOKEN, {
       method: "POST",
       body: new URLSearchParams({
         grant_type: "authorization_code", code, client_id: this.owner.clientId,
-        client_secret: this.owner.secret, redirect_uri: this.owner.issuer + CALLBACK,
+        client_secret: this.owner.secret, redirect_uri: redirectUri,
         code_verifier: login.verifier,
       }),
     });

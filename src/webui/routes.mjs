@@ -6,6 +6,11 @@ import { fileURLToPath } from "node:url";
 import { actor } from "../collab/board.mjs";
 import { redactSecrets } from "../collab/checkpoint.mjs";
 import { buildOverviewPayload } from "./overview.mjs";
+import {
+  handleWebUiAuthRequest,
+  isWebUiAuthRoute,
+  verifyWebUiSession,
+} from "./auth.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(MODULE_DIR, "public");
@@ -247,32 +252,37 @@ function resolveStaticAsset(rawSubPath) {
   return { status: 200, filePath: realCandidate, contentType };
 }
 
-function requireBearerAuth(req, res, { config, authStore, audit, sendJson, pathname }) {
-  const rawToken = extractBearerToken(req);
-  const verified = rawToken ? authStore.verifyBearer(rawToken) : null;
-  if (!verified) {
-    const resourceMetadataUrl = `${config.public_url}/.well-known/oauth-protected-resource`;
-    audit?.log?.({
-      event: "webui_api_auth_failed",
-      method: req.method,
-      path: pathname,
-      reason: rawToken ? "invalid_token" : "missing_token",
-    });
-    sendJson(
-      res,
-      401,
-      {
-        error: "unauthorized",
-        error_description: "Google owner OAuth access token required.",
-      },
-      {
-        ...SECURITY_HEADERS,
-        "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}"`,
-      },
-    );
-    return null;
+function requireApiAuth(req, res, { config, authStore, audit, sendJson, pathname }) {
+  const hasAuthHeader = typeof req.headers.authorization === "string";
+  const rawToken = hasAuthHeader ? extractBearerToken(req) : null;
+  if (hasAuthHeader) {
+    const verified = rawToken ? authStore.verifyBearer(rawToken) : null;
+    if (verified) return { ...verified, authType: "bearer" };
+  } else {
+    const session = verifyWebUiSession(req, authStore);
+    if (session) return session;
   }
-  return verified;
+
+  const resourceMetadataUrl = `${config.public_url}/.well-known/oauth-protected-resource`;
+  audit?.log?.({
+    event: "webui_api_auth_failed",
+    method: req.method,
+    path: pathname,
+    reason: hasAuthHeader ? "invalid_token" : "missing_auth",
+  });
+  sendJson(
+    res,
+    401,
+    {
+      error: "unauthorized",
+      error_description: "Google owner session or OAuth access token required.",
+    },
+    {
+      ...SECURITY_HEADERS,
+      "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}"`,
+    },
+  );
+  return null;
 }
 
 function methodNotAllowed(res, sendJson) {
@@ -297,6 +307,7 @@ export async function handleWebUiRequest(
 ) {
   const pathname = url.pathname;
 
+  const isAuthRoute = isWebUiAuthRoute(pathname);
   const isUiRoute = pathname === "/ui" || pathname.startsWith("/ui/");
   const isOverviewApi = pathname === "/api/overview";
   const isBoardApi = pathname === "/api/board";
@@ -304,6 +315,17 @@ export async function handleWebUiRequest(
 
   if (!isUiRoute && !isOverviewApi && !isBoardApi && !isTaskApi) {
     return false;
+  }
+
+  // 0. WebUI Google OAuth & session routes (/ui/auth/login, callback, me, logout)
+  if (isAuthRoute) {
+    return handleWebUiAuthRequest(req, res, url, {
+      config,
+      authStore,
+      audit,
+      sendJson,
+      securityHeaders: SECURITY_HEADERS,
+    });
   }
 
   if (req.method !== "GET" && req.method !== "HEAD") {
@@ -334,7 +356,7 @@ export async function handleWebUiRequest(
   }
 
   // 2. Read-only authenticated API routes (/api/overview, /api/board, /api/tasks/:id)
-  const verified = requireBearerAuth(req, res, { config, authStore, audit, sendJson, pathname });
+  const verified = requireApiAuth(req, res, { config, authStore, audit, sendJson, pathname });
   if (!verified) return true;
 
   let who;
