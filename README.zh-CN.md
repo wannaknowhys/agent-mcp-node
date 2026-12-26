@@ -25,6 +25,16 @@
    - [SHA256SUMS.txt](https://github.com/wannaknowhys/win-computer-use/releases/latest/download/SHA256SUMS.txt)
 2. 将其放置到 `agent-mcp-node` 目录下的 `computer-use/controller.exe`。当 `computer_controller` 留空时，Windows 下会自动发现该路径并在调用 `computer` 工具时按需拉起。
    - 如需指定其他路径，可在 `config/server.json` 中设置 `computer_controller`（或使用 `--computer-controller` / 环境变量 `COMPUTER_CONTROLLER`）。
-3. 注意：`controller.exe` 内嵌 `requireAdministrator` 清单；若希望按需拉起时不弹出 UAC 确认框，请通过 `run_uac.bat` 以管理员身份启动服务端。
+3. 注意：`controller.exe` 内嵌 `requireAdministrator` 清单。通用 Windows 安装可通过 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -Uac true` 提权启动服务端后使用控制器。
+
+## 本机 Muse 生产启动入口
+
+根目录唯一 BAT 启动入口为 `Start-Muse-Desktop.bat`。现有提权计划任务 `McpLin Node Autostart` 使用它启动 8765 生产服务；日常通过该任务启动，或在服务已停止时从管理员命令行运行该 BAT。不要重复启动。旧试运行和诊断 BAT 已移除，底层脚本仍保留。
+
+- 启动前检查：`node scripts/muse-check.mjs --preflight`
+- 本地试运行检查（8766）：`node scripts/muse-check.mjs --local`
+- 公网检查：`node scripts/muse-check.mjs --public`
+- 授权页检查：`node scripts/check-consent.mjs`
+- FRP 目标检查：`powershell.exe -NoProfile -File scripts/Show-FrpTarget.ps1`
 
 架构与安全设计见 [docs/DESIGN.md](docs/DESIGN.md)，分阶段进度见 [TODO.md](TODO.md)。

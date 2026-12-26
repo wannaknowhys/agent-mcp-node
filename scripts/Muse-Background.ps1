@@ -57,7 +57,7 @@ try {
     exit 0
   }
   if ($tracked) { throw "PID $($tracked.Id) still exists but is not listening. Do not switch FRP." }
-  if (-not (Test-Path -LiteralPath 'node_modules')) { throw 'Use Start-Muse-Local.bat to install dependencies first.' }
+  if (-not (Test-Path -LiteralPath 'node_modules')) { throw 'Run npm ci --ignore-scripts in the project directory first.' }
   & $node scripts/init-config.mjs --check
   if ($LASTEXITCODE -ne 0) { throw 'Owner preflight failed.' }
   [void][IO.Directory]::CreateDirectory($logDir)

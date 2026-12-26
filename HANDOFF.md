@@ -1,5 +1,12 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25 | 统一启动入口
+
+- 用户已手动启动新版 8765 服务，清理开始时监听 PID 43924。只保留根目录 `Start-Muse-Desktop.bat`，它仍是现有 `McpLin Node Autostart` 提权计划任务的目标。未改动计划任务、配置、数据或 FRP。已运行的服务不需要为本次清理重启。
+- 移除九个旧根目录包装 BAT：`Check-Muse-Consent.bat`、`Check-Muse-Local.bat`、`Check-Muse-Public.bat`、`run_uac.bat`、`run.bat`、`Start-Muse-8765.bat`、`Start-Muse-Background.bat`、`Stop-Muse-Background.bat`、`Start-Muse-Local.bat`。保留底层 PS1/Node 脚本与 `computer-use/build-private.bat`（构建用途）。历史记录提到的旧 BAT 不再是有效入口。
+- 日常启动使用现有计划任务，诊断直接执行 README 中的 Node/PowerShell 命令。通用安装可直接使用 `run.ps1`，本地试运行后台管理可直接使用 `scripts/Muse-Background.ps1 -Action Start/Stop`（分别传入 Start 或 Stop）。需要回退旧包装 BAT 可从父提交 d0b97f7 恢复。
+- 独立 worktree 中 `npm ci --offline --ignore-scripts` 与 `npm test` 验证通过（57 项：54 通过、0 失败、3 跳过）。本次仅清理入口；队列、断点、配额识别、故障接管四项开发任务尚未创建。
+
 ## 2026-12-25｜任务定义扩展（基线 e353ea3）
 
 本次用户指定本地合并后不重启，由用户手动重启后生效。不推送。没有创建队列、检查点、额度识别、故障接管这四项实际任务。仅批准 agent-mcp-node，其他项目必须先问用户。服务重启后各网页客户端需刷新工具列表，检查 collab_create 是否有 description 等字段；未刷新前勿用旧参数创建需要完整说明的任务。

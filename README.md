@@ -25,6 +25,16 @@ The `computer` tool delegates desktop automation to a standalone native Windows 
    - [SHA256SUMS.txt](https://github.com/wannaknowhys/win-computer-use/releases/latest/download/SHA256SUMS.txt)
 2. Place it at `computer-use/controller.exe` inside the `agent-mcp-node` directory. When `computer_controller` is left empty, Windows startup auto-discovers this path and launches the controller on demand.
    - To use a custom path instead, set `computer_controller` in `config/server.json` (or pass `--computer-controller` / `COMPUTER_CONTROLLER`).
-3. Note: `controller.exe` embeds a `requireAdministrator` manifest; launch the server via `run_uac.bat` if you want on-demand startup without UAC prompts.
+3. Note: `controller.exe` embeds a `requireAdministrator` manifest. For a generic Windows installation, use `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -Uac true` to elevate the server before using the controller.
+
+## Muse production launcher (this PC)
+
+The only root BAT launcher is `Start-Muse-Desktop.bat`. The existing elevated `McpLin Node Autostart` scheduled task uses it to start the production listener on port 8765; use that task for normal startup, or run the BAT from an elevated console if the service is stopped. Do not launch a second instance. The old local/diagnostic BAT wrappers were removed; their underlying scripts remain.
+
+- Preflight: `node scripts/muse-check.mjs --preflight`
+- Local trial check (8766): `node scripts/muse-check.mjs --local`
+- Public check: `node scripts/muse-check.mjs --public`
+- Consent check: `node scripts/check-consent.mjs`
+- FRP target: `powershell.exe -NoProfile -File scripts/Show-FrpTarget.ps1`
 
 See [docs/DESIGN.md](docs/DESIGN.md) for architecture and security details, and [TODO.md](TODO.md) for phased progress.

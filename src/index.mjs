@@ -110,7 +110,7 @@ async function main() {
       await checkMuse(config.public_url, config.public_url);
       console.log("PUBLIC ROUTES OK. Use the existing Muse connection to call health.");
     } catch {
-      console.error("Public check incomplete. Node remains running. Use Check-Muse-Public.bat to retry.");
+      console.error("Public check incomplete. Node remains running. Run node scripts/muse-check.mjs --public to retry.");
     }
   }
 
