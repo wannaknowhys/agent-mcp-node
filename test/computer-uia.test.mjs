@@ -353,3 +353,168 @@ test("index.mjs registers computer tool description with all five uia-* ops and 
   assert.match(computerTool.description, /name or automationId/i);
   assert.match(computerTool.description, /fallback/i);
 });
+
+test("R2-05: rejects invalid hwnd bounds and NUL characters before contacting controller", async () => {
+  const manager = createMockManager(() => {
+    throw new Error("should not be called");
+  });
+
+  for (const badHwnd of [0, -1, 0x1_0000_0000, 1.5, NaN, Infinity]) {
+    await assert.rejects(
+      runComputerOp(manager, { op: "uia-tree", params: { hwnd: badHwnd } }),
+      /hwnd/,
+    );
+    await assert.rejects(
+      runComputerOp(manager, { op: "uia-find", params: { selector: { name: "OK", hwnd: badHwnd } } }),
+      /selector\.hwnd/,
+    );
+  }
+
+  await assert.rejects(
+    runComputerOp(manager, { op: "uia-tree", params: { windowTitle: "Note\0pad" } }),
+    /NUL/,
+  );
+  await assert.rejects(
+    runComputerOp(manager, { op: "uia-find", params: { selector: { name: "Save\0As" } } }),
+    /NUL/,
+  );
+  await assert.rejects(
+    runComputerOp(manager, { op: "uia-find", params: { selector: { automationId: "id\0bad" } } }),
+    /NUL/,
+  );
+  await assert.rejects(
+    runComputerOp(manager, { op: "uia-find", params: { selector: { name: "OK", controlType: "But\0ton" } } }),
+    /NUL/,
+  );
+  await assert.rejects(
+    runComputerOp(manager, { op: "uia-find", params: { selector: { name: "OK", windowTitle: "Win\0Title" } } }),
+    /NUL/,
+  );
+  await assert.rejects(
+    runComputerOp(manager, { op: "uia-set-value", params: { selector: { name: "Edit" }, value: "abc\0def" } }),
+    /NUL/,
+  );
+  await assert.rejects(
+    runComputerOp(manager, { op: "uia-invoke", params: { selector: { name: "OK" }, allowOffscreen: "yes" } }),
+    /allowOffscreen.*boolean/,
+  );
+
+  assert.equal(manager.ensureCount, 0);
+  assert.equal(manager.calls.length, 0);
+});
+
+test("R2-05: uia-find returns total/truncated metadata and element sanitizer enforces field allowlist", async () => {
+  const noisyEl = sampleElement({
+    name: "User",
+    value: "alice",
+    text: "should-be-stripped",
+    Text: "should-be-stripped",
+    Value: "should-be-stripped",
+    secret: "should-be-stripped",
+    isPassword: false,
+    nameTruncated: true,
+  });
+
+  const manager = createMockManager((method) => {
+    if (method === "uia-find") {
+      return { matches: [noisyEl, sampleElement({ name: "User2" })], total: 5, truncated: true };
+    }
+    if (method === "uia-invoke") {
+      return { ok: true, method: "invoke", element: noisyEl };
+    }
+    throw new Error(`unexpected ${method}`);
+  });
+
+  const findRes = parseToolResult(
+    await runComputerOp(manager, {
+      op: "uia-find",
+      params: { selector: { name: "User" }, maxResults: 1 },
+    }),
+  );
+  assert.equal(findRes.result.matches.length, 1);
+  assert.equal(findRes.result.total, 5);
+  assert.equal(findRes.result.truncated, true);
+  assert.equal(findRes.result.matches[0].value, "alice");
+  assert.equal(findRes.result.matches[0].nameTruncated, true);
+  assert.equal("text" in findRes.result.matches[0], false);
+  assert.equal("Text" in findRes.result.matches[0], false);
+  assert.equal("Value" in findRes.result.matches[0], false);
+  assert.equal("secret" in findRes.result.matches[0], false);
+
+  const invokeRes = parseToolResult(
+    await runComputerOp(manager, {
+      op: "uia-invoke",
+      params: { selector: { name: "User" }, allowOffscreen: true },
+    }),
+  );
+  assert.deepEqual(manager.calls[1], {
+    method: "uia-invoke",
+    params: { selector: { name: "User" }, allowOffscreen: true },
+  });
+  assert.equal("secret" in invokeRes.result.element, false);
+  assert.equal("text" in invokeRes.result.element, false);
+});
+
+test("R2-05: AdminController timeout marks unknownOutcome without replay or killing unowned PID", { skip: process.platform !== "win32", timeout: 10000 }, async (t) => {
+  const { AdminController } = await import("../src/tools/admin-controller.mjs");
+  const { randomBytes } = await import("node:crypto");
+  const { once } = await import("node:events");
+  const net = (await import("node:net")).default;
+
+  const id = randomBytes(16).toString("hex");
+  const pipeName = "\\\\.\\pipe\\mcp-lin-" + id;
+  let receivedCount = 0;
+  let killedPids = [];
+
+  const frame = (value) => {
+    const body = Buffer.from(JSON.stringify(value));
+    const len = Buffer.alloc(4);
+    len.writeUInt32LE(body.length);
+    return Buffer.concat([len, body]);
+  };
+
+  const server = net.createServer((socket) => {
+    socket.on("error", () => {});
+    socket.write(frame({ version: "0.1.0", elevated: true, pid: 12345 }));
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length < 4 || buf.length < buf.readUInt32LE() + 4) return;
+      const req = JSON.parse(buf.subarray(4));
+      buf = Buffer.alloc(0);
+      receivedCount += 1;
+      if (req.method === "ping") {
+        socket.write(frame({ jsonrpc: "2.0", id: req.id, result: "pong" }));
+      }
+      // Intentionally hang on uia-invoke
+    });
+  });
+
+  const c = new AdminController({
+    terminateOwned: (pid) => { killedPids.push(pid); },
+  });
+  t.after(() => {
+    c.close();
+    server.close();
+  });
+
+  server.listen(pipeName);
+  await once(server, "listening");
+  await c.attach(id, 12345);
+  assert.equal(receivedCount, 1);
+
+  await assert.rejects(
+    c.rpc("uia-invoke", { selector: { name: "Hang" } }, 150),
+    (err) => {
+      assert.ok(err instanceof ControllerError);
+      assert.equal(err.code, "CONTROLLER_TIMEOUT");
+      assert.equal(err.unknownOutcome, true);
+      assert.equal(err.retryable, false);
+      return true;
+    },
+  );
+  // Must not replay timed-out request and must not kill unowned attached PID.
+  assert.equal(receivedCount, 2);
+  assert.deepEqual(killedPids, []);
+  assert.equal(c.isReady(), false);
+});

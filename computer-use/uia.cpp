@@ -7,11 +7,15 @@
 #include <objbase.h>
 #include <UIAutomation.h>
 #include <oleauto.h>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwctype>
+#include <exception>
+#include <new>
 #include <string>
 #include <vector>
-#include <cstring>
-#include <cstdio>
-#include <cwctype>
 
 extern "C" {
 #include "upstream-v0.1.0/json.h"
@@ -22,6 +26,15 @@ extern "C" {
 namespace {
 
 const size_t kMaxTextChars = 500;
+const size_t kMaxBstrMatchChars = 4096;
+const int kMaxSearchDepth = 40;
+const int kMaxSearchVisited = 20000;
+const int kMaxTopLevelWindows = 1000;
+const size_t kMaxAmbiguousCandidates = 10;
+const DWORD kComTimeoutMs = 2000;
+const ULONGLONG kSearchDeadlineMs = 12000;
+const ULONGLONG kTreeDeadlineMs = 15000;
+const double kMaxHwndValue = 4294967295.0; // UINT32_MAX
 
 template <typename T>
 struct ComPtr {
@@ -58,11 +71,14 @@ std::wstring utf8_to_wide(const char *s) {
     return w;
 }
 
-std::string wide_to_utf8(const wchar_t *s, size_t max_chars = kMaxTextChars) {
-    if (!s) return std::string();
-    size_t len = wcslen(s);
-    if (len > max_chars) len = max_chars;
-    if (!len) return std::string();
+std::string wide_to_utf8_len(const wchar_t *s, size_t len, size_t max_chars = kMaxTextChars,
+                             bool *truncated_out = nullptr) {
+    if (truncated_out) *truncated_out = false;
+    if (!s || !len) return std::string();
+    if (len > max_chars) {
+        len = max_chars;
+        if (truncated_out) *truncated_out = true;
+    }
     int n = WideCharToMultiByte(CP_UTF8, 0, s, (int)len, nullptr, 0, nullptr, nullptr);
     if (n <= 0) return std::string();
     std::string out((size_t)n, '\0');
@@ -70,11 +86,31 @@ std::string wide_to_utf8(const wchar_t *s, size_t max_chars = kMaxTextChars) {
     return out;
 }
 
-std::string bstr_to_utf8(BSTR b) {
+std::string bstr_to_utf8(BSTR b, bool *truncated_out = nullptr, size_t max_chars = kMaxTextChars) {
+    if (truncated_out) *truncated_out = false;
     if (!b) return std::string();
-    std::string out = wide_to_utf8(b);
+    size_t slen = SysStringLen(b);
+    std::string out = wide_to_utf8_len(b, slen, max_chars, truncated_out);
     SysFreeString(b);
     return out;
+}
+
+/* Copy a BSTR into std::wstring using SysStringLen with a hard upper bound.
+   Returns false (and frees b) with too_long=true when exceeding max_chars. */
+bool bstr_to_wide_bounded(BSTR b, std::wstring &out, bool &too_long,
+                          size_t max_chars = kMaxBstrMatchChars) {
+    too_long = false;
+    out.clear();
+    if (!b) return true;
+    size_t slen = SysStringLen(b);
+    if (slen > max_chars) {
+        too_long = true;
+        SysFreeString(b);
+        return false;
+    }
+    out.assign(b, slen);
+    SysFreeString(b);
+    return true;
 }
 
 std::wstring lower_wide(std::wstring s) {
@@ -172,8 +208,9 @@ void kv_int(Jsb *out, const char *key, long long v) {
    ,"children":[...] before the closing brace when streaming a tree. */
 void write_element_open(Jsb *out, IUIAutomationElement *el) {
     BSTR b = nullptr;
+    bool name_truncated = false;
     std::string name, automation_id, class_name;
-    if (SUCCEEDED(el->get_CurrentName(&b))) name = bstr_to_utf8(b);
+    if (SUCCEEDED(el->get_CurrentName(&b))) name = bstr_to_utf8(b, &name_truncated);
     b = nullptr;
     if (SUCCEEDED(el->get_CurrentAutomationId(&b))) automation_id = bstr_to_utf8(b);
     b = nullptr;
@@ -182,10 +219,11 @@ void write_element_open(Jsb *out, IUIAutomationElement *el) {
     el->get_CurrentControlType(&ctype);
     RECT rect = {0, 0, 0, 0};
     el->get_CurrentBoundingRectangle(&rect);
-    BOOL enabled = FALSE, offscreen = FALSE, focused = FALSE;
+    BOOL enabled = FALSE, offscreen = FALSE, focused = FALSE, is_password = FALSE;
     el->get_CurrentIsEnabled(&enabled);
     el->get_CurrentIsOffscreen(&offscreen);
     el->get_CurrentHasKeyboardFocus(&focused);
+    el->get_CurrentIsPassword(&is_password);
 
     jsb_obj_open(out);
     kv_str(out, "name", name, false);
@@ -203,6 +241,8 @@ void write_element_open(Jsb *out, IUIAutomationElement *el) {
     kv_bool(out, "enabled", enabled != FALSE);
     kv_bool(out, "offscreen", offscreen != FALSE);
     kv_bool(out, "focused", focused != FALSE);
+    kv_bool(out, "isPassword", is_password != FALSE);
+    if (name_truncated) kv_bool(out, "nameTruncated", true);
     jsb_char(out, ',');
     jsb_kv_start(out, "patterns");
     jsb_arr_open(out);
@@ -259,6 +299,11 @@ struct Automation {
             error = "failed to create CUIAutomation";
             return false;
         }
+        ComPtr<IUIAutomation2> uia2;
+        if (SUCCEEDED(uia->QueryInterface(IID_IUIAutomation2, (void **)uia2.put())) && uia2) {
+            uia2->put_ConnectionTimeout(kComTimeoutMs);
+            uia2->put_TransactionTimeout(kComTimeoutMs);
+        }
         hr = uia->get_ControlViewWalker(walker.put());
         if (FAILED(hr) || !walker) {
             error = "failed to get ControlViewWalker";
@@ -278,10 +323,41 @@ struct Selector {
     std::wstring automation_id;
     std::wstring control_type;
     long long hwnd = 0;
+    bool has_hwnd = false;
     std::wstring window_title;
     bool has_name = false;
     bool has_automation_id = false;
 };
+
+bool validate_hwnd_num(double v, long long &out) {
+    if (!std::isfinite(v) || std::floor(v) != v || v < 1.0 || v > kMaxHwndValue) {
+        return false;
+    }
+    out = (long long)v;
+    return true;
+}
+
+bool parse_optional_hwnd(const JsonValue *obj, bool &has_hwnd, long long &hwnd, std::string &err) {
+    has_hwnd = false;
+    hwnd = 0;
+    const JsonValue *hv = obj ? json_get(obj, "hwnd") : nullptr;
+    if (!hv || json_is_null(hv)) return true;
+    double d = 0;
+    if (json_as_num(hv, &d) != 0 || !validate_hwnd_num(d, hwnd)) {
+        err = "invalid hwnd: must be an integer between 1 and 4294967295";
+        return false;
+    }
+    has_hwnd = true;
+    return true;
+}
+
+bool parse_optional_bool(const JsonValue *obj, const char *key, bool def) {
+    const JsonValue *v = obj ? json_get(obj, key) : nullptr;
+    if (!v) return def;
+    int b = 0;
+    if (json_as_bool(v, &b) == 0) return b != 0;
+    return def;
+}
 
 bool parse_selector(const JsonValue *params, Selector &sel, std::string &err) {
     const JsonValue *s = params ? json_get(params, "selector") : nullptr;
@@ -293,12 +369,23 @@ bool parse_selector(const JsonValue *params, Selector &sel, std::string &err) {
     const char *aid = json_as_str(json_get(s, "automationId"));
     const char *ctype = json_as_str(json_get(s, "controlType"));
     const char *wtitle = json_as_str(json_get(s, "windowTitle"));
-    double hwnd = 0;
     if (name && *name) { sel.name = utf8_to_wide(name); sel.has_name = true; }
     if (aid && *aid) { sel.automation_id = utf8_to_wide(aid); sel.has_automation_id = true; }
     if (ctype && *ctype) sel.control_type = utf8_to_wide(ctype);
     if (wtitle && *wtitle) sel.window_title = utf8_to_wide(wtitle);
-    if (json_as_num(json_get(s, "hwnd"), &hwnd) == 0) sel.hwnd = (long long)hwnd;
+    if (!parse_optional_hwnd(s, sel.has_hwnd, sel.hwnd, err)) return false;
+    if (sel.has_name && sel.name.size() > kMaxBstrMatchChars) {
+        err = "selector.name exceeds maximum length (4096 chars)";
+        return false;
+    }
+    if (sel.has_automation_id && sel.automation_id.size() > kMaxBstrMatchChars) {
+        err = "selector.automationId exceeds maximum length (4096 chars)";
+        return false;
+    }
+    if (sel.window_title.size() > kMaxBstrMatchChars) {
+        err = "selector.windowTitle exceeds maximum length (4096 chars)";
+        return false;
+    }
     if (!sel.has_name && !sel.has_automation_id) {
         err = "selector requires name or automationId";
         return false;
@@ -309,21 +396,41 @@ bool parse_selector(const JsonValue *params, Selector &sel, std::string &err) {
 int clamp_int(const JsonValue *params, const char *key, int def, int lo, int hi) {
     double v = 0;
     if (!params || json_as_num(json_get(params, key), &v) != 0) return def;
-    int iv = (int)v;
-    if (iv < lo) return lo;
-    if (iv > hi) return hi;
-    return iv;
+    if (!std::isfinite(v)) return def;
+    if (v < (double)lo) return lo;
+    if (v > (double)hi) return hi;
+    return (int)v;
 }
 
-/* Resolve the search root: explicit hwnd, window title substring among
-   top-level windows, else the foreground window (desktop as fallback). */
-bool resolve_root(Automation &a, long long hwnd, const std::wstring &window_title,
+/* Resolve the search root: explicit hwnd (never falls back to foreground),
+   windowTitle substring among top-level windows (errors on ambiguity),
+   consistency check when both hwnd and windowTitle are supplied,
+   else foreground window (desktop as fallback). */
+bool resolve_root(Automation &a, bool has_hwnd, long long hwnd, const std::wstring &window_title,
                   ComPtr<IUIAutomationElement> &root, std::string &err) {
-    if (hwnd > 0) {
+    if (has_hwnd) {
+        if (hwnd < 1 || hwnd > (long long)kMaxHwndValue) {
+            err = "invalid hwnd: must be an integer between 1 and 4294967295";
+            return false;
+        }
         HRESULT hr = a.uia->ElementFromHandle((UIA_HWND)(uintptr_t)hwnd, root.put());
         if (FAILED(hr) || !root) {
             err = "window not found for hwnd";
             return false;
+        }
+        if (!window_title.empty()) {
+            BSTR b = nullptr;
+            std::wstring actual_title;
+            bool too_long = false;
+            if (SUCCEEDED(root->get_CurrentName(&b)) &&
+                !bstr_to_wide_bounded(b, actual_title, too_long)) {
+                err = "window title too long to verify hwnd consistency";
+                return false;
+            }
+            if (lower_wide(actual_title).find(lower_wide(window_title)) == std::wstring::npos) {
+                err = "hwnd does not match windowTitle";
+                return false;
+            }
         }
         return true;
     }
@@ -336,25 +443,69 @@ bool resolve_root(Automation &a, long long hwnd, const std::wstring &window_titl
         std::wstring needle = lower_wide(window_title);
         ComPtr<IUIAutomationElement> child;
         a.walker->GetFirstChildElement(desktop.get(), child.put());
+        int match_count = 0;
+        int scanned = 0;
+        bool scan_truncated = false;
+        ComPtr<IUIAutomationElement> first_match;
+        std::vector<std::string> candidates;
         while (child) {
+            if (scanned >= kMaxTopLevelWindows) {
+                scan_truncated = true;
+                break;
+            }
+            scanned++;
             BSTR b = nullptr;
             std::wstring title;
-            if (SUCCEEDED(child->get_CurrentName(&b)) && b) {
-                title = b;
-                SysFreeString(b);
-            }
-            if (lower_wide(title).find(needle) != std::wstring::npos) {
-                root.reset(child.get());
-                child.p = nullptr;
-                return true;
+            bool too_long = false;
+            if (SUCCEEDED(child->get_CurrentName(&b)) &&
+                bstr_to_wide_bounded(b, title, too_long) &&
+                lower_wide(title).find(needle) != std::wstring::npos) {
+                match_count++;
+                if (candidates.size() < kMaxAmbiguousCandidates) {
+                    UIA_HWND nh = nullptr;
+                    child->get_CurrentNativeWindowHandle(&nh);
+                    std::string t8 = wide_to_utf8_len(title.c_str(), title.size(), 120);
+                    char cbuf[256];
+                    snprintf(cbuf, sizeof(cbuf), "hwnd=%llu title=\"%s\"",
+                             (unsigned long long)(uintptr_t)nh, t8.c_str());
+                    candidates.emplace_back(cbuf);
+                }
+                if (match_count == 1) {
+                    child->AddRef();
+                    first_match.reset(child.get());
+                }
             }
             ComPtr<IUIAutomationElement> next;
             a.walker->GetNextSiblingElement(child.get(), next.put());
             child.reset(next.get());
             next.p = nullptr;
         }
-        err = "window not found for windowTitle";
-        return false;
+        if (match_count == 0) {
+            err = scan_truncated
+                      ? "window scan truncated before finding windowTitle; specify hwnd"
+                      : "window not found for windowTitle";
+            return false;
+        }
+        if (match_count > 1) {
+            std::string list;
+            for (size_t i = 0; i < candidates.size(); i++) {
+                if (i) list += "; ";
+                list += candidates[i];
+            }
+            char hbuf[160];
+            snprintf(hbuf, sizeof(hbuf),
+                     "ambiguous windowTitle; multiple windows matched (%d%s): ",
+                     match_count, scan_truncated ? ", truncated" : "");
+            err = std::string(hbuf) + list;
+            return false;
+        }
+        if (scan_truncated) {
+            err = "window scan truncated before confirming unique windowTitle; specify hwnd";
+            return false;
+        }
+        root.reset(first_match.get());
+        first_match.p = nullptr;
+        return true;
     }
     HWND fg = GetForegroundWindow();
     if (fg && SUCCEEDED(a.uia->ElementFromHandle((UIA_HWND)fg, root.put())) && root)
@@ -370,18 +521,18 @@ bool element_matches(IUIAutomationElement *el, const Selector &sel) {
     if (sel.has_name) {
         BSTR b = nullptr;
         std::wstring name;
-        if (SUCCEEDED(el->get_CurrentName(&b)) && b) {
-            name = b;
-            SysFreeString(b);
+        bool too_long = false;
+        if (SUCCEEDED(el->get_CurrentName(&b))) {
+            if (!bstr_to_wide_bounded(b, name, too_long)) return false;
         }
         if (_wcsicmp(name.c_str(), sel.name.c_str()) != 0) return false;
     }
     if (sel.has_automation_id) {
         BSTR b = nullptr;
         std::wstring aid;
-        if (SUCCEEDED(el->get_CurrentAutomationId(&b)) && b) {
-            aid = b;
-            SysFreeString(b);
+        bool too_long = false;
+        if (SUCCEEDED(el->get_CurrentAutomationId(&b))) {
+            if (!bstr_to_wide_bounded(b, aid, too_long)) return false;
         }
         if (_wcsicmp(aid.c_str(), sel.automation_id.c_str()) != 0) return false;
     }
@@ -398,11 +549,21 @@ struct Search {
     Automation &a;
     const Selector &sel;
     int max_collect;
+    ULONGLONG deadline_tick;
     int total = 0;
     int visited = 0;
+    bool truncated = false;
     std::vector<ComPtr<IUIAutomationElement>> matches;
     void walk(IUIAutomationElement *el, int depth) {
-        if (!el || depth > 40 || visited > 20000) return;
+        if (!el || truncated) return;
+        if (GetTickCount64() >= deadline_tick) {
+            truncated = true;
+            return;
+        }
+        if (depth > kMaxSearchDepth || visited >= kMaxSearchVisited) {
+            truncated = true;
+            return;
+        }
         visited++;
         if (element_matches(el, sel)) {
             total++;
@@ -414,7 +575,9 @@ struct Search {
         ComPtr<IUIAutomationElement> child;
         a.walker->GetFirstChildElement(el, child.put());
         while (child) {
+            if (truncated) break;
             walk(child.get(), depth + 1);
+            if (truncated) break;
             ComPtr<IUIAutomationElement> next;
             a.walker->GetNextSiblingElement(child.get(), next.put());
             child.reset(next.get());
@@ -427,22 +590,54 @@ struct Search {
 bool find_one(Automation &a, const Selector &sel,
               ComPtr<IUIAutomationElement> &out_el, std::string &err) {
     ComPtr<IUIAutomationElement> root;
-    if (!resolve_root(a, sel.hwnd, sel.window_title, root, err)) return false;
-    Search search{a, sel, 100};
+    if (!resolve_root(a, sel.has_hwnd, sel.hwnd, sel.window_title, root, err)) return false;
+    Search search{a, sel, 100, GetTickCount64() + kSearchDeadlineMs};
     search.walk(root.get(), 0);
+    if (search.total > 1) {
+        char buf[192];
+        snprintf(buf, sizeof(buf),
+                 "multiple elements matched (%d%s); refine selector",
+                 search.total, search.truncated ? ", truncated" : "");
+        err = buf;
+        return false;
+    }
+    if (search.truncated) {
+        err = "search truncated before confirming unique match; refine selector";
+        return false;
+    }
     if (search.total == 0) {
         err = "element not found";
         return false;
     }
-    if (search.total > 1) {
-        char buf[160];
-        snprintf(buf, sizeof(buf),
-                 "multiple elements matched (%d); refine selector", search.total);
-        err = buf;
-        return false;
-    }
     out_el.reset(search.matches[0].get());
     search.matches[0].p = nullptr;
+    return true;
+}
+
+bool verify_action_target(IUIAutomationElement *el, const Selector &sel,
+                          bool allow_offscreen, std::string &err) {
+    BOOL enabled = FALSE;
+    if (SUCCEEDED(el->get_CurrentIsEnabled(&enabled)) && !enabled) {
+        err = "element is disabled";
+        return false;
+    }
+    BOOL offscreen = FALSE;
+    if (!allow_offscreen && SUCCEEDED(el->get_CurrentIsOffscreen(&offscreen)) && offscreen) {
+        err = "element is offscreen; pass allowOffscreen: true to act on it";
+        return false;
+    }
+    if (sel.has_name) {
+        BSTR b = nullptr;
+        std::wstring name;
+        bool too_long = false;
+        if (SUCCEEDED(el->get_CurrentName(&b))) {
+            if (!bstr_to_wide_bounded(b, name, too_long) ||
+                _wcsicmp(name.c_str(), sel.name.c_str()) != 0) {
+                err = "element changed before action (name mismatch); retry find";
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -451,6 +646,7 @@ struct TreeWriter {
     Jsb *out;
     int max_depth;
     int max_nodes;
+    ULONGLONG deadline_tick;
     int count = 0;
     bool truncated = false;
 
@@ -461,11 +657,15 @@ struct TreeWriter {
         jsb_kv_start(out, "children");
         jsb_arr_open(out);
         ComPtr<IUIAutomationElement> child;
-        a.walker->GetFirstChildElement(el, child.put());
-        if (child && depth >= max_depth) truncated = true;
+        if (GetTickCount64() >= deadline_tick) {
+            truncated = true;
+        } else {
+            a.walker->GetFirstChildElement(el, child.put());
+            if (child && depth >= max_depth) truncated = true;
+        }
         bool first = true;
         while (child && depth < max_depth) {
-            if (count >= max_nodes) {
+            if (count >= max_nodes || GetTickCount64() >= deadline_tick) {
                 truncated = true;
                 break;
             }
@@ -483,12 +683,17 @@ struct TreeWriter {
 };
 
 bool op_tree(Automation &a, const JsonValue *params, Jsb *result, std::string &err) {
+    bool has_hwnd = false;
     long long hwnd = 0;
-    double hv = 0;
-    if (params && json_as_num(json_get(params, "hwnd"), &hv) == 0) hwnd = (long long)hv;
+    if (!parse_optional_hwnd(params, has_hwnd, hwnd, err)) return false;
     const char *wtitle = params ? json_as_str(json_get(params, "windowTitle")) : nullptr;
+    std::wstring wt = wtitle ? utf8_to_wide(wtitle) : std::wstring();
+    if (wt.size() > kMaxBstrMatchChars) {
+        err = "windowTitle exceeds maximum length (4096 chars)";
+        return false;
+    }
     ComPtr<IUIAutomationElement> root;
-    if (!resolve_root(a, hwnd, wtitle ? utf8_to_wide(wtitle) : std::wstring(), root, err))
+    if (!resolve_root(a, has_hwnd, hwnd, wt, root, err))
         return false;
     int max_depth = clamp_int(params, "maxDepth", 6, 0, 12);
     int max_nodes = clamp_int(params, "maxNodes", 500, 1, 2000);
@@ -496,7 +701,7 @@ bool op_tree(Automation &a, const JsonValue *params, Jsb *result, std::string &e
        envelope; tree JSON itself is written once. */
     Jsb tree;
     jsb_init(&tree);
-    TreeWriter tw{a, &tree, max_depth, max_nodes};
+    TreeWriter tw{a, &tree, max_depth, max_nodes, GetTickCount64() + kTreeDeadlineMs};
     tw.write(root.get(), 0);
     jsb_obj_open(result);
     jsb_kv_start(result, "root");
@@ -513,8 +718,8 @@ bool op_find(Automation &a, const JsonValue *params, Jsb *result, std::string &e
     if (!parse_selector(params, sel, err)) return false;
     int max_results = clamp_int(params, "maxResults", 20, 1, 100);
     ComPtr<IUIAutomationElement> root;
-    if (!resolve_root(a, sel.hwnd, sel.window_title, root, err)) return false;
-    Search search{a, sel, max_results};
+    if (!resolve_root(a, sel.has_hwnd, sel.hwnd, sel.window_title, root, err)) return false;
+    Search search{a, sel, max_results, GetTickCount64() + kSearchDeadlineMs};
     search.walk(root.get(), 0);
     jsb_obj_open(result);
     jsb_kv_start(result, "matches");
@@ -526,6 +731,8 @@ bool op_find(Automation &a, const JsonValue *params, Jsb *result, std::string &e
         write_element_summary(result, m.get());
     }
     jsb_arr_close(result);
+    kv_int(result, "total", search.total);
+    kv_bool(result, "truncated", search.truncated || search.total > (int)search.matches.size());
     jsb_obj_close(result);
     return true;
 }
@@ -533,8 +740,10 @@ bool op_find(Automation &a, const JsonValue *params, Jsb *result, std::string &e
 bool op_invoke(Automation &a, const JsonValue *params, Jsb *result, std::string &err) {
     Selector sel;
     if (!parse_selector(params, sel, err)) return false;
+    bool allow_offscreen = parse_optional_bool(params, "allowOffscreen", false);
     ComPtr<IUIAutomationElement> el;
     if (!find_one(a, sel, el, err)) return false;
+    if (!verify_action_target(el.get(), sel, allow_offscreen, err)) return false;
     const char *method = nullptr;
     HRESULT hr = E_FAIL;
     {
@@ -607,8 +816,10 @@ bool op_set_value(Automation &a, const JsonValue *params, Jsb *result, std::stri
         err = "value is required";
         return false;
     }
+    bool allow_offscreen = parse_optional_bool(params, "allowOffscreen", false);
     ComPtr<IUIAutomationElement> el;
     if (!find_one(a, sel, el, err)) return false;
+    if (!verify_action_target(el.get(), sel, allow_offscreen, err)) return false;
     ComPtr<IUIAutomationValuePattern> pat;
     if (FAILED(el->GetCurrentPatternAs(UIA_ValuePatternId,
             IID_IUIAutomationValuePattern, (void **)pat.put())) || !pat) {
@@ -622,7 +833,11 @@ bool op_set_value(Automation &a, const JsonValue *params, Jsb *result, std::stri
         return false;
     }
     std::wstring wide_value = utf8_to_wide(value);
-    BSTR bval = SysAllocString(wide_value.c_str());
+    BSTR bval = SysAllocStringLen(wide_value.c_str(), (UINT)wide_value.size());
+    if (!bval) {
+        err = "out of memory allocating value";
+        return false;
+    }
     HRESULT hr = pat->SetValue(bval);
     SysFreeString(bval);
     if (FAILED(hr)) {
@@ -637,7 +852,9 @@ bool op_set_value(Automation &a, const JsonValue *params, Jsb *result, std::stri
     if (!is_password) {
         BSTR cur = nullptr;
         if (SUCCEEDED(pat->get_CurrentValue(&cur)) && cur) {
-            verified = wide_value == cur;
+            size_t clen = SysStringLen(cur);
+            verified = (clen == wide_value.size() &&
+                        (clen == 0 || wmemcmp(cur, wide_value.c_str(), clen) == 0));
             SysFreeString(cur);
         }
     }
@@ -655,8 +872,10 @@ bool op_set_value(Automation &a, const JsonValue *params, Jsb *result, std::stri
 bool op_focus(Automation &a, const JsonValue *params, Jsb *result, std::string &err) {
     Selector sel;
     if (!parse_selector(params, sel, err)) return false;
+    bool allow_offscreen = parse_optional_bool(params, "allowOffscreen", false);
     ComPtr<IUIAutomationElement> el;
     if (!find_one(a, sel, el, err)) return false;
+    if (!verify_action_target(el.get(), sel, allow_offscreen, err)) return false;
     HRESULT hr = el->SetFocus();
     if (FAILED(hr)) {
         char buf[128];
@@ -688,55 +907,67 @@ void write_id(Jsb *out, const JsonValue *idv) {
 } // namespace
 
 extern "C" int uia_handle_frame(const char *buf, size_t len, Jsb *out) {
-    const char *parse_err = nullptr;
-    JsonValue *j = json_parse(buf, len, &parse_err);
-    if (!j) {
-        rpc_respond_error(out, nullptr, -32700, parse_err ? parse_err : "parse error");
-        return 0;
-    }
-    const JsonValue *idv = json_get(j, "id");
-    const char *method = json_as_str(json_get(j, "method"));
-    const JsonValue *params = json_get(j, "params");
-    if (!method) {
-        rpc_respond_error(out, idv, -32600, "invalid request");
-        json_free(j);
-        return 0;
-    }
-    Automation automation;
-    std::string err;
+    JsonValue *j = nullptr;
     Jsb result;
     jsb_init(&result);
-    bool ok = false;
-    if (!automation.init()) {
-        err = automation.error;
-    } else if (strcmp(method, "uia-tree") == 0) {
-        ok = op_tree(automation, params, &result, err);
-    } else if (strcmp(method, "uia-find") == 0) {
-        ok = op_find(automation, params, &result, err);
-    } else if (strcmp(method, "uia-invoke") == 0) {
-        ok = op_invoke(automation, params, &result, err);
-    } else if (strcmp(method, "uia-set-value") == 0) {
-        ok = op_set_value(automation, params, &result, err);
-    } else if (strcmp(method, "uia-focus") == 0) {
-        ok = op_focus(automation, params, &result, err);
-    } else {
-        err = "method not found";
-    }
-    if (!ok) {
-        rpc_respond_error(out, idv, -32000, err.empty() ? "uia handler failed" : err.c_str());
-    } else {
-        jsb_obj_open(out);
-        jsb_kv_start(out, "jsonrpc");
-        jsb_str(out, "2.0");
-        jsb_char(out, ',');
-        jsb_kv_start(out, "id");
-        write_id(out, idv);
-        jsb_char(out, ',');
-        jsb_kv_start(out, "result");
-        jsb_puts(out, result.buf ? result.buf : "null");
-        jsb_obj_close(out);
+    const JsonValue *idv = nullptr;
+    try {
+        const char *parse_err = nullptr;
+        j = json_parse(buf, len, &parse_err);
+        if (!j) {
+            rpc_respond_error(out, nullptr, -32700, parse_err ? parse_err : "parse error");
+            jsb_free(&result);
+            return 0;
+        }
+        idv = json_get(j, "id");
+        const char *method = json_as_str(json_get(j, "method"));
+        const JsonValue *params = json_get(j, "params");
+        if (!method) {
+            rpc_respond_error(out, idv, -32600, "invalid request");
+            jsb_free(&result);
+            json_free(j);
+            return 0;
+        }
+        Automation automation;
+        std::string err;
+        bool ok = false;
+        if (!automation.init()) {
+            err = automation.error;
+        } else if (strcmp(method, "uia-tree") == 0) {
+            ok = op_tree(automation, params, &result, err);
+        } else if (strcmp(method, "uia-find") == 0) {
+            ok = op_find(automation, params, &result, err);
+        } else if (strcmp(method, "uia-invoke") == 0) {
+            ok = op_invoke(automation, params, &result, err);
+        } else if (strcmp(method, "uia-set-value") == 0) {
+            ok = op_set_value(automation, params, &result, err);
+        } else if (strcmp(method, "uia-focus") == 0) {
+            ok = op_focus(automation, params, &result, err);
+        } else {
+            err = "method not found";
+        }
+        if (!ok) {
+            rpc_respond_error(out, idv, -32000, err.empty() ? "uia handler failed" : err.c_str());
+        } else {
+            jsb_obj_open(out);
+            jsb_kv_start(out, "jsonrpc");
+            jsb_str(out, "2.0");
+            jsb_char(out, ',');
+            jsb_kv_start(out, "id");
+            write_id(out, idv);
+            jsb_char(out, ',');
+            jsb_kv_start(out, "result");
+            jsb_puts(out, result.buf ? result.buf : "null");
+            jsb_obj_close(out);
+        }
+    } catch (const std::bad_alloc &) {
+        rpc_respond_error(out, idv, -32000, "uia out of memory");
+    } catch (const std::exception &e) {
+        rpc_respond_error(out, idv, -32000, e.what() ? e.what() : "uia exception");
+    } catch (...) {
+        rpc_respond_error(out, idv, -32000, "uia internal exception");
     }
     jsb_free(&result);
-    json_free(j);
+    if (j) json_free(j);
     return 0;
 }
