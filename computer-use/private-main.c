@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "upstream-v0.1.0/rpc.h"
+#include "uia.h"
 
 static HANDLE parent, connected;
 
@@ -110,7 +111,13 @@ int main(int argc, char **argv) {
 #endif
         Jsb out;
         jsb_init(&out);
-        int rc = rpc_handle_frame(buf, len, &out);
+        const char *derr = NULL;
+        JsonValue *dparsed = json_parse(buf, len, &derr);
+        const char *dop = dparsed ? json_as_str(json_get(dparsed, "method")) : NULL;
+        int rc = (dop && strncmp(dop, "uia-", 4) == 0)
+                     ? uia_handle_frame(buf, len, &out)
+                     : rpc_handle_frame(buf, len, &out);
+        if (dparsed) json_free(dparsed);
         free(buf);
         BOOL ok = !rc && reply(pipe, out.buf, out.len);
         jsb_free(&out);
