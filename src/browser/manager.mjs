@@ -6,13 +6,16 @@ import {
   BrowserError,
   ERROR_CODES,
   assertBrowserAvailable,
+  createOperationGuard,
   createRecoveryMetadataStore,
   detectBrowserCapabilities,
   normalizeLaunchOptions,
   resolveBrowserConfig,
   safeText,
   sanitizeUrl,
+  withTimeout,
 } from "./lifecycle.mjs";
+import { defaultRefRegistry } from "./refs.mjs";
 import { BrowserSession } from "./session.mjs";
 import { TabRegistry } from "./tab-registry.mjs";
 
@@ -27,6 +30,7 @@ export class BrowserManager {
     playwright = null,
     identityValidator = null,
     diagnostics = null,
+    refRegistry = defaultRefRegistry,
     fs = nodeFs,
     now = () => Date.now(),
     env = process.env,
@@ -38,6 +42,7 @@ export class BrowserManager {
     this.playwrightModule = playwright;
     this.identityValidator = typeof identityValidator === "function" ? identityValidator : null;
     this.diagnostics = diagnostics || null;
+    this.refRegistry = refRegistry || null;
     this.fs = fs;
     this.now = now;
     this.env = env;
@@ -45,12 +50,21 @@ export class BrowserManager {
 
     this.sessions = new Map();
     this.activeProfiles = new Map(); // profileDir -> sessionId
+    this.launchingProfiles = new Map(); // profileDir -> compatKey (synchronous reservation)
     this.launchingByKey = new Map(); // compatKey -> Promise<BrowserSession>
+    this.reservedTabsBySession = new Map(); // sessionId -> number (pending new-tab reservations)
     this.launchingCount = 0;
     this.draining = false;
     this.state = this.config.enabled ? BROWSER_STATES.IDLE : BROWSER_STATES.DISABLED;
 
-    this.tabRegistry = new TabRegistry({ now });
+    this.tabRegistry = new TabRegistry({
+      now,
+      onRemove: (entry) => {
+        if (this.refRegistry && typeof this.refRegistry.dispose === "function") {
+          this.refRegistry.dispose(entry.tabId);
+        }
+      },
+    });
     this.metadataStore = createRecoveryMetadataStore({
       sessionsDir: this.config.sessionsDir,
       fs,
@@ -78,6 +92,27 @@ export class BrowserManager {
     if (this.draining || this.state === BROWSER_STATES.CLOSING) {
       throw new BrowserError(ERROR_CODES.DRAINING, "BrowserManager is draining/closing and rejects new operations.");
     }
+  }
+
+  _reservedTabsFor(sessionId) {
+    return this.reservedTabsBySession.get(sessionId) ?? 0;
+  }
+
+  _reserveTabSlot(sessionId) {
+    const next = this._reservedTabsFor(sessionId) + 1;
+    this.reservedTabsBySession.set(sessionId, next);
+  }
+
+  _releaseTabSlot(sessionId) {
+    const next = Math.max(0, this._reservedTabsFor(sessionId) - 1);
+    if (next === 0) this.reservedTabsBySession.delete(sessionId);
+    else this.reservedTabsBySession.set(sessionId, next);
+  }
+
+  _totalReservedTabs() {
+    let total = 0;
+    for (const count of this.reservedTabsBySession.values()) total += count;
+    return total;
   }
 
   _recomputeState() {
@@ -152,6 +187,43 @@ export class BrowserManager {
     }
   }
 
+  async _safeClosePage(page, timeoutMs = this.config.limits.closeTimeoutMs) {
+    if (!page || typeof page.close !== "function") return;
+    try {
+      await withTimeout(() => page.close(), {
+        timeoutMs,
+        message: `page.close timed out after ${timeoutMs}ms`,
+      });
+    } catch {
+      // page already closed, timed out, or browser crashed
+    }
+  }
+
+  async _safeCloseOwnedResources(context, browser, timeoutMs = this.config.limits.closeTimeoutMs) {
+    const errors = [];
+    if (context && typeof context.close === "function") {
+      try {
+        await withTimeout(() => context.close(), {
+          timeoutMs,
+          message: `context.close timed out after ${timeoutMs}ms`,
+        });
+      } catch (err) {
+        errors.push(`context.close: ${err?.message || String(err)}`);
+      }
+    }
+    if (browser && typeof browser.close === "function") {
+      try {
+        await withTimeout(() => browser.close(), {
+          timeoutMs,
+          message: `browser.close timed out after ${timeoutMs}ms`,
+        });
+      } catch (err) {
+        errors.push(`browser.close: ${err?.message || String(err)}`);
+      }
+    }
+    return errors;
+  }
+
   _registerPageEvents(session, page, tabId) {
     if (!page || typeof page.on !== "function") return;
     page.on("close", () => {
@@ -176,6 +248,58 @@ export class BrowserManager {
     });
   }
 
+  _adoptPage(session, page, {
+    url = undefined,
+    title = "",
+    taskId = null,
+    ownerClientId = null,
+    ownerSessionKey = null,
+    leaseGeneration = null,
+    source = "initial",
+  } = {}) {
+    if (!page) return null;
+    const existing = this.tabRegistry.findByPage(page);
+    if (existing) return existing;
+
+    const currentCount = this.tabRegistry.countForSession(session.sessionId) + this._reservedTabsFor(session.sessionId);
+    if (this.draining || session.closed || currentCount >= this.config.limits.maxTabsPerSession) {
+      this._safeClosePage(page).catch(() => {});
+      this._logAudit("browser_popup_rolled_back", {
+        sessionId: session.sessionId,
+        source,
+        reason: this.draining ? "draining" : session.closed ? "session_closed" : "tab_limit",
+      });
+      return null;
+    }
+
+    let pageUrl = url;
+    if (pageUrl === undefined) {
+      try {
+        pageUrl = typeof page.url === "function" ? page.url() || "about:blank" : "about:blank";
+      } catch {
+        pageUrl = "about:blank";
+      }
+    }
+
+    const entry = this.tabRegistry.register({
+      sessionId: session.sessionId,
+      page,
+      url: pageUrl,
+      title,
+      taskId,
+      ownerClientId,
+      ownerSessionKey,
+      leaseGeneration,
+    });
+    const dispose = this._attachDiagnosticsIfConfigured(page, {
+      tabId: entry.tabId,
+      sessionId: session.sessionId,
+    });
+    if (dispose) entry.diagnosticsDispose = dispose;
+    this._registerPageEvents(session, page, entry.tabId);
+    return entry;
+  }
+
   _handleSessionDisconnect(session, reason = "Browser disconnected unexpectedly.") {
     if (session.closed) return;
     session.markDegraded(reason);
@@ -183,7 +307,11 @@ export class BrowserManager {
     if (session.profileDir && this.activeProfiles.get(session.profileDir) === session.sessionId) {
       this.activeProfiles.delete(session.profileDir);
     }
+    this.reservedTabsBySession.delete(session.sessionId);
     this._persistSession(session, { status: BROWSER_STATES.DEGRADED });
+    // Release the session slot immediately so a degraded/crashed session does not exhaust maxSessions.
+    this.sessions.delete(session.sessionId);
+    session.closed = true;
     this._recomputeState();
     this._logAudit("browser_disconnected", {
       sessionId: session.sessionId,
@@ -237,7 +365,7 @@ export class BrowserManager {
   }
 
   inFlightCount() {
-    return this.tabRegistry.inFlightTotal + this.launchingCount;
+    return this.tabRegistry.inFlightTotal + this.launchingCount + this._totalReservedTabs();
   }
 
   /**
@@ -292,16 +420,26 @@ export class BrowserManager {
       return { session, reused: true };
     }
 
-    if (opts.mode === "persistent" && opts.profileDir && this.activeProfiles.has(opts.profileDir)) {
-      const holderId = this.activeProfiles.get(opts.profileDir);
-      throw new BrowserError(
-        ERROR_CODES.SESSION_CONFLICT,
-        `Persistent profile "${opts.profile}" is already open in session "${holderId}" with incompatible options.`,
-        { sessionId: holderId },
-      );
+    if (opts.mode === "persistent" && opts.profileDir) {
+      if (this.activeProfiles.has(opts.profileDir)) {
+        const holderId = this.activeProfiles.get(opts.profileDir);
+        throw new BrowserError(
+          ERROR_CODES.SESSION_CONFLICT,
+          `Persistent profile "${opts.profile}" is already open in session "${holderId}" with incompatible options.`,
+          { sessionId: holderId },
+        );
+      }
+      if (this.launchingProfiles.has(opts.profileDir)) {
+        throw new BrowserError(
+          ERROR_CODES.SESSION_CONFLICT,
+          `Persistent profile "${opts.profile}" is currently launching with incompatible options.`,
+        );
+      }
     }
 
-    const activeCount = Array.from(this.sessions.values()).filter((s) => !s.closed).length;
+    const activeCount = Array.from(this.sessions.values()).filter(
+      (s) => !s.closed && s.state !== BROWSER_STATES.DEGRADED,
+    ).length;
     if (activeCount + this.launchingByKey.size >= this.config.limits.maxSessions) {
       throw new BrowserError(
         ERROR_CODES.RESOURCE_LIMIT,
@@ -309,9 +447,16 @@ export class BrowserManager {
       );
     }
 
+    // Synchronously reserve profile slot before async launch so concurrent incompatible launches fail fast.
+    if (opts.mode === "persistent" && opts.profileDir) {
+      this.launchingProfiles.set(opts.profileDir, opts.compatKey);
+    }
+
     const promise = (async () => {
       this.launchingCount += 1;
       this._recomputeState();
+      let browser = null;
+      let context = null;
       try {
         const playwright = await this._loadPlaywright();
         const capabilities = detectBrowserCapabilities({
@@ -322,13 +467,14 @@ export class BrowserManager {
         });
         assertBrowserAvailable({ channel: opts.channel, capabilities });
 
+        if (this.draining) {
+          throw new BrowserError(ERROR_CODES.DRAINING, "BrowserManager began draining before browser launch.");
+        }
+
         const launchArgs = {
           headless: opts.headless,
           ...(opts.channel ? { channel: opts.channel } : {}),
         };
-
-        let browser = null;
-        let context = null;
 
         if (opts.mode === "persistent") {
           if (!this.fs.existsSync(opts.profileDir)) {
@@ -338,6 +484,17 @@ export class BrowserManager {
         } else {
           browser = await playwright.chromium.launch(launchArgs);
           context = await browser.newContext();
+        }
+
+        // Catch late-finishing launch if drain/close started while awaiting launch.
+        if (this.draining) {
+          await this._safeCloseOwnedResources(context, browser);
+          context = null;
+          browser = null;
+          throw new BrowserError(
+            ERROR_CODES.DRAINING,
+            "BrowserManager drained while launch was in progress; newly launched resources were closed.",
+          );
         }
 
         const session = new BrowserSession({
@@ -352,7 +509,35 @@ export class BrowserManager {
           now: this.now,
         });
 
+        this.sessions.set(session.sessionId, session);
+        if (opts.mode === "persistent" && opts.profileDir) {
+          this.activeProfiles.set(opts.profileDir, session.sessionId);
+        }
+
+        // Adopt any initial pages created by persistent launch (up to maxTabsPerSession), closing extras.
+        for (const initialPage of session.getPages()) {
+          this._adoptPage(session, initialPage, { source: "initial" });
+        }
+
         if (typeof context?.on === "function") {
+          context.on("page", (popupPage) => {
+            if (session.closed) return;
+            const handlePopup = () => {
+              if (session.closed || this.tabRegistry.findByPage(popupPage)) return;
+              this._adoptPage(session, popupPage, { source: "popup" });
+              if (!session.closed) {
+                this._persistSession(session);
+              }
+            };
+            // Playwright emits context "page" before context.newPage() resolves;
+            // if a new-tab call is in flight for this session, defer one turn so
+            // new-tab registers the page with its task/owner metadata first.
+            if (this._reservedTabsFor(session.sessionId) > 0) {
+              setImmediate(handlePopup);
+            } else {
+              handlePopup();
+            }
+          });
           context.on("close", () => {
             if (!session.closed) {
               this._handleSessionDisconnect(session, "Browser context closed unexpectedly.");
@@ -367,10 +552,6 @@ export class BrowserManager {
           });
         }
 
-        this.sessions.set(session.sessionId, session);
-        if (opts.mode === "persistent" && opts.profileDir) {
-          this.activeProfiles.set(opts.profileDir, session.sessionId);
-        }
         this._persistSession(session, { status: BROWSER_STATES.READY });
         this._logAudit("browser_session_launched", {
           sessionId: session.sessionId,
@@ -380,7 +561,15 @@ export class BrowserManager {
           headless: opts.headless,
         });
         return session;
+      } catch (err) {
+        if (context || browser) {
+          await this._safeCloseOwnedResources(context, browser);
+        }
+        throw err;
       } finally {
+        if (opts.mode === "persistent" && opts.profileDir && this.launchingProfiles.get(opts.profileDir) === opts.compatKey) {
+          this.launchingProfiles.delete(opts.profileDir);
+        }
         this.launchingCount = Math.max(0, this.launchingCount - 1);
         this.launchingByKey.delete(opts.compatKey);
         this._recomputeState();
@@ -398,7 +587,8 @@ export class BrowserManager {
       throw new BrowserError(ERROR_CODES.BROWSER_OFFLINE, `Session "${sessionId}" was not found.`, { sessionId });
     }
     this.tabRegistry.removeBySession(sessionId);
-    const result = await session.close();
+    this.reservedTabsBySession.delete(sessionId);
+    const result = await session.close({ timeoutMs: this.config.limits.closeTimeoutMs });
     if (session.profileDir && this.activeProfiles.get(session.profileDir) === sessionId) {
       this.activeProfiles.delete(session.profileDir);
     }
@@ -465,7 +655,7 @@ export class BrowserManager {
             { sessionId: params.sessionId },
           );
         }
-        const currentCount = this.tabRegistry.countForSession(session.sessionId);
+        const currentCount = this.tabRegistry.countForSession(session.sessionId) + this._reservedTabsFor(session.sessionId);
         if (currentCount >= this.config.limits.maxTabsPerSession) {
           throw new BrowserError(
             ERROR_CODES.RESOURCE_LIMIT,
@@ -474,39 +664,72 @@ export class BrowserManager {
           );
         }
 
-        const page = await session.openPage();
-        const entry = this.tabRegistry.register({
-          sessionId: session.sessionId,
-          page,
-          url: "about:blank",
-          title: "",
-          taskId: params.taskId ?? callContext.taskId ?? null,
-          ownerClientId: callContext.clientId ?? null,
-          ownerSessionKey: deriveSessionKey(callContext),
-          leaseGeneration: callContext.leaseGeneration ?? null,
-        });
-
-        const dispose = this._attachDiagnosticsIfConfigured(page, {
-          tabId: entry.tabId,
-          sessionId: session.sessionId,
-        });
-        if (dispose) entry.diagnosticsDispose = dispose;
-        this._registerPageEvents(session, page, entry.tabId);
-
-        if (params.url) {
-          if (typeof page.goto === "function") {
-            const timeout = Number(params.timeoutMs) > 0 ? Number(params.timeoutMs) : this.config.limits.navTimeoutMs;
-            await page.goto(params.url, { timeout, waitUntil: params.waitUntil || "domcontentloaded" });
-            const url = typeof page.url === "function" ? page.url() : params.url;
-            const title = typeof page.title === "function" ? await page.title() : "";
-            this.tabRegistry.syncMetadata(entry.tabId, { url, title });
-          } else {
-            this.tabRegistry.syncMetadata(entry.tabId, { url: params.url });
+        // Reserve tab slot synchronously before awaiting openPage so concurrent new-tab calls cannot exceed cap.
+        this._reserveTabSlot(session.sessionId);
+        let page = null;
+        let entry = null;
+        try {
+          page = await session.openPage();
+          if (this.draining || session.closed) {
+            await this._safeClosePage(page);
+            page = null;
+            throw new BrowserError(
+              this.draining ? ERROR_CODES.DRAINING : ERROR_CODES.BROWSER_OFFLINE,
+              this.draining
+                ? "BrowserManager began draining while opening tab; page was closed."
+                : `Session "${session.sessionId}" closed while opening tab.`,
+              { sessionId: session.sessionId },
+            );
           }
-        }
 
-        this._persistSession(session);
-        return this.tabRegistry.summarize(entry);
+          entry = this.tabRegistry.register({
+            sessionId: session.sessionId,
+            page,
+            url: "about:blank",
+            title: "",
+            taskId: params.taskId ?? callContext.taskId ?? null,
+            ownerClientId: callContext.clientId ?? null,
+            ownerSessionKey: deriveSessionKey(callContext),
+            leaseGeneration: callContext.leaseGeneration ?? null,
+          });
+
+          const dispose = this._attachDiagnosticsIfConfigured(page, {
+            tabId: entry.tabId,
+            sessionId: session.sessionId,
+          });
+          if (dispose) entry.diagnosticsDispose = dispose;
+          this._registerPageEvents(session, page, entry.tabId);
+
+          if (params.url) {
+            if (typeof page.goto === "function") {
+              const timeout = Number(params.timeoutMs) > 0 ? Number(params.timeoutMs) : this.config.limits.navTimeoutMs;
+              await page.goto(params.url, { timeout, waitUntil: params.waitUntil || "domcontentloaded" });
+              const url = typeof page.url === "function" ? page.url() : params.url;
+              const title = typeof page.title === "function" ? await page.title() : "";
+              this.tabRegistry.syncMetadata(entry.tabId, { url, title });
+            } else {
+              this.tabRegistry.syncMetadata(entry.tabId, { url: params.url });
+            }
+          }
+
+          if (!session.closed) {
+            this._persistSession(session);
+          }
+          return this.tabRegistry.summarize(entry);
+        } catch (err) {
+          if (entry) {
+            this.tabRegistry.remove(entry.tabId);
+          }
+          if (page) {
+            await this._safeClosePage(page);
+          }
+          if (!session.closed) {
+            this._persistSession(session);
+          }
+          throw err;
+        } finally {
+          this._releaseTabSlot(session.sessionId);
+        }
       }
 
       case "switch-tab": {
@@ -522,38 +745,36 @@ export class BrowserManager {
       }
 
       case "close-tab": {
-        const entry = this.tabRegistry.require(params?.tabId);
-        this._validateOwnership(entry, callContext);
-        const session = this.sessions.get(entry.sessionId);
-        this.tabRegistry.remove(entry.tabId);
-        if (entry.page && typeof entry.page.close === "function") {
-          try {
-            await entry.page.close();
-          } catch {
-            // tab already closed or browser crashed
+        const existing = this.tabRegistry.require(params?.tabId);
+        return this.tabRegistry.enqueue(existing.tabId, callContext?.signal, async (entry) => {
+          this._validateOwnership(entry, callContext);
+          const session = this.sessions.get(entry.sessionId);
+          this.tabRegistry.remove(entry.tabId);
+          await this._safeClosePage(entry.page);
+          if (session && !session.closed) {
+            this._persistSession(session);
           }
-        }
-        if (session && !session.closed) {
-          this._persistSession(session);
-        }
-        return { tabId: entry.tabId, sessionId: entry.sessionId, closed: true };
+          return { tabId: entry.tabId, sessionId: entry.sessionId, closed: true };
+        });
       }
 
       case "handoff-tab": {
-        const entry = this.tabRegistry.require(params?.tabId);
-        this._validateOwnership(entry, callContext);
-        const target = params?.target && typeof params.target === "object" ? params.target : {};
-        const updated = this.tabRegistry.handoff(entry.tabId, {
-          taskId: target.taskId !== undefined ? target.taskId : entry.taskId,
-          ownerClientId: target.clientId ?? target.ownerClientId ?? null,
-          ownerSessionKey: target.sessionKey ?? target.grantFamilyId ?? target.clientId ?? null,
-          leaseGeneration: target.leaseGeneration !== undefined ? target.leaseGeneration : null,
+        const existing = this.tabRegistry.require(params?.tabId);
+        return this.tabRegistry.enqueue(existing.tabId, callContext?.signal, async (entry) => {
+          this._validateOwnership(entry, callContext);
+          const target = params?.target && typeof params.target === "object" ? params.target : {};
+          const updated = this.tabRegistry.handoff(entry.tabId, {
+            taskId: target.taskId !== undefined ? target.taskId : entry.taskId,
+            ownerClientId: target.clientId ?? target.ownerClientId ?? null,
+            ownerSessionKey: target.sessionKey ?? target.grantFamilyId ?? target.clientId ?? null,
+            leaseGeneration: target.leaseGeneration !== undefined ? target.leaseGeneration : null,
+          });
+          const session = this.sessions.get(entry.sessionId);
+          if (session && !session.closed) {
+            this._persistSession(session);
+          }
+          return updated;
         });
-        const session = this.sessions.get(entry.sessionId);
-        if (session && !session.closed) {
-          this._persistSession(session);
-        }
-        return updated;
       }
 
       default:
@@ -563,7 +784,8 @@ export class BrowserManager {
 
   /**
    * Execute fn against an explicit tab inside its per-tab serial FIFO queue.
-   * Re-validates draining state and latest ownership/lease inside the queue before invoking fn.
+   * Reserves maxInFlight atomically, re-validates draining/session/ownership/generation
+   * inside the queue and via tabContext.assertValid() / runStep() for long ops & batch steps.
    */
   async withTab(tabId, callContext = {}, fn) {
     this._assertEnabled();
@@ -582,66 +804,105 @@ export class BrowserManager {
       );
     }
 
-    if (this.inFlightCount() >= this.config.limits.maxInFlight) {
-      throw new BrowserError(
-        ERROR_CODES.RESOURCE_LIMIT,
-        `Global in-flight limit reached (maxInFlight=${this.config.limits.maxInFlight}).`,
-        { tabId, sessionId: existing.sessionId, generation: existing.generation, retryable: true },
-      );
-    }
-
-    const signal = callContext?.signal;
-    return this.tabRegistry.enqueue(tabId, signal, async (entry) => {
-      if (session.closed || session.state !== BROWSER_STATES.READY) {
-        throw new BrowserError(
-          ERROR_CODES.BROWSER_OFFLINE,
-          `Session "${entry.sessionId}" became unavailable.`,
-          { tabId: entry.tabId, sessionId: entry.sessionId, generation: entry.generation },
-        );
-      }
-      this._validateOwnership(entry, callContext);
-
-      const tabContext = {
-        page: entry.page,
-        tabId: entry.tabId,
-        sessionId: entry.sessionId,
-        taskId: entry.taskId,
-        get generation() {
-          return entry.generation;
-        },
-        getGeneration: () => entry.generation,
-        bumpGeneration: (reason = "action") => this.tabRegistry.bumpGeneration(entry.tabId, reason),
-        onGenerationBump: (listener) => this.tabRegistry.onGenerationBump(entry.tabId, listener),
-        syncMetadata: (meta) => this.tabRegistry.syncMetadata(entry.tabId, meta),
-        signal,
-        callContext,
-      };
-
-      try {
-        const result = await fn(tabContext);
-        if (entry.page && typeof entry.page.url === "function") {
-          const url = entry.page.url();
-          if (typeof url === "string" && url) {
-            this.tabRegistry.syncMetadata(entry.tabId, { url });
+    const signal = callContext?.signal ?? null;
+    return this.tabRegistry.enqueue(
+      tabId,
+      signal,
+      async (entry) => {
+        const assertValid = (reason = "operation") => {
+          if (entry.closed) {
+            throw new BrowserError(ERROR_CODES.TAB_NOT_FOUND, `Tab "${entry.tabId}" was closed before ${reason}.`, {
+              tabId: entry.tabId,
+              sessionId: entry.sessionId,
+              generation: entry.generation,
+            });
           }
+          if (session.closed || session.state !== BROWSER_STATES.READY) {
+            throw new BrowserError(
+              ERROR_CODES.BROWSER_OFFLINE,
+              `Session "${entry.sessionId}" became unavailable before ${reason}.`,
+              { tabId: entry.tabId, sessionId: entry.sessionId, generation: entry.generation },
+            );
+          }
+          this._validateOwnership(entry, callContext);
+        };
+
+        assertValid("enter");
+
+        const createGuard = (options = {}) =>
+          createOperationGuard({
+            timeoutMs: options.timeoutMs ?? this.config.limits.actionTimeoutMs,
+            signal: options.signal ?? signal,
+            assertValid,
+            tabId: entry.tabId,
+            sessionId: entry.sessionId,
+            getGeneration: () => entry.generation,
+            now: this.now,
+          });
+
+        const tabContext = {
+          page: entry.page,
+          tabId: entry.tabId,
+          sessionId: entry.sessionId,
+          taskId: entry.taskId,
+          shared: !entry.taskId,
+          bindingType: entry.taskId ? "task" : "shared",
+          get generation() {
+            return entry.generation;
+          },
+          getGeneration: () => entry.generation,
+          bumpGeneration: (reason = "action") => this.tabRegistry.bumpGeneration(entry.tabId, reason),
+          onGenerationBump: (listener) => this.tabRegistry.onGenerationBump(entry.tabId, listener),
+          syncMetadata: (meta) => {
+            if (!entry.closed) this.tabRegistry.syncMetadata(entry.tabId, meta);
+          },
+          // Unified long-operation / timeout / recheck contract for R2-03.
+          assertValid,
+          createOperationGuard: createGuard,
+          withTimeout: (promiseOrFn, options = {}) =>
+            withTimeout(promiseOrFn, {
+              timeoutMs: options.timeoutMs ?? this.config.limits.actionTimeoutMs,
+              signal: options.signal ?? signal,
+              tabId: entry.tabId,
+              sessionId: entry.sessionId,
+              generation: entry.generation,
+              ...options,
+            }),
+          runStep: (op, stepFn, options = {}) => createGuard(options).runStep(op, stepFn, options),
+          signal,
+          callContext,
+        };
+
+        try {
+          const result = await fn(tabContext);
+          if (!entry.closed && entry.page && typeof entry.page.url === "function") {
+            const url = entry.page.url();
+            if (typeof url === "string" && url) {
+              this.tabRegistry.syncMetadata(entry.tabId, { url });
+            }
+          }
+          if (!entry.closed && !session.closed) {
+            this._persistSession(session);
+          }
+          return result;
+        } catch (err) {
+          if (err instanceof BrowserError) throw err;
+          const msg = safeText(err?.message || String(err), 500);
+          if (/Target page, context or browser has been closed|Target closed/i.test(msg)) {
+            throw new BrowserError(
+              ERROR_CODES.BROWSER_OFFLINE,
+              `Tab "${entry.tabId}" or browser closed during operation: ${msg}`,
+              { tabId: entry.tabId, sessionId: entry.sessionId, generation: entry.generation, cause: err },
+            );
+          }
+          throw err;
         }
-        if (!session.closed) {
-          this._persistSession(session);
-        }
-        return result;
-      } catch (err) {
-        if (err instanceof BrowserError) throw err;
-        const msg = safeText(err?.message || String(err), 500);
-        if (/Target page, context or browser has been closed|Target closed/i.test(msg)) {
-          throw new BrowserError(
-            ERROR_CODES.BROWSER_OFFLINE,
-            `Tab "${entry.tabId}" or browser closed during operation: ${msg}`,
-            { tabId: entry.tabId, sessionId: entry.sessionId, generation: entry.generation, cause: err },
-          );
-        }
-        throw err;
-      }
-    });
+      },
+      {
+        maxInFlight: this.config.limits.maxInFlight,
+        reservedInFlight: this.launchingCount + this._totalReservedTabs(),
+      },
+    );
   }
 
   async close({ drain = false, timeoutMs = this.config.limits.drainTimeoutMs } = {}) {
@@ -657,12 +918,22 @@ export class BrowserManager {
       drained = this.inFlightCount() === 0;
     }
 
+    // Wait briefly for any late-finishing launch promises so they self-close before shutdown completes.
+    if (this.launchingByKey.size > 0) {
+      const pendingLaunches = Array.from(this.launchingByKey.values()).map((p) => p.catch(() => null));
+      await withTimeout(() => Promise.all(pendingLaunches), {
+        timeoutMs: this.config.limits.closeTimeoutMs,
+        message: "waiting for in-flight launches timed out during close",
+      }).catch(() => {});
+    }
+
     const errors = [];
     const closedSessions = [];
     for (const session of Array.from(this.sessions.values())) {
       this._persistSession(session, { status: drained ? "closed" : "interrupted" });
       this.tabRegistry.removeBySession(session.sessionId);
-      const res = await session.close();
+      this.reservedTabsBySession.delete(session.sessionId);
+      const res = await session.close({ timeoutMs: this.config.limits.closeTimeoutMs });
       if (!res.ok) errors.push(...res.errors);
       closedSessions.push(session.sessionId);
       if (session.profileDir && this.activeProfiles.get(session.profileDir) === session.sessionId) {
@@ -672,7 +943,9 @@ export class BrowserManager {
     }
 
     this.draining = false;
-    this.state = this.config.enabled ? (errors.length > 0 ? BROWSER_STATES.DEGRADED : BROWSER_STATES.IDLE) : BROWSER_STATES.DISABLED;
+    this.state = this.config.enabled
+      ? (errors.length > 0 ? BROWSER_STATES.DEGRADED : BROWSER_STATES.IDLE)
+      : BROWSER_STATES.DISABLED;
 
     return {
       ok: errors.length === 0 && drained,

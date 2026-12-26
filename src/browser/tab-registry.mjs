@@ -3,8 +3,9 @@
 import { BrowserError, ERROR_CODES, createOpaqueId, safeText, sanitizeUrl } from "./lifecycle.mjs";
 
 export class TabRegistry {
-  constructor({ now = () => Date.now() } = {}) {
+  constructor({ now = () => Date.now(), onRemove = null } = {}) {
     this.now = now;
+    this.onRemove = typeof onRemove === "function" ? onRemove : null;
     this.tabs = new Map();
     this.selectedTabBySession = new Map();
     this.inFlightTotal = 0;
@@ -63,6 +64,14 @@ export class TabRegistry {
     return entry;
   }
 
+  findByPage(page) {
+    if (!page) return null;
+    for (const entry of this.tabs.values()) {
+      if (!entry.closed && entry.page === page) return entry;
+    }
+    return null;
+  }
+
   require(tabId) {
     if (!tabId || typeof tabId !== "string") {
       throw new BrowserError(ERROR_CODES.INVALID_ARGUMENT, "Explicit tabId is required.");
@@ -111,6 +120,8 @@ export class TabRegistry {
       title: entry.title,
       generation: entry.generation,
       selected,
+      shared: !entry.taskId,
+      bindingType: entry.taskId ? "task" : "shared",
       taskId: entry.taskId,
       ownerClientId: entry.ownerClientId,
       leaseGeneration: entry.leaseGeneration,
@@ -174,8 +185,9 @@ export class TabRegistry {
 
   /**
    * Run fn strictly serially per tabId while allowing distinct tabIds to execute in parallel.
+   * When maxInFlight is supplied, checks and reserves the global slot synchronously before enqueueing.
    */
-  enqueue(tabId, signal, fn) {
+  enqueue(tabId, signal, fn, { maxInFlight, reservedInFlight = 0 } = {}) {
     const entry = this.require(tabId);
     if (signal?.aborted) {
       return Promise.reject(
@@ -185,6 +197,16 @@ export class TabRegistry {
           generation: entry.generation,
           retryable: false,
         }),
+      );
+    }
+
+    if (Number.isFinite(maxInFlight) && maxInFlight > 0 && this.inFlightTotal + reservedInFlight >= maxInFlight) {
+      return Promise.reject(
+        new BrowserError(
+          ERROR_CODES.RESOURCE_LIMIT,
+          `Global in-flight limit reached (maxInFlight=${maxInFlight}).`,
+          { tabId, sessionId: entry.sessionId, generation: entry.generation, retryable: true },
+        ),
       );
     }
 
@@ -236,6 +258,13 @@ export class TabRegistry {
       entry.diagnosticsDispose = null;
     }
     this.tabs.delete(tabId);
+    if (this.onRemove) {
+      try {
+        this.onRemove(entry);
+      } catch {
+        // cleanup hooks must not break tab removal
+      }
+    }
     if (this.selectedTabBySession.get(entry.sessionId) === tabId) {
       const next = this.list({ sessionId: entry.sessionId })[0];
       if (next) {

@@ -110,9 +110,11 @@ function browserConfigFrom(config = {}) {
     maxSessions: config.browser_max_sessions ?? nested.maxSessions,
     maxTabsPerSession: config.browser_max_tabs_per_session ?? nested.maxTabsPerSession,
     maxInFlight: config.browser_max_in_flight ?? nested.maxInFlight,
+    maxTraces: config.browser_max_traces ?? nested.maxTraces,
     actionTimeoutMs: config.browser_action_timeout_ms ?? nested.actionTimeoutMs,
     navTimeoutMs: config.browser_nav_timeout_ms ?? nested.navTimeoutMs,
     drainTimeoutMs: config.browser_drain_timeout_ms ?? nested.drainTimeoutMs,
+    closeTimeoutMs: config.browser_close_timeout_ms ?? nested.closeTimeoutMs,
   };
 }
 
@@ -301,8 +303,9 @@ export function createBrowserRuntime({
         finalPath = uniquePath(path.join(dir, filename));
         requestedPath = finalPath;
       }
-      // Re-verify task-tab ownership before staging anything.
-      if (tabContext?.taskId) taskBinding(tabContext.taskId, callContext);
+      // Re-verify task-tab ownership & live tab validity before staging anything.
+      if (typeof tabContext?.assertValid === "function") tabContext.assertValid("artifact:prepare");
+      else if (tabContext?.taskId) taskBinding(tabContext.taskId, callContext);
       const auth = { mode: "oauth", clientId: callContext.rawClientId, family: callContext.family ?? null };
       const binding = deps.writeGuard
         ? deps.writeGuard.authorizeUpload(finalPath, { auth, requestedPath })
@@ -395,6 +398,8 @@ export function createBrowserRuntime({
         ? { convertScreenshotForGemini: convertPngToGeminiJpeg }
         : {}),
       maxDownloadBytes,
+      maxConcurrentTraces: browserManager.config?.limits?.maxTraces,
+      closeTimeoutMs: browserManager.config?.limits?.closeTimeoutMs,
       resolveUploadPath: async (entry) => {
         if (!deps.workspace) throw new BrowserToolError("UNSUPPORTED", "Upload requires a workspace binding.");
         const resolved = deps.workspace.resolve(entry, { mustExist: true, allowRoot: false });

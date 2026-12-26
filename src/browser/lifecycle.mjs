@@ -32,9 +32,11 @@ export const DEFAULT_BROWSER_LIMITS = Object.freeze({
   maxSessions: 3,
   maxTabsPerSession: 8,
   maxInFlight: 6,
+  maxTraces: 3,
   actionTimeoutMs: 30_000,
   navTimeoutMs: 45_000,
   drainTimeoutMs: 15_000,
+  closeTimeoutMs: 5_000,
 });
 
 const PROFILE_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -149,6 +151,7 @@ export function resolveBrowserConfig(config = {}) {
         DEFAULT_BROWSER_LIMITS.maxTabsPerSession,
       ),
       maxInFlight: positiveInt(nested.maxInFlight ?? config?.browser_max_in_flight, DEFAULT_BROWSER_LIMITS.maxInFlight),
+      maxTraces: positiveInt(nested.maxTraces ?? config?.browser_max_traces, DEFAULT_BROWSER_LIMITS.maxTraces),
       actionTimeoutMs: positiveInt(
         nested.actionTimeoutMs ?? config?.browser_action_timeout_ms,
         DEFAULT_BROWSER_LIMITS.actionTimeoutMs,
@@ -160,6 +163,10 @@ export function resolveBrowserConfig(config = {}) {
       drainTimeoutMs: positiveInt(
         nested.drainTimeoutMs ?? config?.browser_drain_timeout_ms,
         DEFAULT_BROWSER_LIMITS.drainTimeoutMs,
+      ),
+      closeTimeoutMs: positiveInt(
+        nested.closeTimeoutMs ?? config?.browser_close_timeout_ms,
+        DEFAULT_BROWSER_LIMITS.closeTimeoutMs,
       ),
     },
   };
@@ -347,6 +354,197 @@ export function assertBrowserAvailable({ channel, capabilities }) {
 
 export function isAbortError(err) {
   return err?.name === "AbortError" || err?.code === "ABORT_ERR";
+}
+
+/**
+ * Race a promise (or factory) against a bounded timeout and optional AbortSignal.
+ * Always cleans up timer and abort listeners so long-running processes do not leak.
+ * Designed as the shared timeout primitive for R2-02/R2-03.
+ */
+export async function withTimeout(
+  promiseOrFn,
+  {
+    timeoutMs,
+    signal = null,
+    code = ERROR_CODES.TIMEOUT,
+    message = "Browser operation timed out.",
+    tabId,
+    sessionId,
+    generation,
+    retryable = false,
+    outcomeUnknown = false,
+    onTimeout = null,
+  } = {},
+) {
+  if (signal?.aborted) {
+    const err = new BrowserError(code, message || "Browser operation was aborted.", {
+      tabId,
+      sessionId,
+      generation,
+      retryable,
+    });
+    if (outcomeUnknown) err.outcomeUnknown = true;
+    throw err;
+  }
+
+  const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+  let timer = null;
+  let onAbort = null;
+
+  const taskPromise = Promise.resolve().then(() =>
+    typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn,
+  );
+  // Prevent unhandled rejection if timeout/abort wins before task settles.
+  taskPromise.catch(() => {});
+
+  if (!hasTimeout && !signal) {
+    return taskPromise;
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
+    };
+    const fail = (errMessage, isTimeout = false) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (isTimeout && typeof onTimeout === "function") {
+        try { onTimeout(); } catch { /* ignore */ }
+      }
+      const err = new BrowserError(code, errMessage, {
+        tabId,
+        sessionId,
+        generation,
+        retryable,
+      });
+      if (outcomeUnknown) err.outcomeUnknown = true;
+      reject(err);
+    };
+
+    if (hasTimeout) {
+      timer = setTimeout(() => fail(message, true), timeoutMs);
+      timer.unref?.();
+    }
+    if (signal) {
+      onAbort = () => fail(`Operation aborted: ${message}`, false);
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    taskPromise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
+ * Shared long-operation guard for R2-03 (actions / batch / artifacts).
+ * Tracks a single deadline, propagates abort signals, and runs assertValid()
+ * before and after each step to prevent stale-generation trailing writes.
+ */
+export function createOperationGuard({
+  timeoutMs = DEFAULT_BROWSER_LIMITS.actionTimeoutMs,
+  signal = null,
+  assertValid = null,
+  tabId,
+  sessionId,
+  getGeneration = null,
+  now = () => Date.now(),
+} = {}) {
+  const startedAt = now();
+  const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+  const deadline = hasTimeout ? startedAt + timeoutMs : Infinity;
+
+  const currentGeneration = () => {
+    try {
+      return typeof getGeneration === "function" ? getGeneration() : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  function remainingMs() {
+    if (!hasTimeout) return Infinity;
+    return Math.max(0, deadline - now());
+  }
+
+  function assertActive(reason = "step") {
+    if (signal?.aborted) {
+      throw new BrowserError(ERROR_CODES.TIMEOUT, `Operation aborted before ${reason}.`, {
+        tabId,
+        sessionId,
+        generation: currentGeneration(),
+        retryable: false,
+      });
+    }
+    if (hasTimeout && now() >= deadline) {
+      throw new BrowserError(ERROR_CODES.TIMEOUT, `Operation budget exceeded (${timeoutMs}ms) before ${reason}.`, {
+        tabId,
+        sessionId,
+        generation: currentGeneration(),
+        retryable: false,
+      });
+    }
+    if (typeof assertValid === "function") {
+      assertValid(reason);
+    }
+  }
+
+  async function runStep(op, fn, options = {}) {
+    assertActive(op);
+    const stepBudget = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.min(options.timeoutMs, remainingMs())
+      : remainingMs();
+    const res = await withTimeout(fn, {
+      timeoutMs: Number.isFinite(stepBudget) ? stepBudget : undefined,
+      signal: options.signal ?? signal,
+      code: options.code ?? ERROR_CODES.TIMEOUT,
+      message: options.message ?? `Browser step "${op}" timed out after ${Math.round(stepBudget)}ms.`,
+      tabId,
+      sessionId,
+      generation: currentGeneration(),
+      retryable: Boolean(options.retryable),
+      outcomeUnknown: Boolean(options.outcomeUnknown),
+      onTimeout: options.onTimeout,
+    });
+    if (options.recheckAfter !== false) {
+      assertActive(`${op}:after`);
+    }
+    return res;
+  }
+
+  return {
+    startedAt,
+    deadline,
+    signal,
+    remainingMs,
+    assertActive,
+    runStep,
+  };
+}
+
+export async function runBoundedOperation(fn, options = {}) {
+  const guard = createOperationGuard(options);
+  return guard.runStep(options.op ?? "operation", () => fn(guard), options);
 }
 
 export function createRecoveryMetadataStore({ sessionsDir, fs = nodeFs, now = () => Date.now() }) {

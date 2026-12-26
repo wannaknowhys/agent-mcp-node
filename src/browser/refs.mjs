@@ -37,17 +37,26 @@ export function invalidArgument(message, details) {
 }
 
 const MAX_REFS_PER_TAB = 2000;
+const MAX_REF_TOMBSTONES = 512;
 
 export class RefRegistry {
   constructor() {
     // tabId -> { generation, localGeneration, counter, refs: Map<ref, record> }
     this.tabs = new Map();
+    // Bounded tombstone map preserves counter & generation semantics across tab disposal.
+    this.tombstones = new Map();
   }
 
   #tab(tabId) {
     let tab = this.tabs.get(tabId);
     if (!tab) {
-      tab = { generation: null, localGeneration: 0, counter: 0, refs: new Map() };
+      const tomb = this.tombstones.get(tabId);
+      tab = {
+        generation: tomb ? tomb.generation : null,
+        localGeneration: tomb ? tomb.localGeneration : 0,
+        counter: tomb ? tomb.counter : 0,
+        refs: new Map(),
+      };
       this.tabs.set(tabId, tab);
     }
     return tab;
@@ -182,7 +191,34 @@ export class RefRegistry {
 
   clear(tabContext) {
     const tab = this.#tab(tabContext?.tabId ?? "default");
+    // Preserve generation, localGeneration, and counter so old ref IDs are never reissued or accepted.
     tab.refs.clear();
+  }
+
+  /**
+   * Release memory for a closed tab while keeping a bounded tombstone of its
+   * last generation and ref counter so stale refs from that tab can never be misrecognized.
+   */
+  dispose(tabContextOrId) {
+    const tabId = typeof tabContextOrId === "string"
+      ? tabContextOrId
+      : (tabContextOrId?.tabId ?? "default");
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+    tab.refs.clear();
+    this.tabs.delete(tabId);
+    const nextLocal = Math.max(tab.localGeneration, (tab.generation ?? 0)) + 1;
+    this.tombstones.delete(tabId);
+    this.tombstones.set(tabId, {
+      generation: tab.generation,
+      localGeneration: nextLocal,
+      counter: tab.counter,
+    });
+    while (this.tombstones.size > MAX_REF_TOMBSTONES) {
+      const oldestKey = this.tombstones.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.tombstones.delete(oldestKey);
+    }
   }
 
   size(tabContext) {
@@ -193,12 +229,12 @@ export class RefRegistry {
 // Process-wide default registry, keyed by tabId. tabContext may inject its
 // own registry (refRegistry / registry) for isolation in tests or if the
 // manager prefers to own the lifetime.
-const defaultRegistry = new RefRegistry();
+export const defaultRefRegistry = new RefRegistry();
 
 export function registryFor(tabContext) {
   const injected = tabContext?.refRegistry ?? tabContext?.registry;
   if (injected && typeof injected.register === "function" && typeof injected.lookup === "function") {
     return injected;
   }
-  return defaultRegistry;
+  return defaultRefRegistry;
 }

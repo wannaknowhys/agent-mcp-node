@@ -1,6 +1,6 @@
 // Owned Playwright browser/context session wrapper. Never touches external user browsers.
 
-import { BROWSER_STATES, createOpaqueId } from "./lifecycle.mjs";
+import { BROWSER_STATES, DEFAULT_BROWSER_LIMITS, createOpaqueId, withTimeout } from "./lifecycle.mjs";
 
 export class BrowserSession {
   constructor({
@@ -44,21 +44,38 @@ export class BrowserSession {
     this.updatedAt = this.lastCrashAt;
   }
 
+  getPages() {
+    if (this.ownedContext && typeof this.ownedContext.pages === "function") {
+      try {
+        const pages = this.ownedContext.pages();
+        return Array.isArray(pages) ? pages : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+
   async openPage() {
     const page = await this.ownedContext.newPage();
     this.updatedAt = new Date(this.now()).toISOString();
     return page;
   }
 
-  async close() {
-    if (this.closed) return { ok: true, alreadyClosed: true };
+  async close({ timeoutMs = DEFAULT_BROWSER_LIMITS.closeTimeoutMs } = {}) {
+    if (this.closed) return { ok: true, alreadyClosed: true, errors: [] };
     this.closed = true;
     this.state = BROWSER_STATES.CLOSING;
     const errors = [];
+    const boundMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_BROWSER_LIMITS.closeTimeoutMs;
 
     if (this.ownedContext && typeof this.ownedContext.close === "function") {
       try {
-        await this.ownedContext.close();
+        await withTimeout(() => this.ownedContext.close(), {
+          timeoutMs: boundMs,
+          message: `context.close timed out after ${boundMs}ms`,
+          sessionId: this.sessionId,
+        });
       } catch (err) {
         errors.push(`context.close: ${err?.message || String(err)}`);
       }
@@ -66,7 +83,11 @@ export class BrowserSession {
 
     if (this.ownedBrowser && typeof this.ownedBrowser.close === "function") {
       try {
-        await this.ownedBrowser.close();
+        await withTimeout(() => this.ownedBrowser.close(), {
+          timeoutMs: boundMs,
+          message: `browser.close timed out after ${boundMs}ms`,
+          sessionId: this.sessionId,
+        });
       } catch (err) {
         errors.push(`browser.close: ${err?.message || String(err)}`);
       }
