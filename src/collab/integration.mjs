@@ -1,0 +1,578 @@
+import { actor, PROJECT } from "./board.mjs";
+import { codexBinary } from "./catalog.mjs";
+import { CheckpointStore, createCheckpointHooks, inspectWorktree } from "./checkpoint.mjs";
+import { Fallback } from "./fallback.mjs";
+import { ExecutionFailure } from "./fallback-errors.mjs";
+import { leaseState, requireActive, requireActor } from "./lease.mjs";
+import { routeOptions } from "./spec.mjs";
+import { quotaStatus } from "./usage.mjs";
+
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+export class ProcessTracker {
+  constructor() {
+    this.active = new Map();
+  }
+
+  track(taskId, generation, child) {
+    if (!taskId || !child) return;
+    this.active.set(taskId, {
+      pid: Number.isSafeInteger(child.pid) ? child.pid : null,
+      generation: generation ?? null,
+      exited: false,
+      startedAt: Date.now()
+    });
+  }
+
+  markExited(taskId, pid = null) {
+    const entry = this.active.get(taskId);
+    if (!entry) return;
+    if (pid !== null && entry.pid !== null && entry.pid !== pid) return;
+    entry.exited = true;
+    this.active.delete(taskId);
+  }
+
+  isAlive(taskId) {
+    const entry = this.active.get(taskId);
+    if (!entry || entry.exited) return false;
+    if (entry.pid === null) return true;
+    if (!isPidAlive(entry.pid)) {
+      this.active.delete(taskId);
+      return false;
+    }
+    return true;
+  }
+}
+
+export function createServerStopVerifier(board, tracker) {
+  return async function verifyStopped(task) {
+    if (!task || typeof task.id !== "string") {
+      return { executorStopped: false, processTreeStopped: false };
+    }
+    if (board.jobs.has(task.id) || task.state === "running") {
+      return { executorStopped: false, processTreeStopped: false };
+    }
+    if (tracker.isAlive(task.id)) {
+      return { executorStopped: false, processTreeStopped: false };
+    }
+    return { executorStopped: true, processTreeStopped: true };
+  };
+}
+
+function defaultCliStatus() {
+  try {
+    codexBinary();
+    return "available";
+  } catch {
+    return "unavailable";
+  }
+}
+
+export function normalizeAuth(authOrClientId) {
+  if (typeof authOrClientId === "string") {
+    return { mode: "oauth", clientId: authOrClientId };
+  }
+  if (authOrClientId && typeof authOrClientId === "object") {
+    return {
+      mode: authOrClientId.mode ?? "oauth",
+      clientId: authOrClientId.clientId
+    };
+  }
+  return { mode: null, clientId: null };
+}
+
+export function actorFromAuth(authOrClientId) {
+  const auth = normalizeAuth(authOrClientId);
+  if (auth.mode !== "oauth") throw Error("OAuth client required");
+  return actor(auth.clientId);
+}
+
+function deriveDifficulty(effort, explicitDifficulty) {
+  if (explicitDifficulty === "standard" || explicitDifficulty === "high") return explicitDifficulty;
+  return ["high", "xhigh", "max"].includes(effort) ? "high" : "standard";
+}
+
+function summarizeTask(task, now) {
+  return {
+    id: task.id,
+    rev: task.rev,
+    title: task.title,
+    state: task.state,
+    owner: task.owner ?? null,
+    leaseState: leaseState(task, now),
+    lease: task.lease ?? null,
+    route: task.route ?? null,
+    model: task.model ?? null,
+    effort: task.effort ?? null,
+    directory: task.directory ?? null,
+    branch: task.branch ?? null,
+    updated: task.updated ?? null
+  };
+}
+
+export class CollabIntegration {
+  constructor(board, options = {}) {
+    this.board = board;
+    this.tracker = options.tracker ?? new ProcessTracker();
+    this.checkpoints = new CheckpointStore({ db: board.db });
+    this.checkpointHooks = createCheckpointHooks(this.checkpoints);
+    this.fallback = new Fallback(board.db, {
+      now: board.clock,
+      ...(options.fallback ?? {})
+    });
+    this.getUsage = options.getUsage ?? (() => null);
+    this.getCliStatus = options.getCliStatus ?? defaultCliStatus;
+    this.getAccountKey = options.getAccountKey ?? (() => "local-codex");
+
+    // Wire lifecycle hooks onto the Board instance
+    board.checkpointHooks = this.checkpointHooks;
+    board.processTracker = this.tracker;
+    if (!board._hasCustomStopVerifier) {
+      board.verifyStopped = options.verifyStopped ?? createServerStopVerifier(board, this.tracker);
+    }
+    // Capture restart-interrupted tasks that were transitioned during Board construction
+    if (Array.isArray(board._startupInterrupted) && board._startupInterrupted.length > 0) {
+      for (const interruptedTask of board._startupInterrupted) {
+        this.checkpointHooks.onInterrupt({
+          task: interruptedTask,
+          reason: "server_restart"
+        });
+      }
+      board._startupInterrupted = [];
+    }
+  }
+
+  async _runtimeContext() {
+    const cli = await this.getCliStatus();
+    const accountKey = cli === "available" ? await this.getAccountKey() : undefined;
+    let models = [];
+    if (cli === "available") {
+      try {
+        const listed = await this.board.models();
+        models = Array.isArray(listed)
+          ? listed.map(m => ({ ...m, available: m.available ?? true }))
+          : [];
+      } catch {
+        models = [];
+      }
+    }
+    const usage = accountKey ? await this.getUsage(accountKey) : null;
+    return { accountKey, cli, models, usage };
+  }
+
+  _readFallbackEntry(taskId) {
+    try {
+      const row = this.board.db.prepare("SELECT owner, state, due, body FROM fallback_queue WHERE task=?").get(taskId);
+      if (!row) return null;
+      const body = JSON.parse(row.body);
+      return {
+        owner: row.owner,
+        state: row.state,
+        retryAt: row.due ?? null,
+        kind: body.kind ?? null,
+        reason: body.reason ?? null,
+        attempt: body.attempt ?? 0,
+        model: body.model ?? null,
+        effort: body.effort ?? null
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  checkpoint(authOrClientId, args) {
+    const who = actorFromAuth(authOrClientId);
+    const task = this.board.get(args.id);
+    if (args.rev !== undefined && task.rev !== args.rev) {
+      throw Error("Stale revision. Read the task again.");
+    }
+    if (task.owner !== who) {
+      throw Error("Only the current assignee can save a checkpoint");
+    }
+    requireActive(task, this.board.clock());
+    const sourceMap = { web_ai: "mcp", codex_cli: "codex", manual: "mcp", mcp: "mcp", codex: "codex" };
+    const source = sourceMap[args.source] ?? "mcp";
+    const progress = {};
+    if (args.summary !== undefined) progress.summary = args.summary;
+    if (args.phase !== undefined) progress.phase = args.phase;
+    if (args.percent !== undefined) progress.percent = args.percent;
+    const noteParts = [args.note, args.notes, args.nextStep ? `Next: ${args.nextStep}` : null].filter(Boolean);
+    const saveInput = {
+      who,
+      task,
+      taskId: task.id,
+      source,
+      trigger: args.trigger ?? "manual",
+      ...(task.directory ? { directory: task.directory } : {}),
+      ...(Object.keys(progress).length > 0 ? { progress } : {}),
+      ...(args.completed !== undefined ? { completed: args.completed } : {}),
+      ...(args.remaining !== undefined ? { remaining: args.remaining } : {}),
+      ...(args.modifiedFiles !== undefined ? { modifiedFiles: args.modifiedFiles } : {}),
+      ...(args.testResults !== undefined ? {
+        testResults: typeof args.testResults === "string"
+          ? { summary: args.testResults }
+          : args.testResults
+      } : {}),
+      ...(noteParts.length > 0 ? { note: noteParts.join("\n").slice(0, 2000) } : {})
+    };
+    const saved = this.checkpoints.save(saveInput);
+    return {
+      ...saved,
+      taskRev: task.rev,
+      leaseState: leaseState(task, this.board.clock())
+    };
+  }
+
+  resume(authOrClientId, args) {
+    const who = actorFromAuth(authOrClientId);
+    const task = this.board.get(args.id);
+    const recovery = this.checkpoints.recover({
+      who,
+      task,
+      taskId: task.id,
+      ...(task.directory ? { directory: task.directory } : {}),
+      requireOwner: args.requireOwner === true
+    });
+    const history = args.includeHistory === true
+      ? this.checkpoints.list({ who, task, taskId: task.id, limit: 20 }).checkpoints
+      : undefined;
+    const fb = this._readFallbackEntry(task.id);
+    return {
+      ...recovery,
+      ...(history !== undefined ? { history } : {}),
+      task: summarizeTask(task, this.board.clock()),
+      fallback: fb && fb.owner === who ? fb : null
+    };
+  }
+
+  heartbeat(authOrClientId, args) {
+    const who = actorFromAuth(authOrClientId);
+    const updated = this.board.heartbeat(who, { id: args.id, rev: args.rev });
+    return {
+      id: updated.id,
+      rev: updated.rev,
+      owner: updated.owner,
+      state: updated.state,
+      lease: updated.lease,
+      leaseState: leaseState(updated, this.board.clock()),
+      updated: updated.updated
+    };
+  }
+
+  _inspectAnomalies(task, who, now) {
+    const lState = leaseState(task, now);
+    const liveJob = this.board.jobs.has(task.id);
+    const processAlive = this.tracker.isAlive(task.id);
+    const fb = this._readFallbackEntry(task.id);
+    const anomalies = [];
+
+    if (lState === "expired") anomalies.push("lease_expired");
+    if (task.state === "interrupted") anomalies.push("interrupted");
+    if (task.state === "failed") anomalies.push("failed");
+    if (task.state === "stopped") anomalies.push("stopped");
+    if (task.state === "running" && !liveJob) anomalies.push("running_without_local_job");
+    if (fb?.state === "blocked") anomalies.push("fallback_blocked");
+    if (fb?.state === "waiting") anomalies.push("fallback_waiting");
+
+    let worktree = null;
+    let isDirty = false;
+    if (task.directory) {
+      worktree = inspectWorktree(task.directory);
+      isDirty = worktree.status === "collected" && Array.isArray(worktree.all) && worktree.all.length > 0;
+      if (worktree.status === "missing") anomalies.push("missing_worktree");
+      else if (isDirty) anomalies.push("worktree_dirty");
+    }
+
+    const latest = this.checkpoints.latestValid(task.id);
+    const latestCheckpoint = latest?.checkpoint ?? null;
+    let recommendedAction = "none";
+    if (lState === "expired" && !liveJob && !processAlive && task.state !== "running" && task.directory && task.project === PROJECT) {
+      recommendedAction = task.owner === who ? "resume_or_takeover" : "takeover";
+    } else if (fb?.state === "blocked" && task.owner === who) {
+      recommendedAction = "reconcile_fallback";
+    } else if (task.state === "interrupted" || task.state === "failed" || task.state === "stopped") {
+      recommendedAction = "resume";
+    } else if (fb?.state === "waiting") {
+      recommendedAction = "wait_for_retry";
+    } else if (isDirty) {
+      recommendedAction = "inspect_worktree";
+    }
+
+    return {
+      task: summarizeTask(task, now),
+      anomalies,
+      liveJob,
+      processAlive,
+      worktree,
+      latestCheckpoint: latestCheckpoint ? {
+        seq: latestCheckpoint.seq,
+        source: latestCheckpoint.source,
+        trigger: latestCheckpoint.trigger,
+        createdAt: latestCheckpoint.createdAt,
+        summary: latestCheckpoint.payload?.progress?.summary ?? null,
+        missingFields: latestCheckpoint.payload?.missingFields ?? []
+      } : null,
+      fallback: fb ? {
+        state: fb.state,
+        kind: fb.kind,
+        reason: fb.reason,
+        retryAt: fb.retryAt,
+        isOwner: fb.owner === who
+      } : null,
+      recommendedAction
+    };
+  }
+
+  recover(authOrClientId, args = {}) {
+    const who = actorFromAuth(authOrClientId);
+    const now = this.board.clock();
+    if (args?.id) {
+      const task = this.board.get(args.id);
+      return {
+        you: who,
+        checkedAt: new Date(now).toISOString(),
+        ...this._inspectAnomalies(task, who, now)
+      };
+    }
+    const rows = this.board.db.prepare("SELECT body FROM tasks ORDER BY json_extract(body,'$.updated') DESC LIMIT 50").all();
+    const items = [];
+    for (const { body } of rows) {
+      const task = JSON.parse(body);
+      if (!args?.includeAll && (task.state === "done" || task.state === "cancelled" || task.state === "open")) {
+        continue;
+      }
+      const report = this._inspectAnomalies(task, who, now);
+      if (args?.includeAll || report.anomalies.length > 0) {
+        items.push(report);
+      }
+    }
+    return {
+      you: who,
+      checkedAt: new Date(now).toISOString(),
+      anomalies: items
+    };
+  }
+
+  async takeover(authOrClientId, args) {
+    const who = actorFromAuth(authOrClientId);
+    const next = await this.board.takeover(who, { id: args.id, rev: args.rev });
+    // Clear any stale fallback queue entry from the prior assignee after stop is verified
+    try {
+      this.board.db.prepare("DELETE FROM fallback_queue WHERE task=? AND owner!=?").run(next.id, who);
+    } catch { /* fallback_queue may not have an entry */ }
+    const recovery = this.checkpoints.recover({
+      who,
+      task: next,
+      taskId: next.id,
+      ...(next.directory ? { directory: next.directory } : {}),
+      requireOwner: false
+    });
+    return {
+      ...next,
+      leaseState: leaseState(next, this.board.clock()),
+      recovery
+    };
+  }
+
+  async queue(authOrClientId, args = {}) {
+    const auth = normalizeAuth(authOrClientId);
+    const who = actorFromAuth(auth);
+    const action = args.action ?? (args.id ? "status" : "list");
+
+    if (action === "list") {
+      const limit = args.limit ?? 25;
+      const ready = this.fallback.ready(auth, limit);
+      const rows = this.board.db.prepare(
+        "SELECT task, state, due, body FROM fallback_queue WHERE owner=? ORDER BY COALESCE(due, 9223372036854775807), task LIMIT ?"
+      ).all(who, limit);
+      const entries = rows.map(row => {
+        const body = JSON.parse(row.body);
+        return {
+          id: row.task,
+          state: row.state,
+          retryAt: row.due ?? null,
+          kind: body.kind ?? null,
+          reason: body.reason ?? null,
+          attempt: body.attempt ?? 0,
+          model: body.model ?? null,
+          effort: body.effort ?? null
+        };
+      });
+      const activeCount = this.board.db.prepare(
+        "SELECT count(*) AS count FROM fallback_queue WHERE state IN ('running', 'blocked')"
+      ).get().count;
+      return {
+        you: who,
+        ready,
+        entries,
+        activeCount,
+        capacity: 3
+      };
+    }
+
+    if (!args.id || !Number.isSafeInteger(args.rev) || args.rev < 1) {
+      throw Error("Task id and current rev are required for queue action: " + action);
+    }
+
+    if (action === "status") {
+      return this.fallback.status(auth, { id: args.id, rev: args.rev });
+    }
+    if (action === "cancel") {
+      return this.fallback.cancel(auth, { id: args.id, rev: args.rev });
+    }
+    if (action === "reconcile") {
+      if (this.board.jobs.has(args.id) || this.tracker.isAlive(args.id)) {
+        throw Error("Cannot reconcile while local execution is still running");
+      }
+      return this.fallback.reconcile(auth, {
+        id: args.id,
+        rev: args.rev,
+        executionStopped: args.executionStopped === true,
+        worktreeReviewed: args.worktreeReviewed === true
+      });
+    }
+    if (action === "poll") {
+      const context = await this._runtimeContext();
+      const decision = this.fallback.poll(auth, { id: args.id, rev: args.rev }, context);
+      if (decision.dispatch && args.prompt?.trim()) {
+        try {
+          const routed = await this.board.route(who, {
+            id: args.id,
+            rev: args.rev,
+            complexity: "complex",
+            model: decision.dispatch.model,
+            effort: decision.dispatch.effort,
+            reason: args.reason ?? "Fallback retry dispatch",
+            prompt: args.prompt,
+            _fallback: { auth, lease: decision.dispatch.lease, fallback: this.fallback }
+          });
+          return { ...routed, dispatched: true, fallback: decision };
+        } catch (err) {
+          try {
+            const cur = this.board.get(args.id);
+            this.fallback.finish(auth, {
+              id: args.id,
+              rev: cur.rev,
+              lease: decision.dispatch.lease,
+              outcome: "failure",
+              error: new ExecutionFailure("execution_failed", { notStarted: true })
+            });
+          } catch { /* ignore cleanup error */ }
+          throw err;
+        }
+      }
+      return { dispatched: Boolean(decision.dispatch), fallback: decision };
+    }
+
+    throw Error("Invalid queue action");
+  }
+
+  async usage(authOrClientId) {
+    actorFromAuth(authOrClientId);
+    const now = this.board.clock();
+    const cli = await this.getCliStatus();
+    const accountKey = cli === "available" ? await this.getAccountKey() : null;
+    const rawObservation = accountKey ? await this.getUsage(accountKey) : null;
+    const quota = quotaStatus(rawObservation, accountKey, now);
+    const counts = this.board.db.prepare(`SELECT
+      SUM(CASE WHEN state='waiting' THEN 1 ELSE 0 END) AS waiting,
+      SUM(CASE WHEN state='blocked' THEN 1 ELSE 0 END) AS blocked,
+      SUM(CASE WHEN state='running' THEN 1 ELSE 0 END) AS running
+      FROM fallback_queue`).get();
+    return {
+      status: quota.status,
+      quota,
+      cli,
+      activeJobs: this.board.jobs.size,
+      maxConcurrentJobs: 3,
+      queueSummary: {
+        waiting: counts?.waiting ?? 0,
+        blocked: counts?.blocked ?? 0,
+        running: counts?.running ?? 0
+      },
+      checkedAt: new Date(now).toISOString()
+    };
+  }
+
+  async route(authOrClientId, args) {
+    const auth = normalizeAuth(authOrClientId);
+    const who = actorFromAuth(auth);
+    const task = this.board.get(args.id);
+    if (task.owner !== who || task.rev !== args.rev || !["claimed", "review", "failed", "interrupted", "stopped"].includes(task.state)) {
+      throw Error("Claim the task first or refresh its revision");
+    }
+    requireActor(who);
+    requireActive(task, this.board.clock());
+
+    const { direct, model, effort } = routeOptions(task.spec, args);
+    if (direct) {
+      return this.board.route(who, args);
+    }
+
+    // Complex Codex route goes through restricted Fallback to prevent duplicate execution
+    // and handle quota exhaustion / unavailable CLI / unavailable model safely.
+    const context = await this._runtimeContext();
+    const difficulty = deriveDifficulty(effort, args.difficulty);
+    const decision = this.fallback.start(auth, {
+      id: args.id,
+      rev: args.rev,
+      complexity: "complex",
+      difficulty,
+      model,
+      effort
+    }, context);
+
+    if (!decision.dispatch) {
+      return {
+        id: task.id,
+        rev: task.rev,
+        state: task.state,
+        dispatched: false,
+        fallback: decision
+      };
+    }
+
+    try {
+      const routed = await this.board.route(who, {
+        ...args,
+        model: decision.dispatch.model,
+        effort: decision.dispatch.effort,
+        _fallback: { auth, lease: decision.dispatch.lease, fallback: this.fallback }
+      });
+      return {
+        ...routed,
+        dispatched: true,
+        fallback: decision
+      };
+    } catch (err) {
+      try {
+        const cur = this.board.get(args.id);
+        this.fallback.finish(auth, {
+          id: args.id,
+          rev: cur.rev,
+          lease: decision.dispatch.lease,
+          outcome: "failure",
+          error: new ExecutionFailure("execution_failed", { notStarted: true })
+        });
+      } catch { /* ignore cleanup error */ }
+      throw err;
+    }
+  }
+}
+
+export function attachIntegration(board, options = {}) {
+  if (board.integration && Object.keys(options).length === 0) {
+    return board.integration;
+  }
+  const integration = new CollabIntegration(board, options);
+  board.integration = integration;
+  return integration;
+}

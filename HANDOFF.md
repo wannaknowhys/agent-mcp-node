@@ -1,5 +1,27 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25 | 七个协作工具与生命周期集成（任务 37674de7）
+
+- **前置依赖核对与基线合并证据**：
+  - 三个前置任务均已 `done` 并经用户授权 review 后合并至 `feature/google-owner-oauth` 基线 `f7b10e2`：Lease（`f18ff457`，提交 `1dfc7dc`，合并 `5dfa579`）、Checkpoint（`fbf61100`，提交 `4462660`，合并 `269db93`）、Fallback（`1b356420`，提交 `7fbe6fe`，合并 `f7b10e2`）。合并后主仓库运行 `npm test` 共 83 项全部通过（83 通过、0 失败、0 跳过）。
+  - 本任务在基于 `f7b10e2` 的独立 worktree `collab/37674de7-b9b9-4286-80ed-1c657edeea77` 仅通过直接 MCP 完成（按用户要求未调用本地 Codex CLI）；仅修改 `fileScope` 内文件（`src/collab/integration.mjs`、`src/collab/board.mjs`、`src/collab/runner.mjs`、`src/collab/tools.mjs`、`test/collab-integration.test.mjs`、`HANDOFF.md`）；未自动合并、推送、部署或重启 8765 服务，未改写其他任务记录。
+- **新增七个 MCP 工具与核心接口（保留既有六个 `collab_*` 工具，共 13 项）**：
+  - `src/collab/integration.mjs`（`CollabIntegration` / `attachIntegration(board)` / `ProcessTracker` / `createServerStopVerifier`）：统一在共享 `board.sqlite` 上挂载 `CheckpointStore`、`createCheckpointHooks`、`Fallback` 与服务端停工核验器。
+  - `collab_checkpoint`：当前 OAuth 持有人在有效租约内手动保存脱敏进度检查点，显式标注缺失字段，只读检查工作树且绝不提交或覆盖未提交代码。
+  - `collab_resume`：从最新有效检查点（自动跳过损坏记录）合并全历史已完成步骤，并附带实时只读工作树差异、任务状态与当前持有人的队列摘要。
+  - `collab_heartbeat`：校验当前 OAuth 持有人、精确 `rev` 与有效租约后续租并推进 `rev`；同时 `runner.mjs` 仅在收到真实 Codex JSONL 活动事件时按节流间隔自动续租。
+  - `collab_recover`：只读巡检单个任务或全看板的异常状态（租约过期、`interrupted`/`failed`/`stopped`、脏工作树、缺失工作树、`fallback_blocked`/`fallback_waiting`）并给出恢复建议。
+  - `collab_takeover`：仅在租约过期且无本地运行作业、且服务端 `verifyStopped` 确认原执行者与进程树均已停止后安全接管并复用原工作树（换代、清空旧路由、清理前任遗留队列项并附带恢复上下文），绝不采信客户端传入证明，不改动脏工作树。
+  - `collab_queue`：支持 `list`/`status`/`poll`/`cancel`/`reconcile`，按 OAuth 身份隔离队列视图与操作；`reconcile` 拒绝在仍有本地运行任务时放行。
+  - `collab_usage`：返回可获取的本机 Codex CLI 额度与并发/队列状态；缺乏 60 秒内同账号权威额度观测时严格返回 `status: "unknown"`，绝不从模型目录推断额度。
+- **生命周期自动接线与失败/恢复边界**：
+  - Web AI 路径：`Board.update` 的 `progress`/`handoff`（传入清理 `owner` 前的任务快照）/`complete`/`cancel` 自动保存检查点；取消运行中任务触发 `onInterrupt`。
+  - Codex CLI 路径：`runner.mjs` 新增可选第 5 参数 `hooks`（保持既有 4 参签名与返回字符串契约兼容），在 `turn.completed`/`turn.failed` 与任务结束（`review`/`failed`/`stopped`）自动写检查点；服务重启将 `running` 转 `interrupted` 时自动补记 `system` 中断检查点且不重跑。
+  - 受限降级与防重复执行：`collab_route` 的复杂任务委派经 `Fallback.start` 领取唯一执行租约，重复调用不会二次启动；额度耗尽进入 `waiting`，CLI 不可用且规则允许时返回 `evaluate_mcp`，启动后异常进入 `blocked` 需人工确认停工与检查工作树后 `reconcile`。
+- **测试证据**：
+  - 在独立 worktree 运行 `npm test`：共 88 项，**85 通过、0 失败、3 跳过**（跳过项为 `test/admin-controller.test.mjs` 中原有的 3 个 native ping-only 控制器构建用例，因 worktree 未构建原生二进制）。
+  - 新增 `test/collab-integration.test.mjs` 5 项专项测试全部通过，覆盖无状态 HTTP `/mcp` 双 OAuth 客户端发现与调用全部 13 个 `collab_*` 工具、跨身份权限与参数校验、双路径自动检查点与重启中断恢复、并发接管唯一胜者与服务端停工核验、受限降级/队列/额度 `unknown`/防重复执行/`reconcile`，以及旧版无 `spec`/无 `lease` 数据兼容回归。
+
 ## 2026-12-25｜智能降级机制（Fallback）
 
 - 集成入口为 `new Fallback(board.db)`（`src/collab/fallback.mjs`），在同一 SQLite 库新增 `fallback_queue`，旧任务行无需迁移。调用方从现有 OAuth 验证结果传入 `auth = {mode, clientId}`，每个任务操作带当前 `{id, rev}`。队列在写事务内校验领取人、修订号和执行占位。无 `spec` 的旧记录使用自动路由默认值，旧版运行、失败、停止或中断记录视为原执行状态不明。

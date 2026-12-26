@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { codexBinary } from "./catalog.mjs";
 import { classifyExecutionFailure, ExecutionFailure } from "./fallback-errors.mjs";
 
-export function runCodex(task, signal, binary, spawnProcess = spawn) {
+export function runCodex(task, signal, binary, spawnProcess = spawn, hooks = null) {
   if (signal.aborted) {
     const {kind} = classifyExecutionFailure(signal.reason);
     return Promise.reject(new ExecutionFailure(kind, {notStarted: true}));
@@ -35,6 +35,7 @@ export function runCodex(task, signal, binary, spawnProcess = spawn) {
     const child = spawnProcess(binary, args, {
       cwd:task.directory, env, windowsHide:true, shell:false, stdio:["pipe","pipe","pipe"]
     });
+    try { hooks?.onSpawn?.(child); } catch {}
     let reply = "", completed = false, failed = false;
     let diagnostic, stderr = "";
     child.stderr.setEncoding("utf8");
@@ -53,8 +54,12 @@ export function runCodex(task, signal, binary, spawnProcess = spawn) {
     lines.on("line", line => {
       try {
         const e = JSON.parse(line);
+        try { hooks?.onActivity?.({ type: e.type, at: Date.now() }); } catch {}
         if (e.type === "turn.completed") completed = true;
         if (e.type === "turn.failed") failed = true;
+        if (e.type === "turn.completed" || e.type === "turn.failed") {
+          try { hooks?.onEvent?.(e); } catch {}
+        }
         if (e.type === "turn.failed" || e.type === "error") {
           const info = e.error ?? e;
           const failure = classifyExecutionFailure({
@@ -69,6 +74,7 @@ export function runCodex(task, signal, binary, spawnProcess = spawn) {
     });
     child.stdin.on("error", () => { failed = true; });
     child.once("error", error => {
+      try { hooks?.onExit?.({ code: null, pid: child.pid ?? null, error }); } catch {}
       // ENOENT can refer to the working directory as well as the executable.
       const missingCli = error.code === "ENOENT" && error.path === binary &&
         typeof task.directory === "string" && existsSync(task.directory);
@@ -77,6 +83,7 @@ export function runCodex(task, signal, binary, spawnProcess = spawn) {
     });
     child.once("close", code => {
       signal.removeEventListener("abort",stop);
+      try { hooks?.onExit?.({ code, pid: child.pid ?? null }); } catch {}
       if (signal.aborted) return reject(new ExecutionFailure(classifyExecutionFailure(signal.reason).kind));
       if (code !== 0 || !completed || failed || !reply) {
         const failure = diagnostic?.kind !== "execution_failed" && diagnostic

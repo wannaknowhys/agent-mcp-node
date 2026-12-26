@@ -7,6 +7,7 @@ import path from "node:path";
 import { listModels } from "./catalog.mjs";
 import { validateRoute } from "./routing.mjs";
 import { runCodex } from "./runner.mjs";
+import { ExecutionFailure } from "./fallback-errors.mjs";
 import { makeSpec, routeOptions, assignment } from "./spec.mjs";
 
 export const PROJECT = "agent-mcp-node";
@@ -20,7 +21,7 @@ export function actor(clientId) {
 }
 export class Board {
   constructor({rootDir,dataDir}, {models=listModels,run=runCodex,timeout=1800000,
-    clock=Date.now,leaseMs=DEFAULT_LEASE_MS,verifyStopped=()=>false}={}) {
+    clock=Date.now,leaseMs=DEFAULT_LEASE_MS,verifyStopped}={}) {
     this.root = fs.realpathSync(rootDir);
     this.home = path.join(dataDir,"collaboration");
     this.models = models;
@@ -29,7 +30,12 @@ export class Board {
     if (!Number.isSafeInteger(leaseMs) || leaseMs<=0) throw Error("Invalid lease duration");
     this.clock=clock;
     this.leaseMs=leaseMs;
-    this.verifyStopped=verifyStopped;
+    this._hasCustomStopVerifier = typeof verifyStopped === "function";
+    this.verifyStopped=verifyStopped ?? (()=>false);
+    this.checkpointHooks = null;
+    this.processTracker = null;
+    this.integration = null;
+    this._startupInterrupted = [];
     this.jobs = new Map();
     fs.mkdirSync(this.home,{recursive:true});
     this.db = new DatabaseSync(path.join(this.home,"board.sqlite"));
@@ -38,8 +44,10 @@ export class Board {
       CREATE TABLE IF NOT EXISTS events(task TEXT, rev INTEGER, who TEXT, action TEXT, note TEXT, at TEXT,
         PRIMARY KEY(task,rev));`);
     // A single production HTTP server owns this board. Never replay work on restart.
-    for (const {body} of this.db.prepare("SELECT body FROM tasks WHERE json_extract(body,'$.state')='running'").all())
-      this.save(JSON.parse(body),"system","interrupted",{state:"interrupted"},"Check for leftover processes and inspect changes before retry.");
+    for (const {body} of this.db.prepare("SELECT body FROM tasks WHERE json_extract(body,'$.state')='running'").all()) {
+      const interrupted = this.save(JSON.parse(body),"system","interrupted",{state:"interrupted"},"Check for leftover processes and inspect changes before retry.");
+      this._startupInterrupted.push(interrupted);
+    }
     // Bound pre-lease assignments once, without granting fresh time on each restart.
     for (const {body} of this.db.prepare(`SELECT body FROM tasks
       WHERE json_extract(body,'$.owner') IS NOT NULL AND json_extract(body,'$.lease') IS NULL`).all()) {
@@ -175,19 +183,36 @@ export class Board {
     if (t.owner!==who) throw Error("Only the current assignee can change this task");
     if (action==="cancel" && t.state==="running") {
       this.jobs.get(id)?.abort();
+      this.checkpointHooks?.onInterrupt?.({ task: t, reason: "cancelled_by_owner" });
       return {id,state:"stopping"};
     }
     if (t.state==="running" || t.state==="done" || t.state==="cancelled") throw Error("Task is locked");
     requireActive(t,this.clock());
     if (!note.trim()) throw Error("Provide a progress or handoff note");
-    if (action==="handoff") return this.save(t,who,action,{state:"open",owner:null,lease:null,target},note);
-    if (action==="progress") return this.save(t,who,action,{},note);
-    if (action==="complete") return this.save(t,who,action,{state:"done",lease:null},note);
-    if (action==="cancel") return this.save(t,who,action,{state:"cancelled",lease:null},note);
+    if (action==="handoff") {
+      const next = this.save(t,who,action,{state:"open",owner:null,lease:null,target},note);
+      this.checkpointHooks?.onWebUpdate?.({ who, task: t, action: "handoff", note });
+      return next;
+    }
+    if (action==="progress") {
+      const next = this.save(t,who,action,{},note);
+      this.checkpointHooks?.onWebUpdate?.({ who, task: next, action: "progress", note });
+      return next;
+    }
+    if (action==="complete") {
+      const next = this.save(t,who,action,{state:"done",lease:null},note);
+      this.checkpointHooks?.onWebUpdate?.({ who, task: next, action: "complete", note });
+      return next;
+    }
+    if (action==="cancel") {
+      const next = this.save(t,who,action,{state:"cancelled",lease:null},note);
+      this.checkpointHooks?.onWebUpdate?.({ who, task: next, action: "cancel", note });
+      return next;
+    }
     throw Error("Invalid task transition");
   }
   async route(who,args) {
-    const {id,rev,reason,prompt,complexity}=args;
+    const {id,rev,reason,prompt,complexity,_fallback}=args;
     const check=()=>{
       const t=this.get(id);
       if (t.owner!==who || t.rev!==rev || !["claimed","review","failed","interrupted","stopped"].includes(t.state))
@@ -212,22 +237,75 @@ export class Board {
     this.jobs.set(id,controller);
     const timer=setTimeout(()=>controller.abort(),this.timeout);
     controller.signal.addEventListener("abort",()=>clearTimeout(timer),{once:true});
-    const finish=(state,result)=>{
+    let lastHeartbeatAt = this.clock();
+    const minBeatInterval = Math.min(30000, Math.max(1, Math.floor(this.leaseMs / 4)));
+    const runnerHooks = {
+      onSpawn: child => {
+        this.processTracker?.track(id, next.lease.generation, child);
+      },
+      onExit: ({ pid } = {}) => {
+        this.processTracker?.markExited(id, pid ?? null);
+      },
+      onActivity: () => {
+        if (this.closed || controller.signal.aborted) return;
+        const now = this.clock();
+        if (now - lastHeartbeatAt < minBeatInterval) return;
+        try {
+          const cur = this.get(id);
+          if (cur.state === "running" && cur.owner === who && cur.lease?.generation === next.lease.generation) {
+            this.heartbeat(who, { id, rev: cur.rev });
+            lastHeartbeatAt = now;
+          }
+        } catch { /* lease expired or concurrent update; do not crash runner */ }
+      },
+      onEvent: event => {
+        if (this.closed) return;
+        try {
+          const cur = this.get(id);
+          if (cur.owner === who) {
+            this.checkpointHooks?.onCodexEvent?.({ who, task: cur, event });
+          }
+        } catch { /* ignore checkpoint hook errors */ }
+      }
+    };
+    const finish=(state,result,err=null)=>{
       clearTimeout(timer);
       this.jobs.delete(id);
+      this.processTracker?.markExited(id);
       if (this.closed) return;
       // Heartbeats advance rev while the same runner still owns its generation.
       const current=this.get(id);
+      let saved = null;
       if (current.state==="running" && current.owner===who &&
-          current.lease?.generation===next.lease.generation)
-        this.save(current,who,state,{state,result});
+          current.lease?.generation===next.lease.generation) {
+        saved = this.save(current,who,state,{state,result});
+        this.checkpointHooks?.onCodexFinish?.({ who, task: saved, state, result });
+      }
+      if (_fallback && saved) {
+        try {
+          const outcome = state === "review" ? "success" : "failure";
+          const failureErr = outcome === "failure"
+            ? (err ?? new ExecutionFailure(state === "stopped" ? "cancelled" : "execution_failed"))
+            : undefined;
+          _fallback.fallback.finish(_fallback.auth, {
+            id,
+            rev: saved.rev,
+            lease: _fallback.lease,
+            outcome,
+            ...(failureErr !== undefined ? { error: failureErr } : {})
+          });
+        } catch { /* ignore fallback finish mismatch */ }
+      }
     };
     Promise.resolve().then(()=>{
       controller.signal.throwIfAborted();
-      return this.run({...next,prompt:assignment(t.spec,prompt)},controller.signal);
+      const payload = {...next,prompt:assignment(t.spec,prompt)};
+      return this.run === runCodex
+        ? this.run(payload, controller.signal, undefined, undefined, runnerHooks)
+        : this.run(payload, controller.signal, runnerHooks);
     })
       .then(result=>controller.signal.aborted ? finish("stopped",null) : finish("review",result),
-        ()=>finish(controller.signal.aborted?"stopped":"failed","Inspect worktree. Check sandbox, login, quota and model. No automatic retry."))
+        err=>finish(controller.signal.aborted?"stopped":"failed","Inspect worktree. Check sandbox, login, quota and model. No automatic retry.",err))
       .catch(()=>console.error("Collaboration board failed to persist task outcome",id));
     return next;
   }
