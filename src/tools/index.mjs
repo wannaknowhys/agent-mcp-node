@@ -147,7 +147,14 @@ export function registerAllTools(
   registerAuditedTool(server, audit, {
     name: "computer",
     description:
-      "Drive the interactive Windows desktop through the local controller. screenshot returns image content; other ops return JSON.",
+      "Drive the interactive Windows desktop through the local controller. Prefer UI Automation (uia-*) to inspect and interact with controls before falling back to screenshot + mouse coordinates. " +
+      "UIA ops: uia-tree ({hwnd?, windowTitle?, maxDepth<=12, maxNodes<=2000}) reads the control tree; " +
+      "uia-find ({selector, maxResults<=100}) searches matching elements; " +
+      "uia-invoke ({selector}) triggers Invoke/Toggle/Select/ExpandCollapse; " +
+      "uia-set-value ({selector, value}) sets ValuePattern text (password fields are never echoed and return verified=false); " +
+      "uia-focus ({selector}) focuses an element. " +
+      "Selector = {name?, automationId?, controlType?, hwnd?, windowTitle?} where at least one of name or automationId is required (name is exact, case-insensitive); multiple matches return an error instead of guessing. " +
+      "screenshot returns image content (use as fallback when UIA cannot see a control); other ops return JSON.",
     inputSchema: {
       op: z.enum(COMPUTER_OPS).describe("Desktop controller operation."),
       params: z
@@ -157,7 +164,10 @@ export function registerAllTools(
         .describe("Operation-specific arguments object; omit or null when not needed."),
     },
     authContext,
-    handler: async (args) => runComputerOp(controllerManager, args),
+    handler: async (args, extra) =>
+      runComputerOp(controllerManager, args, {
+        userAgent: extra?.authInfo?.extra?.userAgent ?? authContext?.userAgent ?? "",
+      }),
   });
 
   registerAuditedTool(server, audit, {

@@ -150,3 +150,9 @@ Every request to `/mcp` extracts `Authorization: Bearer <token>`:
   patch duplicate-path check & move rollback fix, atomic `EXDEV` transfer commit
   & disconnect cleanup, `GET /authorize` rate limit & `pendingCsrf` cap, strict
   numeric config validation).
+- **Phase 7**: Desktop & operational enhancements — UA-gated Gemini screenshot
+  compatibility (`EmbeddedResource` + 1280px JPEG Q70 + coordinate scaling text,
+  keeping raw PNG `ImageContent` for non-Gemini clients), native Windows UI
+  Automation (`uia-*`) and private Named Pipe transport built in upstream
+  `win-computer-use` and consumed cleanly by `agent-mcp-node`, plus a generic
+  detached remote restart script (`scripts/Restart-Mcp.ps1`).
