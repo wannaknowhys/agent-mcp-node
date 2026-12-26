@@ -6,12 +6,40 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { listModels } from "./catalog.mjs";
+import { redactSecrets } from "./checkpoint.mjs";
 import { validateRoute } from "./routing.mjs";
 import { runCodex } from "./runner.mjs";
 import { ExecutionFailure } from "./fallback-errors.mjs";
 import { makeSpec, routeOptions, assignment } from "./spec.mjs";
 
 export const PROJECT = "agent-mcp-node";
+
+function sanitizeSpec(spec) {
+  if (!spec || typeof spec !== "object") return spec;
+  return {
+    ...spec,
+    ...(typeof spec.description === "string" ? { description: redactSecrets(spec.description) } : {}),
+    ...(Array.isArray(spec.acceptanceCriteria) ? { acceptanceCriteria: spec.acceptanceCriteria.map(redactSecrets) } : {}),
+    ...(Array.isArray(spec.fileScope) ? { fileScope: spec.fileScope.map(redactSecrets) } : {}),
+  };
+}
+
+function sanitizeTaskFields(task) {
+  if (!task || typeof task !== "object") return task;
+  const out = { ...task };
+  if (typeof out.title === "string") out.title = redactSecrets(out.title);
+  if (out.spec && typeof out.spec === "object") out.spec = sanitizeSpec(out.spec);
+  if (typeof out.result === "string") out.result = redactSecrets(out.result);
+  return out;
+}
+
+function sanitizeEventRow(row) {
+  if (!row || typeof row !== "object") return row;
+  return {
+    ...row,
+    note: typeof row.note === "string" ? redactSecrets(row.note) : row.note,
+  };
+}
 const git = (cwd,...args) => execFileSync("git",args,{
   cwd,timeout:15000, windowsHide:true, encoding:"utf8",stdio:["ignore","pipe","pipe"]
 }).trim();
@@ -22,7 +50,8 @@ export function actor(clientId) {
 }
 export class Board {
   constructor({rootDir,dataDir}, {models=listModels,run=runCodex,timeout=1800000,
-    clock=Date.now,leaseMs=DEFAULT_LEASE_MS,verifyStopped}={}) {
+    clock=Date.now,leaseMs=DEFAULT_LEASE_MS,verifyStopped,
+    periodicCheckpointMs=60000,maxPeriodicCheckpoints=30}={}) {
     this.root = fs.realpathSync(rootDir);
     this.home = path.join(dataDir,"collaboration");
     this.models = models;
@@ -31,6 +60,8 @@ export class Board {
     if (!Number.isSafeInteger(leaseMs) || leaseMs<=0) throw Error("Invalid lease duration");
     this.clock=clock;
     this.leaseMs=leaseMs;
+    this.periodicCheckpointMs = Number.isSafeInteger(periodicCheckpointMs) && periodicCheckpointMs >= 0 ? periodicCheckpointMs : 60000;
+    this.maxPeriodicCheckpoints = Number.isSafeInteger(maxPeriodicCheckpoints) && maxPeriodicCheckpoints >= 0 ? maxPeriodicCheckpoints : 30;
     this._hasCustomStopVerifier = typeof verifyStopped === "function";
     this.verifyStopped=verifyStopped ?? (()=>false);
     this.checkpointHooks = null;
@@ -63,10 +94,11 @@ export class Board {
     if (!row) throw Error("Task not found");
     const task=JSON.parse(row.body);
     task.spec ??= makeSpec({});
-    return task;
+    return sanitizeTaskFields(task);
   }
   save(task,who,action,changes,note="") {
-    const next = {...task,...changes,rev:task.rev+1,updated:new Date().toISOString()};
+    const safeNote = typeof note === "string" ? redactSecrets(note) : "";
+    const next = sanitizeTaskFields({...task,...changes,rev:task.rev+1,updated:new Date().toISOString()});
     this.db.exec("BEGIN IMMEDIATE");
     try {
       // A busy writer can delay BEGIN past the lease deadline.
@@ -80,7 +112,7 @@ export class Board {
         .run(next.rev,JSON.stringify(next),task.id,task.rev).changes)
           throw Error("Task changed. Read current revision.");
       this.db.prepare("INSERT INTO events VALUES(?,?,?,?,?,?)")
-        .run(task.id,next.rev,who,action,note,next.updated);
+        .run(task.id,next.rev,who,action,safeNote,next.updated);
       if (next.lease?.generation && next.owner) {
         if (action === "claim" || action === "takeover" || action === "direct") {
           this.executionStore.recordAssignment({
@@ -110,13 +142,14 @@ export class Board {
   }
   create(who,{title,requestId,project,...options}) {
     if (project!==PROJECT) throw Error("Ask the owner before adding another project");
-    const spec=makeSpec(options);
+    const safeTitle = redactSecrets(title);
+    const spec=sanitizeSpec(makeSpec(options));
     const request = who + ":" + requestId;
     const old = this.db.prepare("SELECT body FROM tasks WHERE request=?").get(request);
     if (old) {
-      const t=JSON.parse(old.body);
+      const t=sanitizeTaskFields(JSON.parse(old.body));
       t.spec ??= makeSpec({});
-      if (title!==t.title || JSON.stringify(spec)!==JSON.stringify(t.spec))
+      if (safeTitle!==t.title || JSON.stringify(spec)!==JSON.stringify(t.spec))
         throw Error("requestId already used for different task requirements");
       return t;
     }
@@ -127,7 +160,7 @@ export class Board {
       if (JSON.parse(row.body).state==="cancelled") throw Error("Cancelled dependency: "+dependency);
     }
     const id=randomUUID();
-    return this.save({id,request,title,project,spec,rev:0,owner:null,state:"open"},who,"create",{});
+    return this.save({id,request,title:safeTitle,project,spec,rev:0,owner:null,state:"open"},who,"create",{});
   }
   blockedBy(spec) {
     const state=this.db.prepare("SELECT json_extract(body,'$.state') AS state FROM tasks WHERE id=?");
@@ -135,14 +168,15 @@ export class Board {
   }
   inspect(id) {
     const task=this.get(id);
-    return {...task,leaseState:leaseState(task,this.clock()),blockedBy:this.blockedBy(task.spec),history:this.db.prepare("SELECT * FROM events WHERE task=? ORDER BY rev DESC LIMIT 20").all(id)};
+    const history=this.db.prepare("SELECT * FROM events WHERE task=? ORDER BY rev DESC LIMIT 20").all(id).map(sanitizeEventRow);
+    return {...task,leaseState:leaseState(task,this.clock()),blockedBy:this.blockedBy(task.spec),history};
   }
   list(who,offset=0) {
     const rows=this.db.prepare(`SELECT body FROM tasks ORDER BY
       CASE json_extract(body,'$.spec.priority') WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'low' THEN 3 ELSE 2 END,
       json_extract(body,'$.updated') DESC,id LIMIT 25 OFFSET ?`).all(offset);
     return {you:who, tasks:rows.map(({body})=>{
-      const task=JSON.parse(body);
+      const task=sanitizeTaskFields(JSON.parse(body));
       const {id,rev,title,owner,state,updated,target,spec=makeSpec({})}=task;
       return {id,rev,title,owner,state,updated,target,leaseState:leaseState(task,this.clock()),priority:spec.priority,execution:spec.execution,
         blockedBy:this.blockedBy(spec),fileScope:spec.fileScope.slice(0,5),fileCount:spec.fileScope.length};
@@ -267,7 +301,25 @@ export class Board {
     },this.timeout);
     controller.signal.addEventListener("abort",()=>clearTimeout(timer),{once:true});
     let lastHeartbeatAt = this.clock();
+    let lastEventType = null;
+    let periodicCount = 0;
     const minBeatInterval = Math.min(30000, Math.max(1, Math.floor(this.leaseMs / 4)));
+    const periodicTimer =
+      this.periodicCheckpointMs > 0 && this.maxPeriodicCheckpoints > 0
+        ? setInterval(() => {
+            if (this.closed || controller.signal.aborted) return;
+            if (periodicCount >= this.maxPeriodicCheckpoints) return;
+            try {
+              const cur = this.get(id);
+              if (cur.state === "running" && cur.owner === who && cur.lease?.generation === next.lease.generation) {
+                const res = this.checkpointHooks?.onCodexPeriodic?.({ who, task: cur, lastEventType });
+                if (res?.checkpoint) periodicCount += 1;
+              }
+            } catch { /* ignore periodic checkpoint errors */ }
+          }, this.periodicCheckpointMs)
+        : null;
+    periodicTimer?.unref?.();
+    controller.signal.addEventListener("abort", () => { if (periodicTimer) clearInterval(periodicTimer); }, { once: true });
     const runnerHooks = {
       onSpawn: child => {
         if (this.processTracker) {
@@ -297,7 +349,8 @@ export class Board {
           });
         }
       },
-      onActivity: () => {
+      onActivity: info => {
+        if (info?.type) lastEventType = String(info.type);
         if (this.closed || controller.signal.aborted) return;
         const now = this.clock();
         if (now - lastHeartbeatAt < minBeatInterval) return;
@@ -311,10 +364,11 @@ export class Board {
         } catch { /* lease expired or concurrent update; do not crash runner */ }
       },
       onEvent: event => {
+        if (event?.type) lastEventType = String(event.type);
         if (this.closed) return;
         try {
           const cur = this.get(id);
-          if (cur.owner === who) {
+          if (cur.state === "running" && cur.owner === who && cur.lease?.generation === next.lease.generation) {
             this.checkpointHooks?.onCodexEvent?.({ who, task: cur, event });
           }
         } catch { /* ignore checkpoint hook errors */ }
@@ -322,6 +376,7 @@ export class Board {
     };
     const finish=(state,result,err=null)=>{
       clearTimeout(timer);
+      if (periodicTimer) clearInterval(periodicTimer);
       this.jobs.delete(id);
       if (this.processTracker) {
         this.processTracker.markExited(id, null, {
@@ -343,7 +398,7 @@ export class Board {
       if (current.state==="running" && current.owner===who &&
           current.lease?.generation===next.lease.generation) {
         saved = this.save(current,who,state,{state,result});
-        this.checkpointHooks?.onCodexFinish?.({ who, task: saved, state, result });
+        this.checkpointHooks?.onCodexFinish?.({ who, task: saved, state, result: saved.result });
       }
       if (_fallback && saved) {
         try {

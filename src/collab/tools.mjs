@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { actor, PROJECT } from "./board.mjs";
+import { redactSecrets } from "./checkpoint.mjs";
 import { attachIntegration } from "./integration.mjs";
 import { routingGuide } from "./routing.mjs";
 import { specFields } from "./spec.mjs";
@@ -24,7 +25,7 @@ export function registerCollaboration(board, server, register, audit, authContex
         const auth = { mode, clientId };
         const who = actor(clientId);
         const value = await handler(who, args, auth);
-        return { content: [{ type: "text", text: JSON.stringify(value) }] };
+        return { content: [{ type: "text", text: JSON.stringify(redactSecrets(value)) }] };
       }
     });
   }

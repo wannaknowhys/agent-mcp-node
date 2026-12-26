@@ -10,7 +10,7 @@
 // - OAuth identity, task ownership, parameter validation, and legacy compatibility.
 
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -18,10 +18,14 @@ import { z } from "zod";
 import { actor } from "./board.mjs";
 
 export const CHECKPOINT_SCHEMA_VERSION = 1;
+export const MAX_CHECKPOINT_BYTES = 32 * 1024;
+export const MAX_WORKTREE_FILES = 200;
 export const CHECKPOINT_SOURCES = Object.freeze(["mcp", "codex", "system"]);
 export const CHECKPOINT_TRIGGERS = Object.freeze([
   "manual",
   "progress",
+  "heartbeat",
+  "periodic",
   "phase_end",
   "interrupt",
   "handoff",
@@ -36,26 +40,26 @@ const ACTOR_RE = /^[a-f0-9]{24}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const REDACTED = "[REDACTED]";
 
-// Sensitive object key names (case-insensitive substring/exact check).
-const SENSITIVE_KEY_RE = /^(?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|auth(?:orization)?|cookie|set[_-]?cookie|private[_-]?key|session[_-]?id|bearer|credential(?:s)?)$/i;
+// Sensitive object key names (exact or prefixed snake/kebab/camelCase).
+const SENSITIVE_KEY_RE = /^(?:(?:[a-z0-9_-]*[_-])?(?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|authorization|cookie|set[_-]?cookie|private[_-]?key|session[_-]?id|bearer|credential(?:s)?)|auth|apiKey|accessToken|refreshToken|idToken|clientSecret|privateKey|sessionId|authToken|secretKey|dbPassword|sessionToken)$/i;
 
 // Ordered patterns for scrubbing credentials/tokens from strings.
 const SECRET_PATTERNS = [
   // PEM private keys
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   // Authorization headers / Bearer tokens
-  /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
-  /\b(Basic\s+)[A-Za-z0-9+/=]{8,}/gi,
+  /\b(Bearer\s+)(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(Basic\s+)(?!\[REDACTED\])[A-Za-z0-9+/=]{8,}/gi,
   // JWTs (header.payload.signature)
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
-  // Well-known provider tokens (OpenAI, Anthropic, GitHub, Google, AWS, Slack, Stripe)
-  /\b(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b/g,
+  // Well-known provider tokens (OpenAI, Anthropic, GitHub, GitLab, Google, AWS, Slack, HF, npm)
+  /\b(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,})\b/g,
   // URL embedded credentials: scheme://user:pass@host
-  /(\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi,
+  /(\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)(?!\[REDACTED\])([^/\s@]+)(@)/gi,
   // JSON-style secret fields: "token": "value"
-  /("(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|cookie|private[_-]?key)"\s*:\s*")([^"\r\n]{1,})(")/gi,
+  /("(?:(?:[a-z0-9_-]*[_-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|authorization|cookie|private[_-]?key)|apiKey|accessToken|refreshToken|idToken|clientSecret|privateKey|authToken|secretKey)"\s*:\s*")(?!\[REDACTED\])([^"\r\n]{1,})(")/gi,
   // Key=value or Key: value pairs (env vars, headers, query strings)
-  /(\b(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|cookie|set-cookie|private[_-]?key)\s*[:=]\s*["']?)([^\s"',;}\r\n]{4,})(["']?)/gi,
+  /(\b(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|authorization|cookie|set-cookie|private[_-]?key)|apiKey|accessToken|refreshToken|clientSecret|privateKey|authToken|secretKey)\s*[:=]\s*["']?)(?!\[REDACTED\])([^\s"',;}\r\n]{4,})(["']?)/gi,
 ];
 
 /**
@@ -100,7 +104,7 @@ export function redactSecretsWithCount(input) {
     const out = {};
     for (const [k, v] of Object.entries(val)) {
       if (SENSITIVE_KEY_RE.test(k) && v !== null && v !== undefined && v !== "") {
-        redactions++;
+        if (v !== REDACTED) redactions++;
         out[k] = REDACTED;
       } else {
         out[k] = walk(v);
@@ -289,13 +293,18 @@ export function inspectWorktree(directory) {
         }
       }
     }
-    const all = [...new Set([...staged, ...unstaged, ...untracked])].sort();
+    const sortedStaged = [...new Set(staged)].sort();
+    const sortedUnstaged = [...new Set(unstaged)].sort();
+    const sortedUntracked = [...new Set(untracked)].sort();
+    const sortedAll = [...new Set([...sortedStaged, ...sortedUnstaged, ...sortedUntracked])].sort();
+    const truncated = sortedAll.length > MAX_WORKTREE_FILES;
     return {
       status: "collected",
-      staged: [...new Set(staged)].sort(),
-      unstaged: [...new Set(unstaged)].sort(),
-      untracked: [...new Set(untracked)].sort(),
-      all,
+      staged: sortedStaged.slice(0, MAX_WORKTREE_FILES),
+      unstaged: sortedUnstaged.slice(0, MAX_WORKTREE_FILES),
+      untracked: sortedUntracked.slice(0, MAX_WORKTREE_FILES),
+      all: sortedAll.slice(0, MAX_WORKTREE_FILES),
+      ...(truncated ? { truncated: true, totalFiles: sortedAll.length } : {}),
       head,
       branch,
       note: null,
@@ -451,7 +460,7 @@ export class CheckpointStore {
    * `dataDir` (opens `<dataDir>/collaboration/board.sqlite`).
    * Does not alter existing `tasks` or `events` tables.
    */
-  constructor({ db = null, dataDir = null, dbPath = null } = {}) {
+  constructor({ db = null, dataDir = null, dbPath = null, maxPayloadBytes = MAX_CHECKPOINT_BYTES } = {}) {
     if (db) {
       this.db = db;
       this.ownsDb = false;
@@ -462,6 +471,9 @@ export class CheckpointStore {
       this.db = new DatabaseSync(target);
       this.ownsDb = true;
     }
+    this.maxPayloadBytes = Number.isSafeInteger(maxPayloadBytes) && maxPayloadBytes >= 1024
+      ? maxPayloadBytes
+      : MAX_CHECKPOINT_BYTES;
     this.closed = false;
     this.db.exec(`
       PRAGMA busy_timeout=5000;
@@ -508,7 +520,36 @@ export class CheckpointStore {
     const { value: redactedPayload, redactions } = redactSecretsWithCount(rawPayload);
     const id = randomUUID();
     const createdAt = new Date().toISOString();
-    const serialized = JSON.stringify(redactedPayload);
+    let serialized = JSON.stringify(redactedPayload);
+    if (Buffer.byteLength(serialized, "utf8") > this.maxPayloadBytes) {
+      // Bound oversized payloads by trimming verbose text and file lists while preserving structure.
+      const suffix = "...[truncated]";
+      if (typeof redactedPayload.note === "string" && redactedPayload.note.length > 512) {
+        redactedPayload.note = redactedPayload.note.slice(0, 512) + suffix;
+      }
+      if (typeof redactedPayload.progress?.summary === "string" && redactedPayload.progress.summary.length > 512) {
+        redactedPayload.progress.summary = redactedPayload.progress.summary.slice(0, 512) + suffix;
+      }
+      if (typeof redactedPayload.testResults?.summary === "string" && redactedPayload.testResults.summary.length > 256) {
+        redactedPayload.testResults.summary = redactedPayload.testResults.summary.slice(0, 256) + suffix;
+      }
+      serialized = JSON.stringify(redactedPayload);
+      if (Buffer.byteLength(serialized, "utf8") > this.maxPayloadBytes) {
+        const mf = redactedPayload.modifiedFiles;
+        if (mf && Array.isArray(mf.all) && mf.all.length > 30) {
+          mf.totalFiles = mf.totalFiles ?? mf.all.length;
+          mf.truncated = true;
+          mf.staged = (mf.staged ?? []).slice(0, 30);
+          mf.unstaged = (mf.unstaged ?? []).slice(0, 30);
+          mf.untracked = (mf.untracked ?? []).slice(0, 30);
+          mf.all = mf.all.slice(0, 30);
+          serialized = JSON.stringify(redactedPayload);
+        }
+      }
+      if (Buffer.byteLength(serialized, "utf8") > this.maxPayloadBytes) {
+        throw new Error(`Checkpoint payload exceeds maximum size limit (${this.maxPayloadBytes} bytes)`);
+      }
+    }
 
     // Atomic sequence assignment via BEGIN IMMEDIATE prevents concurrent write collisions.
     let seq;
@@ -794,21 +835,100 @@ const CODEX_STATE_TRIGGER = Object.freeze({
   interrupted: "interrupt",
 });
 
+function fingerprintAutoState({ source, taskState, phase, summary, worktree, completed = [], remaining = [], testResults = null }) {
+  const canonical = {
+    source,
+    taskState: taskState ?? null,
+    phase: phase ?? null,
+    summary: summary ?? null,
+    completed,
+    remaining,
+    testResults: testResults ?? null,
+    worktree: worktree
+      ? {
+          status: worktree.status,
+          head: worktree.head,
+          branch: worktree.branch,
+          all: worktree.all,
+        }
+      : null,
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+function worktreeSignature(worktree) {
+  if (!worktree || worktree.status !== "collected") return null;
+  return createHash("sha256")
+    .update(JSON.stringify({ head: worktree.head, branch: worktree.branch, all: worktree.all }))
+    .digest("hex");
+}
+
 /**
- * Event hooks for the integration task to wire into Board (Web AI updates) and
- * Codex runner (JSONL turn events, completion, and catchable interrupts).
+ * Event hooks for the integration task to wire into Board (Web AI updates,
+ * heartbeats/observable file changes) and Codex runner (JSONL turn/item events,
+ * bounded periodic snapshots, completion, and catchable interrupts).
  * Hooks are fault-isolated: they return { ok, checkpoint, error } and never
  * throw into callers unless throwOnError is explicitly true.
  */
-export function createCheckpointHooks(store, { throwOnError = false } = {}) {
-  function safeSave(args) {
+export function createCheckpointHooks(
+  store,
+  { throwOnError = false, clock = Date.now, throttleMs = 15_000, maxAutoPerTask = 200 } = {},
+) {
+  const taskAutoState = new Map();
+
+  function getAutoState(taskId) {
+    let st = taskAutoState.get(taskId);
+    if (!st) {
+      st = { lastAutoAt: null, lastFingerprint: null, lastWorktreeSig: null, autoCount: 0 };
+      taskAutoState.set(taskId, st);
+    }
+    return st;
+  }
+
+  function recordSaved(taskId, checkpoint, { isAuto = false, fingerprint = null } = {}) {
+    if (!taskId || !checkpoint) return;
+    const st = getAutoState(taskId);
+    const now = clock();
+    if (isAuto) {
+      st.lastAutoAt = now;
+      st.autoCount += 1;
+    }
+    st.lastFingerprint =
+      fingerprint ??
+      fingerprintAutoState({
+        source: checkpoint.source,
+        taskState: checkpoint.payload?.taskState ?? null,
+        phase: checkpoint.payload?.progress?.phase ?? null,
+        summary: checkpoint.payload?.progress?.summary ?? null,
+        worktree: checkpoint.payload?.modifiedFiles ?? null,
+        completed: checkpoint.payload?.completed ?? [],
+        remaining: checkpoint.payload?.remaining ?? [],
+        testResults: checkpoint.payload?.testResults ?? null,
+      });
+    st.lastWorktreeSig = worktreeSignature(checkpoint.payload?.modifiedFiles);
+  }
+
+  function safeSave(args, { isAuto = false, fingerprint = null } = {}) {
     try {
       const checkpoint = store.save(args);
+      recordSaved(args.taskId ?? args.task?.id, checkpoint, { isAuto, fingerprint });
       return { ok: true, checkpoint, error: null };
     } catch (err) {
       if (throwOnError) throw err;
       return { ok: false, checkpoint: null, error: err?.message ?? String(err) };
     }
+  }
+
+  function checkAutoGate({ taskId, fingerprint }) {
+    if (!taskId) return null;
+    const st = getAutoState(taskId);
+    if (st.autoCount >= maxAutoPerTask) return "limit_reached";
+    if (fingerprint && st.lastFingerprint === fingerprint) return "deduplicated";
+    const now = clock();
+    if (throttleMs > 0 && st.lastAutoAt !== null && now - st.lastAutoAt < throttleMs) {
+      return "throttled";
+    }
+    return null;
   }
 
   return {
@@ -841,22 +961,131 @@ export function createCheckpointHooks(store, { throwOnError = false } = {}) {
     },
 
     /**
-     * Wire into runner.mjs JSONL stream for phase-level Codex auto-checkpoints.
+     * Wire into Web AI heartbeat to auto-save when explicit activity is reported
+     * or observable worktree files changed. Never fabricates completed/remaining/testResults.
+     */
+    onWebHeartbeat({ task, who = null, clientId = null, activity = "" }) {
+      const taskId = task?.id;
+      if (!taskId) return { ok: true, checkpoint: null, error: null, skipped: true, reason: "no_task" };
+      const trimmedActivity = typeof activity === "string" ? activity.trim() : "";
+      const worktree = inspectWorktree(task?.directory);
+      const wtSig = worktreeSignature(worktree);
+      const st = getAutoState(taskId);
+
+      // Initialize baseline worktree signature from latest persisted valid checkpoint if not cached yet.
+      if (st.lastWorktreeSig === null && st.lastFingerprint === null) {
+        try {
+          const latest = store.latestValid(taskId)?.checkpoint;
+          if (latest) {
+            st.lastWorktreeSig = worktreeSignature(latest.payload?.modifiedFiles);
+          }
+        } catch { /* ignore lookup errors */ }
+      }
+
+      const worktreeChanged = wtSig !== null && wtSig !== st.lastWorktreeSig && (worktree.all.length > 0 || st.lastWorktreeSig !== null);
+      if (!trimmedActivity && !worktreeChanged) {
+        return { ok: true, checkpoint: null, error: null, skipped: true, reason: "no_observable_change" };
+      }
+
+      const summary = trimmedActivity ? redactSecrets(trimmedActivity) : null;
+      const fingerprint = fingerprintAutoState({
+        source: "mcp",
+        taskState: task?.state ?? null,
+        phase: task?.state ?? "claimed",
+        summary,
+        worktree,
+      });
+      const skipReason = checkAutoGate({ taskId, fingerprint });
+      if (skipReason) {
+        return { ok: true, checkpoint: null, error: null, skipped: true, reason: skipReason };
+      }
+
+      return safeSave(
+        {
+          who: who ?? task?.owner ?? null,
+          clientId,
+          task,
+          taskId,
+          source: "mcp",
+          trigger: "heartbeat",
+          progress: {
+            percent: null,
+            phase: task?.state ?? "claimed",
+            summary,
+          },
+          note: summary || undefined,
+          directory: task?.directory,
+        },
+        { isAuto: true, fingerprint },
+      );
+    },
+
+    /**
+     * Wire into runner.mjs JSONL stream for phase-level and item-level Codex auto-checkpoints.
      */
     onCodexEvent({ task, who = null, clientId = null, event }) {
       if (!event || typeof event !== "object") {
         return { ok: true, checkpoint: null, error: null, skipped: true };
       }
-      if (event.type !== "turn.completed" && event.type !== "turn.failed") {
+      const isTurnEnd = event.type === "turn.completed" || event.type === "turn.failed";
+      const isMeaningfulItem =
+        event.type === "item.completed" &&
+        ["agent_message", "file_change", "command_execution"].includes(event.item?.type);
+      if (!isTurnEnd && !isMeaningfulItem) {
         return { ok: true, checkpoint: null, error: null, skipped: true };
       }
+
+      if (isMeaningfulItem) {
+        const taskId = task?.id;
+        const itemType = event.item.type;
+        const rawText =
+          typeof event.item.text === "string"
+            ? event.item.text.trim().slice(0, 500)
+            : typeof event.summary === "string"
+              ? event.summary.trim().slice(0, 500)
+              : "";
+        const summary = redactSecrets(rawText || `Codex item completed: ${itemType}`);
+        const worktree = inspectWorktree(task?.directory);
+        const fingerprint = fingerprintAutoState({
+          source: "codex",
+          taskState: task?.state ?? null,
+          phase: `item.${itemType}`,
+          summary,
+          worktree,
+        });
+        const skipReason = checkAutoGate({ taskId, fingerprint });
+        if (skipReason) {
+          return { ok: true, checkpoint: null, error: null, skipped: true, reason: skipReason };
+        }
+        // Do not fabricate completed/remaining/testResults on mid-run item events.
+        return safeSave(
+          {
+            who: who ?? task?.owner ?? null,
+            clientId,
+            task,
+            taskId,
+            source: "codex",
+            trigger: "phase_end",
+            progress: {
+              percent: null,
+              phase: `item.${itemType}`,
+              summary,
+            },
+            note: summary,
+            directory: task?.directory,
+          },
+          { isAuto: true, fingerprint },
+        );
+      }
+
       const trigger = event.type === "turn.failed" ? "interrupt" : "phase_end";
-      const summary =
+      const summary = redactSecrets(
         typeof event.summary === "string"
           ? event.summary
           : event.type === "turn.failed"
             ? `Codex turn failed${event.error ? `: ${String(event.error).slice(0, 300)}` : ""}`
-            : "Codex turn completed";
+            : "Codex turn completed",
+      );
       const hints = extractStructuredHints(summary);
       return safeSave({
         who: who ?? task?.owner ?? null,
@@ -879,15 +1108,59 @@ export function createCheckpointHooks(store, { throwOnError = false } = {}) {
     },
 
     /**
+     * Wire into Board.route() bounded periodic timer for long-running Codex jobs.
+     * Never fabricates completed/remaining/testResults; applies dedup and throttle.
+     */
+    onCodexPeriodic({ task, who = null, clientId = null, lastEventType = null }) {
+      const taskId = task?.id;
+      if (!taskId) return { ok: true, checkpoint: null, error: null, skipped: true, reason: "no_task" };
+      const worktree = inspectWorktree(task?.directory);
+      const summary = lastEventType
+        ? redactSecrets(`Periodic snapshot during Codex run (last event: ${String(lastEventType).slice(0, 80)})`)
+        : null;
+      const fingerprint = fingerprintAutoState({
+        source: "codex",
+        taskState: task?.state ?? null,
+        phase: "running",
+        summary,
+        worktree,
+      });
+      const skipReason = checkAutoGate({ taskId, fingerprint });
+      if (skipReason) {
+        return { ok: true, checkpoint: null, error: null, skipped: true, reason: skipReason };
+      }
+      return safeSave(
+        {
+          who: who ?? task?.owner ?? null,
+          clientId,
+          task,
+          taskId,
+          source: "codex",
+          trigger: "periodic",
+          progress: {
+            percent: null,
+            phase: "running",
+            summary,
+          },
+          note: summary || undefined,
+          directory: task?.directory,
+        },
+        { isAuto: true, fingerprint },
+      );
+    },
+
+    /**
      * Wire into Board.route() finish callback when Codex finishes or aborts.
      */
     onCodexFinish({ task, who = null, clientId = null, state, result = "", error = null }) {
       const trigger = CODEX_STATE_TRIGGER[state] ?? "phase_end";
-      const text = typeof result === "string" && result.trim()
-        ? result
-        : error
-          ? `Codex ${state}: ${String(error).slice(0, 500)}`
-          : `Codex finished with state=${state}`;
+      const text = redactSecrets(
+        typeof result === "string" && result.trim()
+          ? result
+          : error
+            ? `Codex ${state}: ${String(error).slice(0, 500)}`
+            : `Codex finished with state=${state}`,
+      );
       const hints = extractStructuredHints(text);
       return safeSave({
         who: who ?? task?.owner ?? null,
@@ -914,6 +1187,7 @@ export function createCheckpointHooks(store, { throwOnError = false } = {}) {
      */
     onInterrupt({ task, who = "system", clientId = null, source = "system", reason = "interrupted" }) {
       const allowSystem = who === "system" && source === "system";
+      const safeReason = redactSecrets(typeof reason === "string" ? reason : String(reason ?? "interrupted"));
       return safeSave({
         who,
         clientId,
@@ -925,9 +1199,9 @@ export function createCheckpointHooks(store, { throwOnError = false } = {}) {
         progress: {
           percent: null,
           phase: "interrupted",
-          summary: reason,
+          summary: safeReason,
         },
-        note: reason,
+        note: safeReason,
         directory: task?.directory,
       });
     },

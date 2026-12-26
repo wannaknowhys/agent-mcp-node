@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { redactSecrets } from "./checkpoint.mjs";
 import { classifyExecutionFailure } from "./fallback-errors.mjs";
 import { FallbackQueue, taskIdPattern } from "./queue.mjs";
 import { permitsMcpEvaluation, selectFallbackRoute } from "./routing.mjs";
@@ -58,10 +59,14 @@ function checkAccount(entry, runtime) {
   if (entry?.account && runtime.account && entry.account !== runtime.account) throw Error("CLI account changed");
 }
 
+function sanitizeDiag(val) {
+  return typeof val === "string" ? redactSecrets(val) : val;
+}
+
 function status(entry) {
   if (!entry) return {state: "idle"};
   const {state, attempt, model, effort, kind, retryAt, reason} = entry;
-  return {state, attempt, model, effort, kind, retryAt, reason};
+  return {state, attempt, model, effort, kind: sanitizeDiag(kind), retryAt, reason: sanitizeDiag(reason)};
 }
 
 function taskStatus(task, entry) {
@@ -72,8 +77,10 @@ function taskStatus(task, entry) {
 }
 
 function transition(entry, changes) {
-  const next = {...entry, retryAt: undefined, lease: undefined, reason: undefined, ...changes};
-  return {entry: next, value: status(next)};
+  const merged = {...entry, retryAt: undefined, lease: undefined, reason: undefined, ...changes};
+  if (typeof merged.reason === "string") merged.reason = redactSecrets(merged.reason);
+  if (typeof merged.kind === "string") merged.kind = redactSecrets(merged.kind);
+  return {entry: merged, value: status(merged)};
 }
 
 function dispatch(entry, route) {

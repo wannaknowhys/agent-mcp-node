@@ -1,5 +1,25 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-26 | 统一共享记录脱敏与自动检查点恢复修复（任务 bbbd1c86）
+
+- **基线与分支说明**：
+  - 经用户明确授权，先将主仓库 `feature/google-owner-oauth` 快进合入至 `7c7b42a`（包含 `acd29f5`、`150f9db` 及 `7c7b42a` 全部前置修复，未推送、未重启在线服务）；随后在独立任务 Worktree `collab/bbbd1c86-f258-49b7-91c0-b5af13a2d5fe`（基线 `7c7b42a`）内通过直接 MCP 完成开发、测试与独立分支提交。仅改动 `fileScope` 内文件，未自动合并、推送、部署或重启服务。
+- **审查问题复现与修复证据**：
+  - **持久化前原始凭据写入风险**：原 `Board.save` 先将未脱敏的 `note` 写入 `events` 表、`title`/`spec`/`result` 写入 `tasks` 表，之后才由 Checkpoint 脱敏，导致 `events.note` 与 `tasks.body`（含 Codex `result` 与任务说明）存在原始凭据落盘风险；且旧历史记录在读取输出时缺少防御性脱敏。修复后在 `src/collab/checkpoint.mjs` 扩展并幂等化 `redactSecrets` / `redactSecretsWithCount`（覆盖 PEM 私钥、Bearer/Basic、JWT、常见云/模型/Git/npm/HF 令牌、URL 内嵌凭据、JSON 与环境变量/键值格式及 camelCase 敏感键，已脱敏的 `[REDACTED]` 不重复计数），并在以下位置统一落地：
+    - 持久化前脱敏：`src/collab/board.mjs` 的 `Board.create`（`title`、`spec`）与 `Board.save`（`events.note`、`tasks.body` 中的 `title`/`spec`/`result`）；`src/collab/runner.mjs` 的 `reply` 与转发事件；`src/collab/fallback.mjs` 的 `transition` 诊断字段；`src/collab/checkpoint.mjs` 的 `CheckpointStore.save`。
+    - 读取输出防御性脱敏：`Board.get`、`Board.inspect`（含 `history`）、`Board.list`、`CheckpointStore` 读取、`Fallback.status`、`CollabIntegration`（`summarizeTask`、`_readFallbackEntry`、`queue(list)`）以及 `src/collab/tools.mjs` 全部 13 个 `collab_*` 工具输出层兜底脱敏。
+  - **Web AI 与 CLI 自动检查点覆盖、防编造与资源边界**：
+    - `src/collab/checkpoint.mjs` 新增 `heartbeat`、`periodic` 触发类型，`MAX_CHECKPOINT_BYTES`（32 KiB）与 `MAX_WORKTREE_FILES`（200）大小上限（超限时裁剪冗长摘要/文件列表或拒绝），以及基于 SHA-256 状态指纹的自动保存**去重**、**节流**（默认 `throttleMs = 15000`）与单任务自动保存上限（`maxAutoPerTask = 200`）；显式/终态触发（`manual`/`progress`/`handoff`/`complete`/`interrupt`/`turn.completed`/`turn.failed`）不受节流阻断。
+    - Web AI 路径：`src/collab/integration.mjs` 的 `heartbeat()` 接入 `checkpointHooks.onWebHeartbeat`，在显式汇报 `activity` 或只读工作树出现可观察变化时自动保存检查点，无变化时跳过（`no_observable_change`）；绝不编造 `completed`/`remaining`/`testResults`，无证据字段明确写入 `missingFields`。
+    - CLI 路径：`src/collab/runner.mjs` 转发脱敏后的 `item.completed`（`agent_message`/`file_change`/`command_execution`）事件；`src/collab/board.mjs` 的 `Board.route` 新增有界周期定时器（`periodicCheckpointMs` 默认 60s、`maxPeriodicCheckpoints` 默认 30，调用 `unref()` 并在 `finish`/`abort` 清理）触发 `onCodexPeriodic`；`runnerHooks.onEvent` 同步校验 `state === "running" && owner === who && lease.generation === next.lease.generation`，防止旧持有人或过期执行器在接管/取消后伪造新进度。
+- **风险与边界说明**：
+  - 凭据脱敏基于模式与敏感键名规则，无法识别无固定格式且键名普通的自定义秘钥，调用方仍应遵守不在共享看板写入真实凭据的约束。
+  - 自动检查点只读检查工作树，绝不执行 `git add`/`commit`/`reset`/`checkout` 或覆盖未提交代码；损坏检查点恢复时自动跳过损坏行并联合实时工作树状态输出差异与恢复指引。
+- **测试证据**：
+  - 新增 `test/collab-checkpoint-redaction.test.mjs` 5 项专项与综合回归测试全部通过，使用虚构凭据、独立临时 SQLite 库、临时 Git 仓库、模拟进程与双 OAuth 客户端本地回环（随机端口 `127.0.0.1:0`，未接触生产端口），覆盖：写入前与旧历史输出全链路脱敏（数据库、工具响应、受控审计日志零泄漏）、Web AI 心跳/文件变化自动检查点与去重/节流/大小限制/缺失标注、Codex CLI 阶段事件与有界周期自动保存、长执行断线/重启/损坏检查点跳过/只读工作树零改动联合恢复与旧持有人防伪造，以及全部 13 个 `collab_*` 工具（既有 6 项 + 新增 7 项）跨身份与旧任务兼容回归。
+  - 完整 `npm test` 结果：**共 104 项，101 通过、0 失败、3 跳过**（3 项跳过为 `test/admin-controller.test.mjs` 既有 native ping-only 控制器构建用例，因 Worktree 未构建原生二进制）。
+  - 本修复提交见本分支最新提交（`git log -1 --oneline`）。
+
 ## 2026-12-26 | Fallback 队列一致性与额度故障恢复修复（任务 c6a99982）
 
 - **基线与分支说明**：

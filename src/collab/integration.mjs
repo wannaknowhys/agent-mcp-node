@@ -1,6 +1,6 @@
 import { actor, PROJECT } from "./board.mjs";
 import { codexBinary } from "./catalog.mjs";
-import { CheckpointStore, createCheckpointHooks, inspectWorktree } from "./checkpoint.mjs";
+import { CheckpointStore, createCheckpointHooks, inspectWorktree, redactSecrets } from "./checkpoint.mjs";
 import { Fallback } from "./fallback.mjs";
 import { ExecutionFailure } from "./fallback-errors.mjs";
 import { leaseState, requireActive, requireActor } from "./lease.mjs";
@@ -158,7 +158,7 @@ function summarizeTask(task, now) {
   return {
     id: task.id,
     rev: task.rev,
-    title: task.title,
+    title: typeof task.title === "string" ? redactSecrets(task.title) : task.title,
     state: task.state,
     owner: task.owner ?? null,
     leaseState: leaseState(task, now),
@@ -187,8 +187,11 @@ export class CollabIntegration {
       inspector: options.processInspector ?? null,
       clock: board.clock,
     });
-    this.checkpoints = new CheckpointStore({ db: board.db });
-    this.checkpointHooks = createCheckpointHooks(this.checkpoints);
+    this.checkpoints = new CheckpointStore({ db: board.db, ...(options.checkpointStore ?? {}) });
+    this.checkpointHooks = createCheckpointHooks(this.checkpoints, {
+      clock: board.clock,
+      ...(options.checkpointHooks ?? {}),
+    });
     this.fallback = new Fallback(board.db, {
       now: board.clock,
       ...(options.fallback ?? {})
@@ -248,8 +251,8 @@ export class CollabIntegration {
         owner: row.owner,
         state: row.state,
         retryAt: row.due ?? null,
-        kind: body.kind ?? null,
-        reason: body.reason ?? null,
+        kind: typeof body.kind === "string" ? redactSecrets(body.kind) : (body.kind ?? null),
+        reason: typeof body.reason === "string" ? redactSecrets(body.reason) : (body.reason ?? null),
         attempt: body.attempt ?? 0,
         model: body.model ?? null,
         effort: body.effort ?? null
@@ -274,8 +277,14 @@ export class CollabIntegration {
     const progress = {};
     if (args.summary !== undefined) progress.summary = args.summary;
     if (args.phase !== undefined) progress.phase = args.phase;
+    else if (args.currentStep !== undefined) progress.phase = String(args.currentStep).slice(0, 120);
     if (args.percent !== undefined) progress.percent = args.percent;
-    const noteParts = [args.note, args.notes, args.nextStep ? `Next: ${args.nextStep}` : null].filter(Boolean);
+    const noteParts = [
+      args.note,
+      args.notes,
+      Array.isArray(args.blockers) && args.blockers.length > 0 ? `Blockers: ${args.blockers.join("; ")}` : null,
+      args.nextStep ? `Next: ${args.nextStep}` : null
+    ].filter(Boolean);
     const saveInput = {
       who,
       task,
@@ -327,6 +336,11 @@ export class CollabIntegration {
   heartbeat(authOrClientId, args) {
     const who = actorFromAuth(authOrClientId);
     const updated = this.board.heartbeat(who, { id: args.id, rev: args.rev });
+    const cpResult = this.checkpointHooks.onWebHeartbeat({
+      who,
+      task: updated,
+      activity: args.activity ?? "",
+    });
     return {
       id: updated.id,
       rev: updated.rev,
@@ -334,7 +348,11 @@ export class CollabIntegration {
       state: updated.state,
       lease: updated.lease,
       leaseState: leaseState(updated, this.board.clock()),
-      updated: updated.updated
+      updated: updated.updated,
+      checkpoint: cpResult?.checkpoint
+        ? { id: cpResult.checkpoint.id, seq: cpResult.checkpoint.seq, trigger: cpResult.checkpoint.trigger }
+        : null,
+      checkpointSkipped: cpResult?.skipped ? (cpResult.reason ?? "skipped") : null,
     };
   }
 
@@ -483,8 +501,8 @@ export class CollabIntegration {
           id: row.task,
           state: row.state,
           retryAt: row.due ?? null,
-          kind: body.kind ?? null,
-          reason: body.reason ?? null,
+          kind: typeof body.kind === "string" ? redactSecrets(body.kind) : (body.kind ?? null),
+          reason: typeof body.reason === "string" ? redactSecrets(body.reason) : (body.reason ?? null),
           attempt: body.attempt ?? 0,
           model: body.model ?? null,
           effort: body.effort ?? null

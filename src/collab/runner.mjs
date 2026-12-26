@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { codexBinary } from "./catalog.mjs";
+import { redactSecrets } from "./checkpoint.mjs";
 import { classifyExecutionFailure, ExecutionFailure } from "./fallback-errors.mjs";
 
 export function runCodex(task, signal, binary, spawnProcess = spawn, hooks = null) {
@@ -57,8 +58,28 @@ export function runCodex(task, signal, binary, spawnProcess = spawn, hooks = nul
         try { hooks?.onActivity?.({ type: e.type, at: Date.now() }); } catch {}
         if (e.type === "turn.completed") completed = true;
         if (e.type === "turn.failed") failed = true;
-        if (e.type === "turn.completed" || e.type === "turn.failed") {
-          try { hooks?.onEvent?.(e); } catch {}
+        if (
+          e.type === "turn.completed" ||
+          e.type === "turn.failed" ||
+          (e.type === "item.completed" && ["agent_message", "file_change", "command_execution"].includes(e.item?.type))
+        ) {
+          try {
+            const safeEvent =
+              e.type === "item.completed"
+                ? {
+                    type: e.type,
+                    item: {
+                      type: e.item.type,
+                      ...(typeof e.item.text === "string" ? { text: redactSecrets(e.item.text).slice(0, 500) } : {}),
+                    },
+                  }
+                : {
+                    type: e.type,
+                    ...(typeof e.summary === "string" ? { summary: redactSecrets(e.summary).slice(0, 500) } : {}),
+                    ...(e.error ? { error: redactSecrets(typeof e.error === "string" ? e.error : String(e.error.message ?? e.error.code ?? "error")).slice(0, 300) } : {}),
+                  };
+            hooks?.onEvent?.(safeEvent);
+          } catch {}
         }
         if (e.type === "turn.failed" || e.type === "error") {
           const info = e.error ?? e;
@@ -69,7 +90,7 @@ export function runCodex(task, signal, binary, spawnProcess = spawn, hooks = nul
           if (!diagnostic || failure.kind !== "execution_failed") diagnostic = failure;
         }
         if (e.type === "item.completed" && e.item?.type === "agent_message" && e.item.phase !== "commentary")
-          reply = String(e.item.text).slice(0,12000);
+          reply = redactSecrets(String(e.item.text).slice(0, 12000));
       } catch { /* No raw events, commands or environment data on the shared board. */ }
     });
     child.stdin.on("error", () => { failed = true; });
