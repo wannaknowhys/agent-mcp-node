@@ -1,0 +1,437 @@
+// Browser lifecycle states, error contract, capability probing, and bounded recovery metadata.
+
+import nodeFs from "node:fs";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+
+export const BROWSER_STATES = Object.freeze({
+  DISABLED: "disabled",
+  IDLE: "idle",
+  LAUNCHING: "launching",
+  READY: "ready",
+  DEGRADED: "degraded",
+  CLOSING: "closing",
+});
+
+export const ERROR_CODES = Object.freeze({
+  INVALID_ARGUMENT: "INVALID_ARGUMENT",
+  BROWSER_DISABLED: "BROWSER_DISABLED",
+  BROWSER_OFFLINE: "BROWSER_OFFLINE",
+  TAB_NOT_FOUND: "TAB_NOT_FOUND",
+  STALE_REF: "STALE_REF",
+  AMBIGUOUS_TARGET: "AMBIGUOUS_TARGET",
+  TIMEOUT: "TIMEOUT",
+  ACTION_OUTCOME_UNKNOWN: "ACTION_OUTCOME_UNKNOWN",
+  SESSION_CONFLICT: "SESSION_CONFLICT",
+  DRAINING: "DRAINING",
+  UNSUPPORTED: "UNSUPPORTED",
+  RESOURCE_LIMIT: "RESOURCE_LIMIT",
+});
+
+export const DEFAULT_BROWSER_LIMITS = Object.freeze({
+  maxSessions: 3,
+  maxTabsPerSession: 8,
+  maxInFlight: 6,
+  actionTimeoutMs: 30_000,
+  navTimeoutMs: 45_000,
+  drainTimeoutMs: 15_000,
+});
+
+const PROFILE_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const ALLOWED_MODES = new Set(["persistent", "ephemeral"]);
+const ALLOWED_CHANNELS = new Set(["chrome", "msedge"]);
+const SENSITIVE_QUERY_KEYS = new Set([
+  "token",
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "api_key",
+  "apikey",
+  "key",
+  "secret",
+  "password",
+  "passwd",
+  "pwd",
+  "code",
+  "auth",
+  "authorization",
+  "cookie",
+  "session",
+  "sessionid",
+  "sig",
+  "signature",
+  "client_secret",
+]);
+
+export class BrowserError extends Error {
+  constructor(code, message, { tabId, sessionId, generation, retryable = false, cause } = {}) {
+    super(message, cause ? { cause } : undefined);
+    this.name = "BrowserError";
+    this.code = code;
+    if (tabId !== undefined) this.tabId = tabId;
+    if (sessionId !== undefined) this.sessionId = sessionId;
+    if (generation !== undefined) this.generation = generation;
+    this.retryable = Boolean(retryable);
+  }
+
+  toJSON() {
+    const out = {
+      ok: false,
+      code: this.code,
+      message: this.message,
+      retryable: this.retryable,
+    };
+    if (this.tabId !== undefined) out.tabId = this.tabId;
+    if (this.sessionId !== undefined) out.sessionId = this.sessionId;
+    if (this.generation !== undefined) out.generation = this.generation;
+    return out;
+  }
+}
+
+export function createOpaqueId(prefix) {
+  return `${prefix}-${randomBytes(8).toString("hex")}`;
+}
+
+export function resolveBrowserConfig(config = {}) {
+  const nested = config?.browser && typeof config.browser === "object" ? config.browser : {};
+  const enabled =
+    nested.enabled !== undefined
+      ? Boolean(nested.enabled)
+      : config?.browser_enabled !== undefined
+        ? Boolean(config.browser_enabled)
+        : true;
+
+  const rootDir = path.resolve(config?.work_dir || process.cwd());
+  const dataDir = path.resolve(
+    nested.dataDir ?? config?.browser_data_dir ?? path.join(rootDir, "data", "browser"),
+  );
+
+  const positiveInt = (val, fallback) => {
+    const n = Number(val);
+    return Number.isInteger(n) && n > 0 ? n : fallback;
+  };
+
+  const rawDefaultMode = String(nested.defaultMode ?? config?.browser_mode ?? "persistent").toLowerCase();
+  const defaultMode = ALLOWED_MODES.has(rawDefaultMode) ? rawDefaultMode : "persistent";
+
+  const rawChannel = nested.defaultChannel ?? config?.browser_channel ?? undefined;
+  const defaultChannel = rawChannel && ALLOWED_CHANNELS.has(String(rawChannel).toLowerCase())
+    ? String(rawChannel).toLowerCase()
+    : undefined;
+
+  const defaultHeadless =
+    nested.defaultHeadless !== undefined
+      ? Boolean(nested.defaultHeadless)
+      : config?.browser_headless !== undefined
+        ? Boolean(config.browser_headless)
+        : false;
+
+  const defaultProfile = sanitizeProfileName(
+    nested.defaultProfile ?? config?.browser_profile ?? "default",
+    "default",
+  );
+
+  return {
+    enabled,
+    dataDir,
+    profilesDir: path.join(dataDir, "profiles"),
+    downloadsDir: path.join(dataDir, "downloads"),
+    sessionsDir: path.join(dataDir, "sessions"),
+    tracesDir: path.join(dataDir, "traces"),
+    defaultMode,
+    defaultChannel,
+    defaultHeadless,
+    defaultProfile,
+    limits: {
+      maxSessions: positiveInt(nested.maxSessions ?? config?.browser_max_sessions, DEFAULT_BROWSER_LIMITS.maxSessions),
+      maxTabsPerSession: positiveInt(
+        nested.maxTabsPerSession ?? config?.browser_max_tabs_per_session,
+        DEFAULT_BROWSER_LIMITS.maxTabsPerSession,
+      ),
+      maxInFlight: positiveInt(nested.maxInFlight ?? config?.browser_max_in_flight, DEFAULT_BROWSER_LIMITS.maxInFlight),
+      actionTimeoutMs: positiveInt(
+        nested.actionTimeoutMs ?? config?.browser_action_timeout_ms,
+        DEFAULT_BROWSER_LIMITS.actionTimeoutMs,
+      ),
+      navTimeoutMs: positiveInt(
+        nested.navTimeoutMs ?? config?.browser_nav_timeout_ms,
+        DEFAULT_BROWSER_LIMITS.navTimeoutMs,
+      ),
+      drainTimeoutMs: positiveInt(
+        nested.drainTimeoutMs ?? config?.browser_drain_timeout_ms,
+        DEFAULT_BROWSER_LIMITS.drainTimeoutMs,
+      ),
+    },
+  };
+}
+
+export function sanitizeProfileName(value, fallback) {
+  if (value === undefined || value === null || value === "") {
+    if (fallback !== undefined) return fallback;
+    throw new BrowserError(ERROR_CODES.INVALID_ARGUMENT, "Profile name is required.");
+  }
+  const str = String(value).trim();
+  if (!PROFILE_NAME_RE.test(str) || str === "." || str === ".." || str.includes("..")) {
+    throw new BrowserError(
+      ERROR_CODES.INVALID_ARGUMENT,
+      `Invalid profile name "${str}". Use 1-64 characters from [a-zA-Z0-9._-] without "..".`,
+    );
+  }
+  return str;
+}
+
+export function normalizeLaunchOptions(params = {}, cfg) {
+  const mode = params.mode !== undefined ? String(params.mode).toLowerCase() : cfg.defaultMode;
+  if (!ALLOWED_MODES.has(mode)) {
+    throw new BrowserError(
+      ERROR_CODES.INVALID_ARGUMENT,
+      `Unsupported launch mode "${params.mode}". Expected "persistent" or "ephemeral".`,
+    );
+  }
+
+  let channel;
+  if (params.channel !== undefined && params.channel !== null && params.channel !== "") {
+    const ch = String(params.channel).toLowerCase();
+    if (!ALLOWED_CHANNELS.has(ch)) {
+      throw new BrowserError(
+        ERROR_CODES.INVALID_ARGUMENT,
+        `Unsupported browser channel "${params.channel}". Expected "chrome", "msedge", or omit for managed Chromium.`,
+      );
+    }
+    channel = ch;
+  } else {
+    channel = cfg.defaultChannel;
+  }
+
+  const headless = params.headless !== undefined ? Boolean(params.headless) : cfg.defaultHeadless;
+  const profile =
+    mode === "persistent"
+      ? sanitizeProfileName(params.profile ?? cfg.defaultProfile)
+      : params.profile
+        ? sanitizeProfileName(params.profile)
+        : "ephemeral";
+
+  const profileDir = mode === "persistent" ? path.join(cfg.profilesDir, profile) : null;
+  const compatKey = `${mode}|${profile}|${channel ?? "chromium"}|${headless ? "headless" : "headed"}`;
+
+  return { mode, profile, profileDir, channel, headless, compatKey };
+}
+
+export function sanitizeUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+    }
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+        parsed.searchParams.set(key, "[REDACTED]");
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl.slice(0, 512);
+  }
+}
+
+export function safeText(value, maxLen = 256) {
+  if (value === undefined || value === null) return "";
+  return String(value).slice(0, maxLen);
+}
+
+function defaultChannelPaths(channel, env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const pf = env.PROGRAMFILES || "C:\\Program Files";
+    const pfx86 = env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
+    const local = env.LOCALAPPDATA || "";
+    if (channel === "chrome") {
+      return [
+        path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+        path.join(pfx86, "Google", "Chrome", "Application", "chrome.exe"),
+        local ? path.join(local, "Google", "Chrome", "Application", "chrome.exe") : "",
+      ].filter(Boolean);
+    }
+    if (channel === "msedge") {
+      return [
+        path.join(pfx86, "Microsoft", "Edge", "Application", "msedge.exe"),
+        path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+        local ? path.join(local, "Microsoft", "Edge", "Application", "msedge.exe") : "",
+      ].filter(Boolean);
+    }
+  }
+  if (platform === "darwin") {
+    if (channel === "chrome") {
+      return ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
+    }
+    if (channel === "msedge") {
+      return ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"];
+    }
+  }
+  if (channel === "chrome") {
+    return ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/local/bin/google-chrome"];
+  }
+  if (channel === "msedge") {
+    return ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"];
+  }
+  return [];
+}
+
+/**
+ * Non-launching capability probe. Never downloads browsers or spawns processes.
+ */
+export function detectBrowserCapabilities({
+  playwright,
+  fs = nodeFs,
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  let chromiumPath = "";
+  let chromiumInstalled = false;
+  try {
+    if (playwright?.chromium && typeof playwright.chromium.executablePath === "function") {
+      chromiumPath = playwright.chromium.executablePath() || "";
+      chromiumInstalled = Boolean(chromiumPath) && fs.existsSync(chromiumPath);
+    }
+  } catch {
+    chromiumInstalled = false;
+  }
+
+  const probeChannel = (channel) => {
+    const candidates = defaultChannelPaths(channel, env, platform);
+    for (const candidate of candidates) {
+      try {
+        if (fs.existsSync(candidate)) {
+          return { available: true, executablePath: candidate };
+        }
+      } catch {
+        // ignore unreadable path
+      }
+    }
+    return { available: false, executablePath: null };
+  };
+
+  return {
+    modes: ["persistent", "ephemeral"],
+    chromium: {
+      available: chromiumInstalled,
+      executablePath: chromiumInstalled ? chromiumPath : null,
+    },
+    channels: {
+      chrome: probeChannel("chrome"),
+      msedge: probeChannel("msedge"),
+    },
+    installHint: "node scripts/install-browser.mjs --install",
+  };
+}
+
+export function assertBrowserAvailable({ channel, capabilities }) {
+  if (channel) {
+    const info = capabilities?.channels?.[channel];
+    if (!info?.available) {
+      throw new BrowserError(
+        ERROR_CODES.BROWSER_OFFLINE,
+        `Requested browser channel "${channel}" is not installed on this machine. Install ${channel} or omit "channel" to use managed Chromium (${capabilities?.installHint || "node scripts/install-browser.mjs --install"}).`,
+      );
+    }
+    return;
+  }
+  if (!capabilities?.chromium?.available) {
+    throw new BrowserError(
+      ERROR_CODES.BROWSER_OFFLINE,
+      `Managed Playwright Chromium is not installed. Run "${capabilities?.installHint || "node scripts/install-browser.mjs --install"}" (or pass channel "chrome" / "msedge" if installed). Server never downloads browsers silently.`,
+    );
+  }
+}
+
+export function isAbortError(err) {
+  return err?.name === "AbortError" || err?.code === "ABORT_ERR";
+}
+
+export function createRecoveryMetadataStore({ sessionsDir, fs = nodeFs, now = () => Date.now() }) {
+  const MAX_SESSIONS_ON_DISK = 50;
+  const MAX_TABS_PER_SESSION_RECORD = 32;
+
+  function ensureDir() {
+    if (!fs.existsSync(sessionsDir)) {
+      fs.mkdirSync(sessionsDir, { recursive: true });
+    }
+  }
+
+  function filePathFor(sessionId) {
+    const safe = String(sessionId).replace(/[^a-zA-Z0-9._-]/g, "_");
+    return path.join(sessionsDir, `${safe}.json`);
+  }
+
+  function write(record) {
+    try {
+      ensureDir();
+      const target = filePathFor(record.sessionId);
+      const tmp = `${target}.${process.pid}.${now()}.tmp`;
+      const sanitized = {
+        schemaVersion: 1,
+        sessionId: record.sessionId,
+        mode: record.mode,
+        profile: record.profile,
+        channel: record.channel ?? null,
+        headless: Boolean(record.headless),
+        status: record.status,
+        startedAt: record.startedAt,
+        updatedAt: new Date(now()).toISOString(),
+        lastCrashAt: record.lastCrashAt ?? null,
+        recoveredFromCrash: Boolean(record.recoveredFromCrash),
+        tabs: Array.isArray(record.tabs)
+          ? record.tabs.slice(0, MAX_TABS_PER_SESSION_RECORD).map((t) => ({
+              tabId: t.tabId,
+              url: sanitizeUrl(t.url),
+              title: safeText(t.title, 200),
+              generation: Number(t.generation) || 1,
+              taskId: t.taskId ?? null,
+              createdAt: t.createdAt ?? null,
+            }))
+          : [],
+      };
+      fs.writeFileSync(tmp, JSON.stringify(sanitized, null, 2), "utf8");
+      fs.renameSync(tmp, target);
+      return sanitized;
+    } catch {
+      return null;
+    }
+  }
+
+  function loadAll() {
+    const records = [];
+    let skippedCorrupt = 0;
+    try {
+      if (!fs.existsSync(sessionsDir)) {
+        return { records, skippedCorrupt };
+      }
+      const files = fs.readdirSync(sessionsDir).filter((f) => f.endsWith(".json")).slice(0, MAX_SESSIONS_ON_DISK);
+      for (const file of files) {
+        try {
+          const raw = fs.readFileSync(path.join(sessionsDir, file), "utf8");
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || typeof parsed.sessionId !== "string") {
+            skippedCorrupt += 1;
+            continue;
+          }
+          records.push({
+            ...parsed,
+            recoveredFromCrash:
+              parsed.status === "ready" || parsed.status === "launching" || parsed.status === "degraded"
+                ? true
+                : Boolean(parsed.recoveredFromCrash),
+          });
+        } catch {
+          skippedCorrupt += 1;
+        }
+      }
+    } catch {
+      // ignore directory read errors
+    }
+    return { records, skippedCorrupt };
+  }
+
+  return { write, loadAll, filePathFor };
+}
