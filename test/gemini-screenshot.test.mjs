@@ -2,6 +2,9 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import zlib from "node:zlib";
 
 import {
@@ -9,6 +12,7 @@ import {
   isGeminiUserAgent,
   runComputerOp,
 } from "../src/tools/computer.mjs";
+import { Workspace } from "../src/tools/workspace.mjs";
 
 const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
   let c = n;
@@ -153,4 +157,69 @@ test("coordinate text keeps enough precision for non-integer scale factors", () 
     scaled: { width: 1280, height: 720 },
   });
   assert.match(text, /Multiply image coordinates by 1\.0672/);
+});
+
+test("screenshot savePath writes JPEG/PNG inside workspace and rejects escapes before RPC", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-mcp-shot-save-"));
+  const workspace = new Workspace(tmpRoot, false);
+  const png = makePng(32, 18);
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+  let rpcCalls = 0;
+  const manager = {
+    async ensure() {
+      return { pid: 1, version: "0.2.0", elevated: false, started: false };
+    },
+    async rpc() {
+      rpcCalls += 1;
+      return { format: "png", data: png.toString("base64") };
+    },
+  };
+  const fakeConvert = async () => ({
+    jpeg: fakeJpeg,
+    original: { width: 32, height: 18 },
+    scaled: { width: 32, height: 18 },
+  });
+
+  try {
+    // Reject workspace escape before calling controller RPC.
+    await assert.rejects(
+      () =>
+        runComputerOp(
+          manager,
+          { op: "screenshot", params: { savePath: "../escape.jpg" } },
+          { userAgent: "Google", workspace, convertScreenshotForGemini: fakeConvert },
+        ),
+      /outside workspace root/i,
+    );
+    assert.equal(rpcCalls, 0);
+
+    // Gemini client saves scaled JPEG for .jpg and original PNG for .png.
+    const resJpg = await runComputerOp(
+      manager,
+      { op: "screenshot", params: { savePath: "shots/cap.jpg" } },
+      { userAgent: "Google", workspace, convertScreenshotForGemini: fakeConvert },
+    );
+    assert.match(resJpg.content[0].text, /Saved to 'shots\/cap\.jpg'/);
+    assert.deepEqual(fs.readFileSync(path.join(tmpRoot, "shots", "cap.jpg")), fakeJpeg);
+
+    const resPng = await runComputerOp(
+      manager,
+      { op: "screenshot", params: { savePath: "shots/cap.png" } },
+      { userAgent: "Google", workspace, convertScreenshotForGemini: fakeConvert },
+    );
+    assert.match(resPng.content[0].text, /Saved to 'shots\/cap\.png'/);
+    assert.deepEqual(fs.readFileSync(path.join(tmpRoot, "shots", "cap.png")), png);
+
+    // Non-Gemini client keeps image content and writes raw PNG.
+    const resRaw = await runComputerOp(
+      manager,
+      { op: "screenshot", params: { savePath: "shots/raw.png" } },
+      { userAgent: "Muse/1.0", workspace },
+    );
+    assert.equal(resRaw.content[0].type, "image");
+    assert.match(resRaw.content[1].text, /Saved screenshot to 'shots\/raw\.png'/);
+    assert.deepEqual(fs.readFileSync(path.join(tmpRoot, "shots", "raw.png")), png);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });

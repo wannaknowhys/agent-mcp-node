@@ -154,7 +154,7 @@ export function registerAllTools(
       "uia-set-value ({selector, value}) sets ValuePattern text (password fields are never echoed and return verified=false); " +
       "uia-focus ({selector}) focuses an element. " +
       "Selector = {name?, automationId?, controlType?, hwnd?, windowTitle?} where at least one of name or automationId is required (name is exact, case-insensitive); multiple matches return an error instead of guessing. " +
-      "screenshot returns image content (use as fallback when UIA cannot see a control); other ops return JSON.",
+      "screenshot ({region?, savePath?}) returns image content and optionally writes the image to a workspace path (use as fallback when UIA cannot see a control); other ops return JSON.",
     inputSchema: {
       op: z.enum(COMPUTER_OPS).describe("Desktop controller operation."),
       params: z
@@ -167,6 +167,7 @@ export function registerAllTools(
     handler: async (args, extra) =>
       runComputerOp(controllerManager, args, {
         userAgent: extra?.authInfo?.extra?.userAgent ?? authContext?.userAgent ?? "",
+        workspace,
       }),
   });
 

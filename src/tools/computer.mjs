@@ -7,7 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { ToolError } from "./workspace.mjs";
+import { atomicWrite, ToolError } from "./workspace.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -943,6 +943,28 @@ try {
 }
 
 async function doScreenshot(manager, params, context = {}) {
+  let saveTarget = null;
+  if (params.savePath !== undefined && params.savePath !== null) {
+    if (typeof params.savePath !== "string" || params.savePath.trim() === "") {
+      throw new ToolError("computer param 'savePath' must be a non-empty string");
+    }
+    if (!context.workspace) {
+      throw new ToolError("computer param 'savePath' requires a configured workspace");
+    }
+    const resolved = context.workspace.resolve(params.savePath, {
+      mustExist: false,
+      allowRoot: false,
+    });
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      throw new ToolError("computer param 'savePath' must be a file path, not a directory");
+    }
+    saveTarget = {
+      resolved,
+      display: context.workspace.display(resolved),
+      wantsPng: resolved.toLowerCase().endsWith(".png"),
+    };
+  }
+
   const region = params.region;
   let rpcParams;
   let requestedRegion = null;
@@ -990,15 +1012,21 @@ async function doScreenshot(manager, params, context = {}) {
           "the original PNG was not returned because Gemini strips standard MCP image content.",
       );
     }
+    let text = formatGeminiScreenshotText({
+      original: converted.original,
+      scaled: converted.scaled,
+      region: requestedRegion,
+    });
+    if (saveTarget) {
+      const bytesToSave = saveTarget.wantsPng ? png : converted.jpeg;
+      atomicWrite(saveTarget.resolved, bytesToSave);
+      text += ` Saved to '${saveTarget.display}' (${bytesToSave.length} bytes).`;
+    }
     return {
       content: [
         {
           type: "text",
-          text: formatGeminiScreenshotText({
-            original: converted.original,
-            scaled: converted.scaled,
-            region: requestedRegion,
-          }),
+          text,
         },
         {
           type: "resource",
@@ -1011,9 +1039,15 @@ async function doScreenshot(manager, params, context = {}) {
       ],
     };
   }
-  return {
-    content: [{ type: "image", data: png.toString("base64"), mimeType: "image/png" }],
-  };
+  const content = [{ type: "image", data: png.toString("base64"), mimeType: "image/png" }];
+  if (saveTarget) {
+    atomicWrite(saveTarget.resolved, png);
+    content.push({
+      type: "text",
+      text: `Saved screenshot to '${saveTarget.display}' (${png.length} bytes).`,
+    });
+  }
+  return { content };
 }
 
 async function doOp(manager, op, params, context = {}) {
