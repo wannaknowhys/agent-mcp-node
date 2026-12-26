@@ -165,3 +165,23 @@ test("expired unbound legacy lease cannot be assumed to belong to a new OAuth gr
   now+=200;
   assert.equal((await integration.takeover(A2,{id:claimed.id,rev:claimed.rev})).approvalRequired,true);
 });
+
+
+test("failed stop verification and transaction rollback do not consume approval", async t => {
+  let now=71_000; const {board,integration}=setup(t,()=>now);
+  const claimed=claim(board,A1,"retry-approval");
+  now+=200;
+  const challenge=await integration.takeover(B,claimed); approve(challenge);
+  const verify=board.verifyStopped;
+  board.verifyStopped=async()=>({executorStopped:false,processTreeStopped:false});
+  await assert.rejects(integration.takeover(B,claimed),/Stop not verified/);
+  assert.equal(fs.existsSync(challenge.approvalFile),true);
+  board.verifyStopped=verify;
+  const consume=board.takeoverApprovals.consume.bind(board.takeoverApprovals);
+  board.takeoverApprovals.consume=(...args)=>{assert.equal(consume(...args),true);throw Error("forced transaction rollback");};
+  await assert.rejects(integration.takeover(B,claimed),/forced transaction rollback/);
+  assert.equal(board.get(claimed.id).owner,whoA);
+  board.takeoverApprovals.consume=consume;
+  assert.equal((await integration.takeover(B,claimed)).owner,whoB);
+  assert.equal(fs.existsSync(challenge.approvalFile),false);
+});

@@ -16,6 +16,7 @@ import { TransferStore } from "../src/tools/transfer.mjs";
 import { ShellRunner } from "../src/tools/shell.mjs";
 import { attachIntegration } from "../src/collab/integration.mjs";
 import { createShutdownCoordinator } from "../src/shutdown.mjs";
+import { recoverUnidentifiedPreviousShell } from "../src/collab/lease-inflight.mjs";
 
 const a = actor("a"), b = actor("b");
 const authA = { mode: "oauth", clientId: "a" };
@@ -378,4 +379,57 @@ test("drain saves a checkpoint and refuses shutdown while a background task oper
   assert.equal(stopped.ok,true);
   assert.equal(closed,true);
   assert.equal(ctx.board.inflightStore.get(operation.id).state,"finished");
+});
+
+
+test("restart abandons browser artifacts but never blindly clears unidentified shell", t => {
+  const ctx=setup(t);
+  const input={taskId:ctx.task.id,owner:a,generation:ctx.task.lease.generation,target:ctx.task.directory};
+  const download=ctx.board.inflightStore.begin({...input,kind:"browser-download"});
+  const trace=ctx.board.inflightStore.begin({...input,kind:"browser-trace"});
+  const shell=ctx.board.inflightStore.begin({...input,kind:"shell",pid:424242});
+  ctx.board.close();
+  const reopened=ctx.makeBoard();
+  let processes=[];
+  const inspector={snapshot:()=>({verifiable:true,processes})};
+  reopened._inflightInspector=inspector;
+  reopened.recoverStartup({inspector});
+  assert.equal(reopened.inflightStore.get(download.id).state,"abandoned");
+  assert.throws(()=>reopened.assertNoInflight(ctx.task,"handoff"),/in-flight/);
+  assert.equal(reopened.inflightStore.get(trace.id).state,"abandoned");
+  assert.equal(reopened.inflightStore.get(shell.id).state,"active");
+  assert.throws(()=>recoverUnidentifiedPreviousShell(reopened.inflightStore,shell.id,inspector),/review required/);
+  processes=[{pid:424242,ppid:1,startTime:"reused"}];
+  const reviewed={verifiedStopped:true,worktreeReviewed:true};
+  assert.throws(()=>recoverUnidentifiedPreviousShell(reopened.inflightStore,shell.id,inspector,reviewed),/still present/);
+  processes=[];
+  assert.equal(recoverUnidentifiedPreviousShell(reopened.inflightStore,shell.id,inspector,reviewed).state,"abandoned");
+  reopened.assertNoInflight(ctx.task,"handoff");
+});
+
+test("shell identity captured at attach, reused PID cannot replace root or add unrelated children", t => {
+  const ctx=setup(t);
+  let processes=[{pid:55111,ppid:process.pid,startTime:"original",name:"shell"},
+    {pid:55112,ppid:55111,startTime:"child",name:"node"}];
+  const guard=new WorktreeWriteGuard(ctx.board,actor,{processInspector:{snapshot:()=>({verifiable:true,processes})}});
+  const handle=ctx.board.inflightStore.begin({taskId:ctx.task.id,owner:a,generation:ctx.task.lease.generation,kind:"shell"});
+  guard.attachShellProcess([handle],55111);
+  assert.equal(ctx.board.inflightStore.get(handle.id).processStartTime,"original");
+  processes=[{pid:55111,ppid:process.pid,startTime:"reused",name:"shell"},
+    {pid:55113,ppid:55111,startTime:"unrelated",name:"node"}];
+  guard.refreshShellProcess([handle],55111);
+  const record=ctx.board.inflightStore.get(handle.id);
+  assert.equal(record.processStartTime,"original");
+  assert.deepEqual(record.childPids.map(c=>c.pid),[55112]);
+  guard.finishShell([handle]);
+  assert.equal(ctx.board.inflightStore.get(handle.id).state,"finished");
+});
+
+
+test("offline shell recovery command refuses a live board lock", t => {
+  const ctx=setup(t);
+  const handle=ctx.board.inflightStore.begin({taskId:ctx.task.id,owner:a,generation:ctx.task.lease.generation,kind:"shell"});
+  assert.throws(()=>execFileSync(process.execPath,["src/collab/lease-inflight.mjs","--recover-shell",ctx.board.home,handle.id,"--verified-stopped","--worktree-reviewed"],
+    {stdio:["ignore","pipe","pipe"],encoding:"utf8"}), e=>/exclusive collaboration/.test(e.stderr));
+  assert.equal(ctx.board.inflightStore.get(handle.id).state,"active");
 });

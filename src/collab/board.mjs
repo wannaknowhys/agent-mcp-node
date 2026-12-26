@@ -95,6 +95,9 @@ export class Board {
   recoverStartup({ inspector = createOsProcessInspector() } = {}) {
     if (this.closed) throw Error("Board is closed");
     if (this.startupRecovered) return;
+    // Old in-memory artifact sessions cannot commit in this instance. Keep
+    // their terminal records for audit, and never clear unknown shell trees.
+    this.inflightStore.abandonPreviousArtifacts();
     // Reuse one lazily acquired OS snapshot across all recovery candidates.
     let snapshot;
     const sharedInspector = { snapshot: () => snapshot ??= inspector.snapshot() };
@@ -172,10 +175,10 @@ export class Board {
     task.spec ??= makeSpec({});
     return sanitizeTaskFields(task);
   }
-  save(task,who,action,changes,note="") {
+  save(task,who,action,changes,note="",beforeCommit=null,inTransaction=false) {
     const safeNote = typeof note === "string" ? redactSecrets(note) : "";
     const next = sanitizeTaskFields({...task,...changes,rev:task.rev+1,updated:new Date().toISOString()});
-    this.db.exec("BEGIN IMMEDIATE");
+    if (!inTransaction) this.db.exec("BEGIN IMMEDIATE");
     try {
       // A busy writer can delay BEGIN past the lease deadline.
       if (["heartbeat","direct","delegate","progress","handoff","complete","cancel"].includes(action))
@@ -212,9 +215,10 @@ export class Board {
           this.db.prepare("DELETE FROM fallback_queue WHERE task=?").run(next.id.toLowerCase());
         } catch { /* fallback_queue table may not be initialized yet */ }
       }
-      this.db.exec("COMMIT");
+      beforeCommit?.();
+      if (!inTransaction) this.db.exec("COMMIT");
       return next;
-    } catch (e) { this.db.exec("ROLLBACK"); throw e; }
+    } catch (e) { if (!inTransaction) this.db.exec("ROLLBACK"); throw e; }
   }
   create(who,{title,requestId,project,...options}) {
     if (project!==PROJECT) throw Error("Ask the owner before adding another project");
@@ -465,17 +469,18 @@ export class Board {
     eligible(t);
     this.assertNoInflight(t,"takeover");
     const sameSession = t.owner===who && (t.lease?.session ?? null)===session;
-    let ownerApprovalVerified=false;
+    let approvalHash=null;
+    const approvalTarget={targetActor:who,targetSession:session};
     if (!sameSession) {
       const record=t.lease?.generation ? this.executionStore.get(t.id,t.lease.generation) : null;
       if (record?.executorType!=="codex") {
-        ownerApprovalVerified=this.takeoverApprovals.consume(t,{targetActor:who,targetSession:session});
-        if (!ownerApprovalVerified)
+        approvalHash=this.takeoverApprovals.validate(t,approvalTarget);
+        if (!approvalHash)
           return this.takeoverApprovals.request(t,{targetActor:who,targetSession:session});
       }
     }
     // Only a server-side verifier may attest to this exact revision. Ignore client flags.
-    const proof=await this.verifyStopped({...structuredClone(t),requestedBy:who,requestedSession:session,ownerApprovalVerified});
+    const proof=await this.verifyStopped({...structuredClone(t),requestedBy:who,requestedSession:session,ownerApprovalVerified:Boolean(approvalHash)});
     if (proof?.executorStopped!==true || proof?.processTreeStopped!==true)
       throw Error("Stop not verified");
     const current=this.leaseTask(who,{id:t.id,rev:t.rev});
@@ -484,8 +489,14 @@ export class Board {
     // direct shell/upload registered meanwhile cannot race the takeover.
     this.assertNoInflight(current,"takeover");
     this.checkout(current);
-    return this.save(current,who,"takeover",{owner:who,state:"claimed",target:null,
-      route:null,model:null,effort:null,lease:newLease(this.clock(),this.leaseMs,undefined,session)});
+    const taken=this.save(current,who,"takeover",{owner:who,state:"claimed",target:null,
+      route:null,model:null,effort:null,lease:newLease(this.clock(),this.leaseMs,undefined,session)},"",
+      approvalHash ? () => {
+        if (!this.takeoverApprovals.consume(current,approvalTarget,approvalHash))
+          throw Error("Takeover approval changed or expired; retry with valid approval");
+      } : null);
+    if (approvalHash) this.takeoverApprovals.cleanup(current,approvalHash);
+    return taken;
   }
   update(who,{id,rev,action,note="",target=null},session=null) {
     const t=this.leaseTask(who,{id,rev});
@@ -583,8 +594,31 @@ export class Board {
         : null;
     periodicTimer?.unref?.();
     controller.signal.addEventListener("abort", () => { if (periodicTimer) clearInterval(periodicTimer); }, { once: true });
+    let runnerLive = false;
+    let runnerChild = null;
+    const renewRunnerLease = () => {
+      if (!runnerLive || runnerChild?.exitCode != null || runnerChild?.signalCode != null ||
+          this.closed || controller.signal.aborted || this.jobs.get(id) !== controller) return;
+      const now = this.clock();
+      if (now - lastHeartbeatAt < minBeatInterval) return;
+      try {
+        const cur = this.get(id);
+        if (cur.state !== "running" || cur.owner !== who || cur.lease?.generation !== next.lease.generation ||
+            (cur.lease?.session ?? null) !== (next.lease?.session ?? null)) return;
+        // The locally tracked child is still running, independent of JSONL
+        // output. Only this exact job/generation may renew after timer delay.
+        this.save(cur,who,"runner-heartbeat",{lease:newLease(now,this.leaseMs,cur.lease.generation,cur.lease.session ?? null)});
+        lastHeartbeatAt = now;
+        try { this.processTracker?.refreshChildren?.(id, next.lease.generation); } catch {}
+      } catch { /* Concurrent revision changes do not grant another job a lease. */ }
+    };
+    const heartbeatTimer = setInterval(renewRunnerLease, minBeatInterval);
+    heartbeatTimer.unref?.();
+    controller.signal.addEventListener("abort",()=>clearInterval(heartbeatTimer),{once:true});
     const runnerHooks = {
       onSpawn: child => {
+        runnerChild = child;
+        runnerLive = Number.isSafeInteger(child?.pid) && child.pid > 0;
         if (this.processTracker) {
           this.processTracker.track(id, next.lease.generation, child, who);
         } else if (Number.isSafeInteger(child?.pid) && child.pid > 0) {
@@ -598,6 +632,7 @@ export class Board {
         }
       },
       onExit: ({ pid, code } = {}) => {
+        runnerLive = false;
         if (this.processTracker) {
           this.processTracker.markExited(id, pid ?? null, {
             generation: next.lease.generation,
@@ -615,16 +650,7 @@ export class Board {
       onActivity: info => {
         if (info?.type) lastEventType = String(info.type);
         if (this.closed || controller.signal.aborted) return;
-        const now = this.clock();
-        if (now - lastHeartbeatAt < minBeatInterval) return;
-        try {
-          this.processTracker?.refreshChildren?.(id, next.lease.generation);
-          const cur = this.get(id);
-          if (cur.state === "running" && cur.owner === who && cur.lease?.generation === next.lease.generation) {
-            this.heartbeat(who, { id, rev: cur.rev }, cur.lease?.session ?? null);
-            lastHeartbeatAt = now;
-          }
-        } catch { /* lease expired or concurrent update; do not crash runner */ }
+        renewRunnerLease();
       },
       onEvent: event => {
         if (event?.type) lastEventType = String(event.type);
@@ -638,6 +664,8 @@ export class Board {
       }
     };
     const finish=(state,result,err=null)=>{
+      runnerLive = false;
+      clearInterval(heartbeatTimer);
       clearTimeout(timer);
       if (periodicTimer) clearInterval(periodicTimer);
       this.jobs.delete(id);

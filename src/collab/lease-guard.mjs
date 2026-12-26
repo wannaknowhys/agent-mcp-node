@@ -336,6 +336,8 @@ export class LeaseExecutionStore {
   }) {
     if (!taskId || !generation || !Number.isSafeInteger(pid) || pid <= 0) return;
     const existing = this.get(taskId, generation);
+    if (existing?.pid != null && (existing.pid !== pid ||
+        (existing.processStartTime && existing.processStartTime !== startTime))) return;
     const mergedChildren = mergeChildren(existing?.childPids ?? [], children);
     const identityJson = identity ? JSON.stringify(identity) : null;
     if (!existing) {
@@ -564,15 +566,16 @@ export function verifyProcessRecordStopped(record, inspector) {
 /**
  * Snapshot a newly spawned child process and persist its verifiable identity & initial children.
  */
-export function inspectAndRecordSpawn(store, inspector, { taskId, generation, owner, pid, now = Date.now() }) {
+export function inspectAndRecordSpawn(store, inspector, { taskId, generation, owner, pid, expectedParentPid = null, now = Date.now() }) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   const snap = inspector.snapshot();
   let startTime = null;
   let identity = { pid };
   let children = [];
   if (snap?.verifiable && Array.isArray(snap.processes)) {
-    const { root, descendants } = collectDescendantEntries(snap.processes, pid, null);
-    if (root) {
+    const existing = store?.get(taskId, generation);
+    const { root, rootMatches, descendants } = collectDescendantEntries(snap.processes, pid, existing?.processStartTime ?? null);
+    if (root && rootMatches && root.startTime && (expectedParentPid === null || root.ppid === expectedParentPid)) {
       startTime = root.startTime ?? null;
       identity = {
         pid: root.pid,
@@ -580,8 +583,8 @@ export function inspectAndRecordSpawn(store, inspector, { taskId, generation, ow
         startTime: root.startTime ?? null,
         name: root.name ?? null,
       };
+      children = descendants;
     }
-    children = descendants;
   }
   store?.recordSpawn({ taskId, generation, owner, pid, startTime, identity, children, now });
   return { pid, startTime, identity, children };
@@ -592,7 +595,7 @@ export function inspectAndRecordSpawn(store, inspector, { taskId, generation, ow
  */
 export function snapshotTrackedChildren(store, inspector, { taskId, generation, now = Date.now() }) {
   const record = store?.get(taskId, generation);
-  if (!record || record.pid === null) return [];
+  if (!record || record.pid === null || !record.processStartTime) return [];
   const snap = inspector.snapshot();
   if (!snap?.verifiable || !Array.isArray(snap.processes)) return [];
   const { descendants } = collectDescendantEntries(snap.processes, record.pid, record.processStartTime);
@@ -603,19 +606,20 @@ export function snapshotTrackedChildren(store, inspector, { taskId, generation, 
 }
 
 /** Capture root identity + descendants for a live pid, or null when unverifiable. */
-export function captureProcessTree(inspector, pid) {
+export function captureProcessTree(inspector, pid, { startTime = null, expectedParentPid = null } = {}) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   const snap = inspector?.snapshot?.();
   if (!snap?.verifiable || !Array.isArray(snap.processes)) return null;
-  const { root, rootMatches, descendants } = collectDescendantEntries(snap.processes, pid, null);
-  if (!root || !rootMatches) return { pid, processStartTime: null, children: descendants, rootAlive: false };
-  return { pid, processStartTime: root.startTime ?? null, children: descendants, rootAlive: true };
+  const { root, rootMatches, descendants } = collectDescendantEntries(snap.processes, pid, startTime);
+  if (!root) return { pid, processStartTime: startTime, children: startTime ? descendants : [], rootAlive: false };
+  if (!rootMatches || !root.startTime || (expectedParentPid !== null && root.ppid !== expectedParentPid)) return null;
+  return { pid, processStartTime: root.startTime, children: descendants, rootAlive: true };
 }
 
 /**
  * Decide whether every registered in-flight operation for a task is stopped.
  * Same-instance uploads are still receiving/committing in this process and
- * always block. Records from a previous server instance: uploads can never
+ * always block. Previous-instance upload/download/trace sessions can never
  * commit (their session is gone) and are pruned; shell trees must be
  * OS-verified stopped with identity, otherwise they block (fail closed).
  * Verified-stopped records are finished as a side effect.
@@ -645,8 +649,8 @@ export function verifyInflightOperationsStopped(store, inspector, taskId) {
       continue;
     }
     // Previous server instance.
-    if (op.kind === "upload") {
-      store.finish(op.id, "abandoned", "server_restarted_upload_session_gone");
+    if (["upload", "browser-download", "browser-trace"].includes(op.kind) && op.pid === null) {
+      store.finish(op.id, "abandoned", `server_restarted_${op.kind}_session_gone`);
       continue;
     }
     if (op.pid === null) {
@@ -976,24 +980,32 @@ export class WorktreeWriteGuard {
 
   attachShellProcess(handles, pid) {
     if (!handles?.length || !Number.isSafeInteger(pid) || pid <= 0) return;
-    // No OS snapshot here: it is slow and short shells exit before it
-    // returns. Identity/children are captured on refresh and at finish.
+    // Persist the PID before inspection; capture identity at spawn, while
+    // parentage can still be verified. Never infer identity from a later PID.
+    for (const handle of handles) this.board.inflightStore?.updateProcess(handle.id, { pid });
+    let captured;
+    try { captured = captureProcessTree(this.inspector, pid, { expectedParentPid: process.pid }); } catch {}
+    if (!captured?.rootAlive || !captured.processStartTime) return;
     for (const handle of handles) {
-      this.board.inflightStore?.updateProcess(handle.id, { pid });
+      this.board.inflightStore?.updateProcess(handle.id, { processStartTime: captured.processStartTime,
+        children: writerChildren(captured.children) });
     }
   }
 
   refreshShellProcess(handles, pid) {
     if (!handles?.length || !Number.isSafeInteger(pid) || pid <= 0) return;
-    const captured = captureProcessTree(this.inspector, pid);
-    if (!captured) return;
+    const captures = new Map();
     for (const handle of handles) {
       const existing = this.board.inflightStore?.get(handle.id);
-      if (!existing || existing.state !== "active") continue;
+      if (!existing || existing.state !== "active" || existing.pid !== pid || !existing.processStartTime) continue;
+      if (!captures.has(existing.processStartTime)) captures.set(existing.processStartTime,
+        captureProcessTree(this.inspector, pid, { startTime: existing.processStartTime }));
+      const captured = captures.get(existing.processStartTime);
+      if (!captured) continue;
       const merged = mergeChildren(writerChildren(existing.childPids), writerChildren(captured.children));
       this.board.inflightStore.updateProcess(handle.id, {
         pid,
-        processStartTime: captured.processStartTime ?? existing.processStartTime,
+        processStartTime: existing.processStartTime,
         children: merged,
       });
     }

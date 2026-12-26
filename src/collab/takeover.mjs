@@ -17,8 +17,8 @@ const sameHash = (a, b) =>
  * project owner approves out of band by placing a JSON file containing the
  * challenge nonce in <collaboration-home>/owner-approvals/<task-id>.json on
  * the local machine. An MCP client's own statement is never authorization.
- * Approval is single-use: the file is atomically renamed before the lease is
- * issued, so concurrent takeover attempts cannot both consume it.
+ * Approval is single-use: the nonce row is deleted in the same SQLite
+ * transaction that issues the lease. The file is cleaned up after commit.
  *
  * Security boundary: this separates ordinary MCP task operations from an
  * owner-local approval action. It is not system-level isolation from a
@@ -87,8 +87,8 @@ export class TakeoverApprovalStore {
     };
   }
 
-  /** Returns true only after atomically consuming a valid approval file. */
-  consume(task, { targetActor, targetSession }) {
+  /** Read-only validation. Returns the nonce hash to bind the later commit. */
+  validate(task, { targetActor, targetSession }) {
     if (!targetSession) return false;
     const row = this.board.db.prepare(`SELECT * FROM takeover_requests
       WHERE task=? AND target_actor=? AND target_session=?`)
@@ -115,13 +115,28 @@ export class TakeoverApprovalStore {
       row.expires_at > now &&
       typeof approval.nonce === "string" && sameHash(hash(approval.nonce), row.nonce_hash);
     if (!valid) return false;
-    const consumed = file + ".consumed-" + row.nonce_hash.slice(0, 16);
-    try {
-      fs.renameSync(file, consumed); // atomic single-use claim
-    } catch { return false; }
-    this.board.db.prepare(`DELETE FROM takeover_requests
+    return row.nonce_hash;
+  }
+
+  // Caller holds the same transaction as the task revision update. A rollback
+  // restores the nonce; a concurrent or changed approval cannot be consumed.
+  consume(task, target, expectedHash) {
+    if (!expectedHash || !sameHash(this.validate(task, target), expectedHash)) return false;
+    return this.board.db.prepare(`DELETE FROM takeover_requests
       WHERE task=? AND target_actor=? AND target_session=? AND nonce_hash=?`)
-      .run(task.id, targetActor, targetSession, row.nonce_hash);
-    return true;
+      .run(task.id, target.targetActor, target.targetSession, expectedHash).changes === 1;
+  }
+
+  cleanup(task, nonceHash) {
+    const file = this.approvalPath(task.id);
+    try {
+      if (fs.realpathSync(this.dir) !== this.dir || fs.realpathSync(file) !== file ||
+          !fs.lstatSync(file).isFile() || fs.lstatSync(file).size > 8192) return;
+      const approval = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (typeof approval?.nonce === "string" && sameHash(hash(approval.nonce), nonceHash)) {
+        fs.renameSync(file, file + ".consumed-" + nonceHash.slice(0, 16));
+      }
+    } catch { /* Stale file cannot authorize another lease: nonce row is gone. */ }
+
   }
 }

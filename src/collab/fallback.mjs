@@ -244,7 +244,7 @@ export class Fallback {
   // Operations staff must verify the original execution stopped and the
   // assignee reviewed the worktree. Releases capacity without duplicate replay,
   // and optionally transitions retryable failures to bounded waiting or MCP evaluation.
-  reconcile(auth, request) {
+  reconcile(auth, request, afterChange=null) {
     fields(request, ["id", "rev", "executionStopped", "worktreeReviewed", "nextAction"]);
     if (request.executionStopped !== true || request.worktreeReviewed !== true) {
       throw Error("Confirm execution stopped and worktree reviewed");
@@ -291,6 +291,6 @@ export class Fallback {
         });
       }
       return transition(entry, {state: "stopped", reason: "manually_reconciled"});
-    });
+    }, afterChange);
   }
 }

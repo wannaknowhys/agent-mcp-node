@@ -38,7 +38,7 @@ export class FallbackQueue {
     return this.db.prepare("DELETE FROM fallback_queue WHERE task=?").run(id.toLowerCase()).changes;
   }
 
-  forTask(auth, {id, rev}, change) {
+  forTask(auth, {id, rev}, change, afterChange=null) {
     const owner = ownerFor(auth);
     if (typeof id !== "string" || !taskIdPattern.test(id) || !Number.isSafeInteger(rev) || rev < 1) {
       throw Error("Invalid task ID or revision");
@@ -57,8 +57,9 @@ export class FallbackQueue {
         const next = {...result.entry, owner};
         this.write.run(id, owner, next.state, next.retryAt ?? null, JSON.stringify(next));
       }
+      const extra = afterChange?.(task, result) ?? {};
       this.db.exec("COMMIT");
-      return {id, ...result.value};
+      return {id, ...result.value, ...extra};
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;

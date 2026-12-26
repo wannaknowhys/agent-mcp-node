@@ -559,3 +559,33 @@ test("reconcile cannot release a dispatch reservation while Board.route is await
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(runs, 1);
 });
+
+
+test("interrupted fallback reconciliation requires verified stop then atomically recovers task and capacity", async t => {
+  let now=50000;
+  let observation={source:"quota",accountKey:"codex_acct_verified_0001",observedAt:now,status:"exhausted",resetAt:now+1000};
+  const start="2026-12-26T00:00:00.000Z";
+  let processes=[{pid:55199,ppid:process.pid,startTime:start,name:"codex.exe"}];
+  const inspector={snapshot:()=>({verifiable:true,processes})};
+  const {board,integration}=setup(t,{clock:()=>now,leaseMs:60000},{getUsage:async()=>observation,processInspector:inspector});
+  const created=board.create(whoA,{project:PROJECT,title:"Interrupted",requestId:"interrupt-reconcile"});
+  const task=board.update(whoA,{id:created.id,rev:created.rev,action:"claim"});
+  await integration.route(authA,{id:task.id,rev:task.rev,complexity:"complex",model:"codex-mini",effort:"high",reason:"queue",prompt:"work"});
+  now+=2000; observation={source:"quota",accountKey:"codex_acct_verified_0001",observedAt:now,status:"available"};
+  assert.ok(integration.fallback.poll(authA,{id:task.id,rev:task.rev},await integration._runtimeContext()).dispatch);
+  const running=board.save(task,whoA,"delegate",{state:"running"});
+  board.executionStore.recordSpawn({taskId:task.id,generation:task.lease.generation,owner:whoA,pid:55199,startTime:start});
+  // Simulate startup recovery while an OS process may still be present.
+  board.recoverStartup({inspector});
+  const interrupted=board.get(running.id);
+  assert.equal(interrupted.state,"interrupted");
+  const args={action:"reconcile",id:task.id,rev:interrupted.rev,executionStopped:true,worktreeReviewed:true};
+  await assert.rejects(integration.queue(authA,args),/still running|not verified/);
+  assert.equal((await integration.queue(authA,{action:"list"})).activeCount,1);
+  processes=[];
+  const result=await integration.queue(authA,args);
+  assert.equal(result.state,"stopped");
+  assert.equal(board.get(task.id).state,"claimed");
+  assert.equal(result.rev,board.get(task.id).rev);
+  assert.equal((await integration.queue(authA,{action:"list"})).activeCount,0);
+});

@@ -47,6 +47,7 @@ export class ProcessTracker {
         generation,
         owner,
         pid,
+        expectedParentPid: child.spawnfile ? process.pid : null,
         now,
       });
     }
@@ -368,11 +369,13 @@ export class CollabIntegration {
     return { accountKey, cli, models, usage };
   }
 
-  _queueTask(who, args, session) {
+  _queueTask(who, args, session, { allowInterrupted = false } = {}) {
     const task = this.board.get(args.id);
     if (task.owner !== who || task.rev !== args.rev) throw Error("Current task owner and revision required");
     requireLeaseSession(task, session);
-    requireActive(task, this.board.clock());
+    if (allowInterrupted && task.state === "interrupted") {
+      if (leaseState(task, this.board.clock()) !== "active") throw Error("Lease inactive; verify before recovery");
+    } else requireActive(task, this.board.clock());
     return task;
   }
 
@@ -840,10 +843,25 @@ export class CollabIntegration {
       return this.fallback.cancel(auth, { id: args.id, rev: args.rev });
     }
     if (action === "reconcile") {
-      const task = this._queueTask(who, args, auth.session);
+      const task = this._queueTask(who, args, auth.session, { allowInterrupted: true });
       this.board.assertNoInflight(task, "fallback reconciliation");
       if (this.pendingDispatches.has(args.id) || this.board.jobs.has(args.id) || this.tracker.isAlive(args.id)) {
         throw Error("Cannot reconcile while local execution is still running");
+      }
+      let recoverInterrupted = null;
+      if (task.state === "interrupted") {
+        const record = this.board.executionStore.get(task.id, task.lease.generation);
+        if (record?.owner !== who || record.executorType !== "codex") throw Error("Interrupted execution identity not verified");
+        const proof = verifyProcessRecordStopped(record, this.tracker.inspector);
+        if (!proof.executorStopped || !proof.processTreeStopped) throw Error("Interrupted executor stop not verified");
+        if (!task.directory) throw Error("Interrupted worktree missing; manual recovery required");
+        this.board.checkout(task); // verify the existing worktree before changing queue/task state
+        recoverInterrupted = current => {
+          if (leaseState(current, this.board.clock()) !== "active") throw Error("Lease inactive; verify before recovery");
+          const recovered = this.board.save(current,who,"reconcile-interrupted",{state:"claimed"},
+            "Previous execution verified stopped; worktree reviewed for fallback reconciliation.",null,true);
+          return {rev: recovered.rev};
+        };
       }
       return this.fallback.reconcile(auth, {
         id: args.id,
@@ -851,7 +869,7 @@ export class CollabIntegration {
         executionStopped: args.executionStopped === true,
         worktreeReviewed: args.worktreeReviewed === true,
         ...(args.nextAction !== undefined ? { nextAction: args.nextAction } : {})
-      });
+      }, recoverInterrupted);
     }
     if (action === "poll") {
       this._queueTask(who, args, auth.session);

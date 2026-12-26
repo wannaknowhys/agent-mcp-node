@@ -80,10 +80,9 @@ test("both stop checks mandatory, one concurrent winner, dirty worktree preserve
   await approveTakeover(board,b,task,sessB);
   await assert.rejects(board.takeover(b,task,sessB),/not verified/);
   proof={processTreeStopped:true};
-  await approveTakeover(board,b,task,sessB);
+  // Failed verification must leave the original approval usable.
   await assert.rejects(board.takeover(b,task,sessB),/not verified/);
   proof=stopped();
-  await approveTakeover(board,b,task,sessB);
   const results=await Promise.allSettled([board.takeover(b,task,sessB),board.takeover(c,task,sessC)]);
   const winners=results.filter(x=>x.status==="fulfilled"&&x.value.owner);
   assert.equal(winners.length,1);
@@ -146,4 +145,22 @@ test("expiry between validation and write rolls back; model lookup cannot race e
   await assert.rejects(board.route(a,{...task,...complex}),/inactive/);
   assert.equal(board.jobs.size,0);
   assert.equal(board.get(task.id).rev,task.rev);
+});
+
+
+test("silent locally spawned runner renews independently; exit stops renewal",async t=>{
+  let hooks,finish; const {board,task,time}=leased(t,{periodicCheckpointMs:0,run:(_payload,_signal,h)=>{
+    hooks=h; h.onSpawn({pid:55111}); return new Promise(r=>{finish=r;});
+  }});
+  const job=await board.route(a,{...task,...complex});
+  await new Promise(r=>setTimeout(r,5));
+  time(1075); await new Promise(r=>setTimeout(r,45));
+  const first=board.get(job.id); assert.equal(first.lease.expiresAt,1175);
+  time(1150); await new Promise(r=>setTimeout(r,45));
+  const second=board.get(job.id); assert.equal(second.lease.expiresAt,1250);
+  hooks.onExit({pid:55111,code:0});
+  time(1251); await new Promise(r=>setTimeout(r,45));
+  assert.equal(board.get(job.id).lease.expiresAt,1250);
+  finish("ok"); await new Promise(r=>setTimeout(r,10));
+  assert.equal(board.get(job.id).state,"review");
 });

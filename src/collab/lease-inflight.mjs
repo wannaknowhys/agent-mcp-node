@@ -7,6 +7,12 @@
 // be OS-verified as stopped before the worktree changes hands.
 
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { acquireBoardInstance } from "./instance-lock.mjs";
+import { createOsProcessInspector, collectDescendantEntries, verifyProcessRecordStoppedFromSnapshot } from "./lease-guard.mjs";
 
 function deserialize(row) {
   let childPids = [];
@@ -101,6 +107,10 @@ export class InflightOperationStore {
   updateProcess(id, { pid = null, processStartTime = null, children = null, detail = undefined, now = null } = {}) {
     const existing = this.get(id);
     if (!existing || existing.state !== "active") return existing;
+    if ((existing.pid !== null && pid !== null && existing.pid !== pid) ||
+        (existing.processStartTime && processStartTime && existing.processStartTime !== processStartTime)) {
+      return existing; // A recorded identity is immutable; never adopt a reused PID.
+    }
     const at = now ?? this.clock();
     this.db
       .prepare(
@@ -136,6 +146,16 @@ export class InflightOperationStore {
     return this.get(id);
   }
 
+  abandonPreviousArtifacts() {
+    const at = this.clock();
+    return this.db.prepare(`UPDATE inflight_operations
+      SET state='abandoned', detail='server_restarted_' || kind || '_session_gone',
+          finished_at=?, updated_at=?
+      WHERE state='active' AND instance_id<>? AND pid IS NULL
+        AND kind IN ('upload','browser-download','browser-trace')`)
+      .run(at, at, this.instanceId).changes;
+  }
+
   listActive(taskId) {
     if (!taskId) return [];
     return this.db
@@ -149,4 +169,51 @@ export class InflightOperationStore {
   hasActive(taskId) {
     return this.listActive(taskId).length > 0;
   }
+}
+
+// Offline operator recovery for the narrow crash window where a shell may
+// have spawned but its creation identity was never persisted. This is not
+// an MCP operation and cannot run against a live board. An absent PID alone
+// is not proof of unobserved orphan descendants: the operator must first
+// independently verify the old process tree and inspect the worktree.
+export function recoverUnidentifiedPreviousShell(store, id, inspector, { verifiedStopped = false, worktreeReviewed = false } = {}) {
+  if (!verifiedStopped || !worktreeReviewed) throw Error("Independent stopped-tree and worktree review required");
+  const op = store.get(id);
+  if (!op || op.state !== "active" || op.kind !== "shell" || op.instanceId === store.instanceId || op.processStartTime) {
+    throw Error("Only a prior-instance active shell without creation identity is eligible");
+  }
+  const snapshot = inspector.snapshot();
+  if (!snapshot?.verifiable || !Array.isArray(snapshot.processes)) throw Error("OS process snapshot unavailable; recovery refused");
+  if (op.pid !== null) {
+    const { root, descendants } = collectDescendantEntries(snapshot.processes, op.pid);
+    if (root || descendants.length) throw Error("Unknown shell PID or descendant still present; recovery refused");
+  }
+  for (const child of op.childPids) {
+    const proof = verifyProcessRecordStoppedFromSnapshot({ pid: child.pid, processStartTime: child.startTime,
+      childPids: [], notStarted: false }, snapshot);
+    if (!proof.executorStopped || !proof.processTreeStopped) throw Error("Recorded child stop not verified; recovery refused");
+  }
+  return store.finish(id, "abandoned", "offline_operator_verified_unknown_shell_stopped_and_worktree_reviewed");
+}
+
+// Usage (service stopped; operator has independently verified the tree):
+// node src/collab/lease-inflight.mjs --recover-shell <collaboration-home> <operation-id> --verified-stopped --worktree-reviewed
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  let lock, db;
+  try {
+    const [mode, home, id, ...flags] = process.argv.slice(2);
+    if (mode !== "--recover-shell" || !home || !id || flags.length !== 2 ||
+        !flags.includes("--verified-stopped") || !flags.includes("--worktree-reviewed")) {
+      throw Error("Usage: --recover-shell <collaboration-home> <operation-id> --verified-stopped --worktree-reviewed");
+    }
+    const canonicalHome = fs.realpathSync(home);
+    if (!fs.statSync(path.join(canonicalHome, "board.sqlite")).isFile()) throw Error("Existing board.sqlite required");
+    lock = acquireBoardInstance(canonicalHome);
+    db = new DatabaseSync(path.join(lock.home, "board.sqlite"));
+    const store = new InflightOperationStore(db, { instanceId: lock.id });
+    const updated = recoverUnidentifiedPreviousShell(store, id, createOsProcessInspector(), { verifiedStopped: true, worktreeReviewed: true });
+    console.log(JSON.stringify({ id: updated.id, state: updated.state, detail: updated.detail }));
+  } catch (error) {
+    console.error(error.message); process.exitCode = 1;
+  } finally { try { db?.close(); } finally { lock?.release(); } }
 }
