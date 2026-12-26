@@ -3,6 +3,8 @@ node_modules/
 
 # Live non-sensitive local config (keep *.example.json tracked)
 config/server.json
+client/mcp_config.json
+client/shots/
 
 # Sensitive credentials directory (keep only templates and .gitkeep)
 secrets/*

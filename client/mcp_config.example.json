@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "mcp-dev": {
+      "url": "https://mcp-dev.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${AGENT_MCP_TOKEN_DEV}"
+      }
+    },
+    "mcp-game": {
+      "url": "https://mcp-game.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${AGENT_MCP_TOKEN_GAME}"
+      }
+    }
+  }
+}
