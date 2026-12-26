@@ -393,3 +393,12 @@ npm test
 - PW-05 was still open in board.sqlite; it was hidden because the board returns only the latest 25 tasks. Claim+handoff refreshed it back into view; still open, PW-04 dependency satisfied.
 - Merge only: not deployed, not restarted, not pushed. Deployment needs a service restart to load the browser tool plus browser config and real-client rendering checks.
 
+## 2026-12-26 R2 review fixes integrated and pushed
+
+- Full read-only review (REV series, reorganized as R2-01..R2-12) completed; R2-01..R2-09 all done. R2-01/04/05 were already on feature/google-owner-oauth (HEAD 590baf0); R2-09 integration chain fast-forwarded onto it: 6222ad3 (R2-02 browser lease/tab queue), 1628a74 (R2-03 browser bounded timeouts), 4bd0c4e (R2-06 Restart-Mcp truthful status/rollback), 78a0296 (R2-07 webfetch/search bounds), a337df6 (R2-08 transfer integrity/audit/redaction), f002cfa (R2-09 deterministic tests).
+- Key fixes: R2-04 strict config validation (NaN/range/bool/unknown keys, no value echo) and dangerous-command confirmation fully off by default with per-instance policy and tool descriptions generated from real config; R2-06 restart build/promotion failures never report SUCCESS, instance freshness verification, rollback recovery, no killing unrelated processes; R2-08 transfer same-family binding, content/hash verification at commit, bounded audit, bare amcp credential redaction across board/audit/WebUI, full permissions unchanged (no read-only scope); R2-09 quota HTTP tests inject deterministic observation (no real Codex spawn), phase2 cleanup and heartbeat fixture fixed without loosening assertions.
+- Full npm test after integration: 316 tests, 313 pass / 0 fail / 3 skipped (native ping-only controller). Restart PowerShell suite and node restart tests pass; isolated browser e2e passes.
+- Deployment state at merge time: live service exposes 26 tools including browser (measured via list-tools); this merge was not deployed or restarted as part of the merge/push step, so the running process may predate the R2-02/03/06/07/08/09 code until the next restart. Verify tool list and behavior after any restart.
+- Remaining open board tasks: R2-10 board long-term maintenance, R2-11 OAuth lifecycle/ops, R2-12 docs/dependency/release checklist, PW-05 optional CDP, UI-03 WebUI board enhancements, UI-04 WebUI controlled write actions.
+
+
