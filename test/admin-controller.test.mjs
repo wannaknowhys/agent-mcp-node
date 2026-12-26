@@ -129,3 +129,45 @@ for (const mode of ["wrong client", "parent exit"]) {
     }
   });
 }
+
+test("owned helper recovers once after timeout without replay or a new elevation prompt", { skip: !windows, timeout: 10000 }, async t => {
+  const launches = [], requests = [], servers = [];
+  const c = new AdminController({
+    maxRestarts: 1, cooldownMs: 60000,
+    launch: async (_, args) => {
+      const script = args.at(-1);
+      const id = script.match(/'([a-f0-9]{32})'/)[1];
+      launches.push(script);
+      const pid = 9000 + launches.length;
+      const server = net.createServer(socket => {
+        socket.on("error", () => {});
+        socket.write(frame({ version: "0.1.0", elevated: true, pid }));
+        let buf = Buffer.alloc(0);
+        socket.on("data", chunk => {
+          buf = Buffer.concat([buf, chunk]);
+          if (buf.length < 4 || buf.length < 4 + buf.readUInt32LE()) return;
+          const req = JSON.parse(buf.subarray(4));
+          buf = Buffer.alloc(0);
+          requests.push(req.method);
+          if (req.method === "ping") socket.write(frame({ jsonrpc: "2.0", id: req.id, result: "pong" }));
+        });
+      });
+      servers.push(server);
+      server.listen(name(id));
+      await once(server, "listening");
+      return { stdout: String(pid) };
+    },
+  });
+  t.after(() => { c.close(); for (const server of servers) server.close(); });
+  await c.start(process.cwd());
+  await assert.rejects(c.rpc("uia-invoke", {}, 80), { code: "CONTROLLER_TIMEOUT" });
+  for (let i = 0; i < 100 && !c.isReady(); i++) await sleep(20);
+  assert.equal(c.ensure().pid, 9002);
+  assert.match(launches[1], /-not \$elevated -and \$true\) \{ exit 43/);
+  assert.deepEqual(requests, ["ping", "uia-invoke", "ping"]);
+  await assert.rejects(c.rpc("uia-invoke", {}, 80), { code: "CONTROLLER_TIMEOUT" });
+  await assert.rejects(c.recover(), { code: "CONTROLLER_RESTART_EXHAUSTED" });
+  assert.equal(launches.length, 2);
+  c.close();
+  await assert.rejects(c.recover(), /unavailable/);
+});

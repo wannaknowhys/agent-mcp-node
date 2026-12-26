@@ -341,7 +341,7 @@ bool parse_optional_hwnd(const JsonValue *obj, bool &has_hwnd, long long &hwnd, 
     has_hwnd = false;
     hwnd = 0;
     const JsonValue *hv = obj ? json_get(obj, "hwnd") : nullptr;
-    if (!hv || json_is_null(hv)) return true;
+    if (!hv || hv->type == 0 /* JSON null */) return true;
     double d = 0;
     if (json_as_num(hv, &d) != 0 || !validate_hwnd_num(d, hwnd)) {
         err = "invalid hwnd: must be an integer between 1 and 4294967295";

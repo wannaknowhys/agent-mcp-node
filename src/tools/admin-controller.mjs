@@ -33,15 +33,6 @@ async function connect(instance) {
   throw disabled();
 }
 
-function defaultTerminateOwned(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return;
-  try {
-    process.kill(pid);
-  } catch {
-    // Only terminates the single PID started/owned by this controller instance.
-  }
-}
-
 export class AdminController {
   #socket;
   #stream;
@@ -50,28 +41,30 @@ export class AdminController {
   #queue = Promise.resolve();
   #root = null;
   #ownedPid = null;
-  #terminateOwned;
+  #launch;
+  #closed = false;
   #maxRestarts;
   #restarts = 0;
   #lastRestartAt = 0;
   #cooldownMs;
   #recovering = null;
 
-  constructor({ terminateOwned = defaultTerminateOwned, maxRestarts = 2, cooldownMs = 30_000 } = {}) {
-    this.#terminateOwned = terminateOwned;
+  constructor({ launch = promisify(execFile), maxRestarts = 2, cooldownMs = 30_000 } = {}) {
+    this.#launch = launch;
     this.#maxRestarts = maxRestarts;
     this.#cooldownMs = cooldownMs;
   }
 
-  async start(root) {
+  async start(root, recovering = false) {
     if (process.platform !== "win32" || this.#socket) throw disabled();
-    this.#root = root;
+    if (this.#closed) throw disabled();
     const instance = randomBytes(16).toString("hex");
     // Hold a read-only handle across verification and ShellExecute. No input from MCP.
     const command = String.raw`
       $ErrorActionPreference = 'Stop'
       $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
       $elevated = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+      if (-not $elevated -and ${recovering ? "$true" : "$false"}) { exit 43 }
       $exe = Join-Path $PWD 'controller-admin.exe'
       $file = [IO.File]::OpenRead($exe)
       try {
@@ -86,7 +79,7 @@ export class AdminController {
     `;
     let pid;
     try {
-      const { stdout } = await promisify(execFile)(
+      const { stdout } = await this.#launch(
         path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
         ["-NoProfile", "-NonInteractive", "-Command", command],
         { cwd: path.join(root, "computer-use"), timeout: 120000, windowsHide: true },
@@ -96,24 +89,28 @@ export class AdminController {
       if (e.code === 42) throw new ControllerError("Controller checksum mismatch.");
       throw new ControllerError("Controller could not start or UAC was cancelled.");
     }
-    this.#ownedPid = pid;
+    if (this.#closed) throw disabled();
     await this.attach(instance, pid);
+    this.#ownedPid = pid;
+    this.#root = root;
   }
 
   async attach(instance, pid) {
     if (!/^[0-9a-f]{32}$/.test(instance) || !Number.isSafeInteger(pid) || pid <= 0 || this.#socket) throw disabled();
-    this.#socket = await connect(instance);
-    this.#socket.on("error", () => this.close());
-    this.#socket.on("end", () => this.close());
+    const socket = await connect(instance);
+    if (this.#closed || this.#socket) { socket.destroy(); throw disabled(); }
+    this.#socket = socket;
+    const disconnected = () => { if (this.#socket === socket) this.#disconnect(); };
+    socket.on("error", disconnected);
+    socket.on("end", disconnected);
     this.#stream = this.#socket[Symbol.asyncIterator]();
     try {
       const hello = await this.#read(5000);
       if (hello.pid !== pid || hello.version !== "0.1.0" || hello.elevated !== true) throw invalid();
       if (await this.#exchange("ping", {}, 5000) !== "pong") throw invalid();
       this.#info = Object.freeze({ pid, version: hello.version, elevated: true, transport: "private-pipe" });
-      this.#restarts = 0;
     } catch (e) {
-      this.close();
+      if (this.#socket === socket) this.#disconnect();
       throw e;
     }
   }
@@ -131,7 +128,7 @@ export class AdminController {
    */
   async recover() {
     if (this.isReady()) return this.#info;
-    if (!this.#root) throw disabled();
+    if (this.#closed || !this.#root) throw disabled();
     if (this.#recovering) return this.#recovering;
     const now = Date.now();
     if (now - this.#lastRestartAt > this.#cooldownMs) {
@@ -146,8 +143,8 @@ export class AdminController {
     this.#restarts += 1;
     this.#lastRestartAt = now;
     this.#recovering = (async () => {
-      this.close({ terminateOwned: true });
-      await this.start(this.#root);
+      this.#disconnect();
+      await this.start(this.#root, true);
       return this.#info;
     })().finally(() => {
       this.#recovering = null;
@@ -159,7 +156,7 @@ export class AdminController {
     let didTimeout = false;
     const timer = setTimeout(() => {
       didTimeout = true;
-      this.close({ terminateOwned: true });
+      this.#disconnect();
     }, timeoutMs);
     try {
       let frame = Buffer.alloc(4), used = 0, header = true;
@@ -186,10 +183,10 @@ export class AdminController {
       }
     } catch (err) {
       if (didTimeout || err?.code === "CONTROLLER_TIMEOUT") {
-        this.close({ terminateOwned: true });
+        this.#disconnect();
         throw timedOut();
       }
-      this.close();
+      this.#disconnect();
       throw disabled();
     } finally {
       clearTimeout(timer);
@@ -205,7 +202,7 @@ export class AdminController {
     this.#socket.write(Buffer.concat([length, data]));
     const res = await this.#read(timeoutMs);
     if (res?.jsonrpc !== "2.0" || res.id !== id || (!res.error && !("result" in res))) {
-      this.close();
+      this.#disconnect();
       throw invalid();
     }
     if (res.error) throw new ControllerError(res.error.message || "Controller operation failed.");
@@ -213,24 +210,39 @@ export class AdminController {
   }
 
   rpc(method, params = {}, timeoutMs = 30000) {
-    const task = this.#queue.then(() => {
+    const socket = this.#socket;
+    const task = this.#queue.then(async () => {
+      if (socket !== this.#socket) throw disabled();
       this.ensure();
-      return this.#exchange(method, params, timeoutMs);
+      const owned = this.#ownedPid === this.#info.pid;
+      try {
+        return await this.#exchange(method, params, timeoutMs);
+      } catch (err) {
+        // Recovery is local and bounded. Never replay an ambiguous action,
+        // start an attached helper, or request a new elevation prompt.
+        if (owned && err.code === "CONTROLLER_TIMEOUT" && !this.#closed) {
+          void this.recover().catch(() => {}); // readiness remains false on failure
+        }
+        throw err;
+      }
     });
     this.#queue = task.catch(() => {});
     return task;
   }
 
-  close({ terminateOwned = false } = {}) {
-    const owned = this.#ownedPid;
+  #disconnect() {
+    // The private helper exits on pipe disconnect or via its native watchdog.
+    // A PID alone is not a safe handle for terminating a process after timeout.
+    this.#ownedPid = null;
     this.#info = undefined;
     const sock = this.#socket;
     this.#socket = undefined;
     this.#stream = undefined;
     sock?.destroy();
-    if (terminateOwned && owned) {
-      this.#ownedPid = null;
-      this.#terminateOwned(owned);
-    }
+  }
+
+  close() {
+    this.#closed = true;
+    this.#disconnect();
   }
 }
