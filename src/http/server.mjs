@@ -57,7 +57,23 @@ function isAllowedHost(req, allowedHosts) {
 function isAllowedOrigin(req, config) {
   const origin = req.headers.origin;
   if (origin === undefined) return true;
-  return origin === config.public_url || (config.allowed_origins ?? []).includes(origin);
+  if (origin === config.public_url || (config.allowed_origins ?? []).includes(origin)) {
+    return true;
+  }
+  if (typeof origin !== "string" || !req.headers.host || typeof req.headers.host !== "string") {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password || parsed.origin !== origin) return false;
+  const expectedProtocol = req.socket?.encrypted ? "https:" : "http:";
+  const requestHost = req.headers.host.trim().toLowerCase();
+  return parsed.protocol === expectedProtocol && parsed.host.toLowerCase() === requestHost;
 }
 
 function applyCorsHeaders(req, res) {

@@ -235,3 +235,33 @@ test("WebUI API lists, filters, inspects, and redacts collaboration tasks", asyn
   });
   assert.equal(missingRes.status, 404);
 });
+
+test("WebUI ES module enforces strict same-origin Origin validation", async (t) => {
+  const { baseUrl, cleanup } = await startServer({ collaboration: false });
+  t.after(cleanup);
+
+  const port = new URL(baseUrl).port;
+
+  // Same-origin Origin -> 200 OK with application/javascript
+  const sameOriginRes = await fetch(`${baseUrl}/ui/app.mjs`, {
+    headers: { Origin: `http://127.0.0.1:${port}` },
+  });
+  assert.equal(sameOriginRes.status, 200);
+  assert.match(sameOriginRes.headers.get("content-type") ?? "", /application\/javascript/);
+
+  // Cross-origin Origin -> 403 Forbidden (invalid_origin)
+  const crossOriginRes = await fetch(`${baseUrl}/ui/app.mjs`, {
+    headers: { Origin: "https://evil.example" },
+  });
+  assert.equal(crossOriginRes.status, 403);
+  const crossOriginBody = await crossOriginRes.json();
+  assert.equal(crossOriginBody.error, "invalid_origin");
+
+  // Scheme-mismatched Origin on plain HTTP -> 403 Forbidden (invalid_origin)
+  const schemeMismatchRes = await fetch(`${baseUrl}/ui/app.mjs`, {
+    headers: { Origin: `https://127.0.0.1:${port}` },
+  });
+  assert.equal(schemeMismatchRes.status, 403);
+  const schemeMismatchBody = await schemeMismatchRes.json();
+  assert.equal(schemeMismatchBody.error, "invalid_origin");
+});
