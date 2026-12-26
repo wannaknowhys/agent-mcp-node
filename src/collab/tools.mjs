@@ -119,12 +119,15 @@ export function registerCollaboration(board, server, register, audit, authContex
     (_, a, auth) => integration.heartbeat(auth, a));
 
   tool("collab_recover",
-    "Read-only inspection of anomalies, expired leases, interrupted or failed tasks, dirty worktrees, and blocked fallback entries.",
+    "Read-only async inspection of anomalies, expired leases, interrupted or failed tasks, dirty worktrees, and blocked fallback entries. Filters candidates before stable cursor pagination and shares one OS process snapshot per batch.",
     {
       id: id.optional(),
-      includeAll: z.boolean().optional()
+      includeAll: z.boolean().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+      cursor: z.string().min(1).max(512).optional(),
+      concurrency: z.number().int().min(1).max(16).optional()
     },
-    (_, a, auth) => integration.recover(auth, a));
+    (_, a, auth) => integration.recoverAsync(auth, a));
 
   tool("collab_takeover",
     "Safely take over an expired task and reuse its existing worktree only after server-side verification confirms the previous executor and process tree have stopped. Never commits or overwrites uncommitted changes.",

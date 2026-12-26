@@ -1,6 +1,6 @@
 import { actor, PROJECT } from "./board.mjs";
 import { codexBinary } from "./catalog.mjs";
-import { CheckpointStore, createCheckpointHooks, inspectWorktree, redactSecrets } from "./checkpoint.mjs";
+import { CheckpointStore, createCheckpointHooks, inspectWorktree, inspectWorktreeAsync, redactSecrets } from "./checkpoint.mjs";
 import { Fallback } from "./fallback.mjs";
 import { ExecutionFailure } from "./fallback-errors.mjs";
 import { leaseState, requireActive, requireActor } from "./lease.mjs";
@@ -10,6 +10,7 @@ import {
   inspectAndRecordSpawn,
   snapshotTrackedChildren,
   verifyProcessRecordStopped,
+  verifyProcessRecordStoppedFromSnapshot,
 } from "./lease-guard.mjs";
 import { routeOptions } from "./spec.mjs";
 import { detectCodexAccountKey, quotaStatus } from "./usage.mjs";
@@ -87,6 +88,54 @@ export class ProcessTracker {
     if (!entry) return;
     if (pid !== null && entry.pid !== null && entry.pid !== pid) return;
     entry.exited = true;
+  }
+
+  isAliveWithSnapshot(taskId, generation = null, sharedSnapshot = null) {
+    const gen = generation ?? this.active.get(taskId)?.generation ?? null;
+    if (this.store) {
+      const record = gen ? this.store.get(taskId, gen) : this.store.getLatest(taskId);
+      if (record && record.executorType === "codex") {
+        if (record.pid === null) {
+          const alive = record.exitedAt === null && !record.notStarted;
+          return {
+            alive,
+            verified: record.notStarted || record.exitedAt !== null,
+            reason: record.notStarted ? "codex_not_started" : (alive ? "missing_process_identity" : "codex_exited"),
+          };
+        }
+        const verdict = sharedSnapshot
+          ? verifyProcessRecordStoppedFromSnapshot(record, sharedSnapshot)
+          : verifyProcessRecordStopped(record, this.inspector);
+        const verified = sharedSnapshot
+          ? Boolean(sharedSnapshot.verifiable && verdict.reason !== "unverifiable_process_start_time" && verdict.reason !== "live_pid_unverifiable_start_time")
+          : verdict.reason !== "os_inspection_unverifiable";
+        return {
+          alive: verified ? !(verdict.executorStopped && verdict.processTreeStopped) : null,
+          verified,
+          reason: verdict.reason,
+        };
+      }
+    }
+    const entry = this.active.get(taskId);
+    if (!entry) return { alive: false, verified: true, reason: "no_tracked_process" };
+    if (entry.pid === null) return { alive: !entry.exited, verified: true, reason: entry.exited ? "exited" : "active_no_pid" };
+    const record = {
+      pid: entry.pid,
+      processStartTime: entry.startTime,
+      childPids: [],
+      notStarted: false,
+    };
+    const verdict = sharedSnapshot
+      ? verifyProcessRecordStoppedFromSnapshot(record, sharedSnapshot)
+      : verifyProcessRecordStopped(record, this.inspector);
+    const verified = sharedSnapshot
+      ? Boolean(sharedSnapshot.verifiable && verdict.reason !== "unverifiable_process_start_time" && verdict.reason !== "live_pid_unverifiable_start_time")
+      : verdict.reason !== "os_inspection_unverifiable";
+    return {
+      alive: verified ? !(verdict.executorStopped && verdict.processTreeStopped) : null,
+      verified,
+      reason: verdict.reason,
+    };
   }
 
   isAlive(taskId, generation = null) {
@@ -170,6 +219,50 @@ function summarizeTask(task, now) {
     branch: task.branch ?? null,
     updated: task.updated ?? null
   };
+}
+
+const DEFAULT_RECOVER_LIMIT = 25;
+const MAX_RECOVER_LIMIT = 100;
+const DEFAULT_RECOVER_CONCURRENCY = 4;
+const MAX_RECOVER_CONCURRENCY = 16;
+
+function encodeRecoverCursor({ updated, id, includeAll }) {
+  return Buffer.from(JSON.stringify({ v: 1, updated: updated ?? "", id, includeAll: Boolean(includeAll) }), "utf8")
+    .toString("base64url");
+}
+
+function decodeRecoverCursor(raw, includeAll) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw !== "string") throw Error("Invalid recover cursor");
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+  } catch {
+    throw Error("Invalid recover cursor");
+  }
+  if (!parsed || parsed.v !== 1 || typeof parsed.id !== "string" || typeof parsed.updated !== "string") {
+    throw Error("Invalid recover cursor");
+  }
+  if (Boolean(parsed.includeAll) !== Boolean(includeAll)) {
+    throw Error("Recover cursor does not match includeAll option");
+  }
+  return parsed;
+}
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 export class CollabIntegration {
@@ -357,10 +450,10 @@ export class CollabIntegration {
     };
   }
 
-  _inspectAnomalies(task, who, now) {
+  _buildAnomalyReport(task, who, now, { processCheck, worktree }) {
     const lState = leaseState(task, now);
     const liveJob = this.board.jobs.has(task.id);
-    const processAlive = this.tracker.isAlive(task.id, task.lease?.generation ?? null);
+    const processAlive = processCheck.verified ? processCheck.alive : null;
     const execRecord = task.lease?.generation
       ? this.board.executionStore?.get(task.id, task.lease.generation) ?? null
       : null;
@@ -372,15 +465,15 @@ export class CollabIntegration {
     if (task.state === "failed") anomalies.push("failed");
     if (task.state === "stopped") anomalies.push("stopped");
     if (task.state === "running" && !liveJob) anomalies.push("running_without_local_job");
+    if (!processCheck.verified) anomalies.push("process_unverified");
     if (fb?.state === "blocked") anomalies.push("fallback_blocked");
     if (fb?.state === "waiting") anomalies.push("fallback_waiting");
 
-    let worktree = null;
     let isDirty = false;
-    if (task.directory) {
-      worktree = inspectWorktree(task.directory);
+    if (task.directory && worktree) {
       isDirty = worktree.status === "collected" && Array.isArray(worktree.all) && worktree.all.length > 0;
       if (worktree.status === "missing") anomalies.push("missing_worktree");
+      else if (worktree.status === "unverified") anomalies.push("worktree_unverified");
       else if (isDirty) anomalies.push("worktree_dirty");
     }
 
@@ -388,17 +481,20 @@ export class CollabIntegration {
     const latestCheckpoint = latest?.checkpoint ?? null;
     let recommendedAction = "none";
     const canSelfReconnect = execRecord?.executorType === "web_ai" && task.owner === who;
-    const canCodexTakeover = execRecord?.executorType === "codex" && !processAlive;
+    const canCodexTakeover = execRecord?.executorType === "codex" && processCheck.verified && processAlive === false;
     if (
       lState === "expired" &&
       !liveJob &&
-      !processAlive &&
+      processCheck.verified &&
+      processAlive === false &&
       task.state !== "running" &&
       task.directory &&
       task.project === PROJECT &&
       (canSelfReconnect || canCodexTakeover)
     ) {
       recommendedAction = task.owner === who ? "resume_or_takeover" : "takeover";
+    } else if (!processCheck.verified || worktree?.status === "unverified") {
+      recommendedAction = "manual_verify";
     } else if (fb?.state === "blocked" && task.owner === who) {
       recommendedAction = "reconcile_fallback";
     } else if (task.state === "interrupted" || task.state === "failed" || task.state === "stopped") {
@@ -414,6 +510,7 @@ export class CollabIntegration {
       anomalies,
       liveJob,
       processAlive,
+      processCheck,
       worktree,
       latestCheckpoint: latestCheckpoint ? {
         seq: latestCheckpoint.seq,
@@ -434,6 +531,89 @@ export class CollabIntegration {
     };
   }
 
+  _inspectAnomalies(task, who, now, { sharedSnapshot = null } = {}) {
+    const processCheck = this.tracker.isAliveWithSnapshot(task.id, task.lease?.generation ?? null, sharedSnapshot);
+    const worktree = task.directory ? inspectWorktree(task.directory) : null;
+    return this._buildAnomalyReport(task, who, now, { processCheck, worktree });
+  }
+
+  async _inspectAnomaliesAsync(task, who, now, { sharedSnapshot = null, scanTimeoutMs = undefined } = {}) {
+    const processCheck = this.tracker.isAliveWithSnapshot(task.id, task.lease?.generation ?? null, sharedSnapshot);
+    const worktree = task.directory
+      ? await inspectWorktreeAsync(task.directory, scanTimeoutMs ? { timeoutMs: scanTimeoutMs } : {})
+      : null;
+    return this._buildAnomalyReport(task, who, now, { processCheck, worktree });
+  }
+
+  async _captureBatchProcessSnapshot(timeoutMs) {
+    const inspector = this.tracker?.inspector;
+    if (!inspector) {
+      return { verifiable: false, processes: [], error: "inspector_unavailable" };
+    }
+    try {
+      if (typeof inspector.snapshotAsync === "function") {
+        const snap = await inspector.snapshotAsync(timeoutMs ? { timeoutMs } : {});
+        return snap && typeof snap === "object"
+          ? snap
+          : { verifiable: false, processes: [], error: "empty_snapshot" };
+      }
+      if (typeof inspector.snapshot === "function") {
+        const snap = inspector.snapshot();
+        return snap && typeof snap === "object"
+          ? snap
+          : { verifiable: false, processes: [], error: "empty_snapshot" };
+      }
+      return { verifiable: false, processes: [], error: "snapshot_unsupported" };
+    } catch (err) {
+      return { verifiable: false, processes: [], error: err?.message ?? "os_inspection_failed" };
+    }
+  }
+
+  _queryRecoverCandidates({ includeAll = false, limit = DEFAULT_RECOVER_LIMIT, cursor = null }) {
+    const decoded = decodeRecoverCursor(cursor, includeAll);
+    const effectiveLimit = Number.isSafeInteger(limit)
+      ? Math.max(1, Math.min(limit, MAX_RECOVER_LIMIT))
+      : DEFAULT_RECOVER_LIMIT;
+
+    const baseWhere = includeAll
+      ? "1=1"
+      : "json_extract(body, '$.state') NOT IN ('done', 'cancelled', 'open')";
+
+    const totalCandidates = this.board.db
+      .prepare(`SELECT COUNT(*) AS count FROM tasks WHERE ${baseWhere}`)
+      .get().count;
+
+    const whereClause = decoded
+      ? `${baseWhere} AND (COALESCE(json_extract(body, '$.updated'), '') < ? OR (COALESCE(json_extract(body, '$.updated'), '') = ? AND id < ?))`
+      : baseWhere;
+
+    const sql = `SELECT id, COALESCE(json_extract(body, '$.updated'), '') AS updated, body
+      FROM tasks
+      WHERE ${whereClause}
+      ORDER BY COALESCE(json_extract(body, '$.updated'), '') DESC, id DESC
+      LIMIT ?`;
+
+    const params = decoded
+      ? [decoded.updated, decoded.updated, decoded.id, effectiveLimit + 1]
+      : [effectiveLimit + 1];
+
+    const rows = this.board.db.prepare(sql).all(...params);
+    const hasMore = rows.length > effectiveLimit;
+    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
+    const last = pageRows[pageRows.length - 1] ?? null;
+    const nextCursor = hasMore && last
+      ? encodeRecoverCursor({ updated: last.updated, id: last.id, includeAll })
+      : null;
+
+    return {
+      pageRows,
+      totalCandidates,
+      hasMore,
+      nextCursor,
+      limit: effectiveLimit,
+    };
+  }
+
   recover(authOrClientId, args = {}) {
     const who = actorFromAuth(authOrClientId);
     const now = this.board.clock();
@@ -445,22 +625,77 @@ export class CollabIntegration {
         ...this._inspectAnomalies(task, who, now)
       };
     }
-    const rows = this.board.db.prepare("SELECT body FROM tasks ORDER BY json_extract(body,'$.updated') DESC LIMIT 50").all();
-    const items = [];
-    for (const { body } of rows) {
-      const task = JSON.parse(body);
-      if (!args?.includeAll && (task.state === "done" || task.state === "cancelled" || task.state === "open")) {
-        continue;
-      }
-      const report = this._inspectAnomalies(task, who, now);
-      if (args?.includeAll || report.anomalies.length > 0) {
-        items.push(report);
-      }
+    return this.recoverAsync(authOrClientId, args);
+  }
+
+  async recoverAsync(authOrClientId, args = {}) {
+    const who = actorFromAuth(authOrClientId);
+    const now = this.board.clock();
+    const scanTimeoutMs = Number.isFinite(args?.scanTimeoutMs) && args.scanTimeoutMs > 0
+      ? Math.floor(args.scanTimeoutMs)
+      : undefined;
+
+    if (args?.id) {
+      const task = this.board.get(args.id);
+      const sharedSnapshot = await this._captureBatchProcessSnapshot(scanTimeoutMs);
+      const report = await this._inspectAnomaliesAsync(task, who, now, { sharedSnapshot, scanTimeoutMs });
+      return {
+        you: who,
+        checkedAt: new Date(now).toISOString(),
+        snapshot: {
+          verifiable: Boolean(sharedSnapshot?.verifiable),
+          processCount: Array.isArray(sharedSnapshot?.processes) ? sharedSnapshot.processes.length : 0,
+          ...(sharedSnapshot?.error ? { error: String(sharedSnapshot.error).slice(0, 160) } : {}),
+        },
+        ...report
+      };
     }
+
+    const includeAll = args?.includeAll === true;
+    const concurrency = Number.isSafeInteger(args?.concurrency)
+      ? Math.max(1, Math.min(args.concurrency, MAX_RECOVER_CONCURRENCY))
+      : DEFAULT_RECOVER_CONCURRENCY;
+
+    const { pageRows, totalCandidates, hasMore, nextCursor, limit } = this._queryRecoverCandidates({
+      includeAll,
+      limit: args?.limit,
+      cursor: args?.cursor,
+    });
+
+    // Capture a single OS process snapshot shared across the entire batch.
+    const sharedSnapshot = pageRows.length > 0
+      ? await this._captureBatchProcessSnapshot(scanTimeoutMs)
+      : { verifiable: true, processes: [] };
+
+    const tasks = pageRows.map((r) => JSON.parse(r.body));
+    const reports = await mapWithConcurrency(
+      tasks,
+      concurrency,
+      (task) => this._inspectAnomaliesAsync(task, who, now, { sharedSnapshot, scanTimeoutMs }),
+    );
+
+    const anomalies = includeAll ? reports : reports.filter((r) => r.anomalies.length > 0);
+    const unverifiedCount = reports.filter(
+      (r) => !r.processCheck?.verified || r.worktree?.status === "unverified",
+    ).length;
+
     return {
       you: who,
       checkedAt: new Date(now).toISOString(),
-      anomalies: items
+      includeAll,
+      limit,
+      concurrency,
+      scannedCount: pageRows.length,
+      totalCandidates,
+      hasMore,
+      nextCursor,
+      unverifiedCount,
+      snapshot: {
+        verifiable: Boolean(sharedSnapshot?.verifiable),
+        processCount: Array.isArray(sharedSnapshot?.processes) ? sharedSnapshot.processes.length : 0,
+        ...(sharedSnapshot?.error ? { error: String(sharedSnapshot.error).slice(0, 160) } : {}),
+      },
+      anomalies,
     };
   }
 

@@ -1,11 +1,14 @@
 // Persistent lease execution tracking, OS-verified stop proof, and task worktree write protection.
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { leaseState } from "./lease.mjs";
 import { ToolError } from "../tools/workspace.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const IS_WIN = process.platform === "win32";
 
@@ -64,6 +67,62 @@ export function isPathWithin(targetPath, parentPath) {
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+const WIN_PROCESS_SNAPSHOT_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$list = @(Get-CimInstance Win32_Process | ForEach-Object {",
+  "  $cd = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { $null }",
+  "  [PSCustomObject]@{ pid = [int]$_.ProcessId; ppid = [int]$_.ParentProcessId; startTime = $cd; name = $_.Name }",
+  "})",
+  "$list | ConvertTo-Json -Compress -Depth 2",
+].join("; ");
+
+function parseWindowsProcessSnapshot(rawOutput) {
+  const raw = String(rawOutput ?? "").trim();
+  if (!raw) return { verifiable: false, processes: [], error: "empty_snapshot" };
+  const parsed = JSON.parse(raw);
+  const arr = Array.isArray(parsed) ? parsed : [parsed];
+  const processes = arr
+    .filter((p) => p && Number.isSafeInteger(p.pid) && p.pid > 0)
+    .map((p) => ({
+      pid: p.pid,
+      ppid: Number.isSafeInteger(p.ppid) ? p.ppid : 0,
+      startTime: typeof p.startTime === "string" && p.startTime ? p.startTime : null,
+      name: typeof p.name === "string" ? p.name : null,
+    }));
+  return { verifiable: true, processes };
+}
+
+function parsePosixProcessSnapshot(rawOutput) {
+  const raw = String(rawOutput ?? "");
+  const processes = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const m = line
+      .trim()
+      .match(/^(\d+)\s+(\d+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+    processes.push({
+      pid,
+      ppid: Number.isSafeInteger(ppid) ? ppid : 0,
+      startTime: m[3].trim(),
+      name: m[4].trim(),
+    });
+  }
+  return { verifiable: processes.length > 0, processes };
+}
+
+function classifySnapshotError(err) {
+  if (err?.killed || err?.code === "ETIMEDOUT" || /timed?\s*out/i.test(String(err?.message ?? ""))) {
+    return "os_inspection_timeout";
+  }
+  if (err?.code === "EACCES" || err?.code === "EPERM") {
+    return "os_inspection_permission_denied";
+  }
+  return err?.message ?? "os_inspection_failed";
+}
+
 /**
  * Default OS process snapshot inspector.
  * Returns { verifiable: boolean, processes: Array<{ pid, ppid, startTime, name }>, error?: string }.
@@ -73,17 +132,9 @@ export function createOsProcessInspector() {
     snapshot() {
       try {
         if (IS_WIN) {
-          const psScript = [
-            "$ErrorActionPreference = 'Stop'",
-            "$list = @(Get-CimInstance Win32_Process | ForEach-Object {",
-            "  $cd = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { $null }",
-            "  [PSCustomObject]@{ pid = [int]$_.ProcessId; ppid = [int]$_.ParentProcessId; startTime = $cd; name = $_.Name }",
-            "})",
-            "$list | ConvertTo-Json -Compress -Depth 2",
-          ].join("; ");
           const raw = execFileSync(
             "powershell.exe",
-            ["-NoProfile", "-NonInteractive", "-Command", psScript],
+            ["-NoProfile", "-NonInteractive", "-Command", WIN_PROCESS_SNAPSHOT_SCRIPT],
             {
               encoding: "utf8",
               timeout: 10_000,
@@ -91,19 +142,8 @@ export function createOsProcessInspector() {
               maxBuffer: 8 * 1024 * 1024,
               stdio: ["ignore", "pipe", "pipe"],
             },
-          ).trim();
-          if (!raw) return { verifiable: false, processes: [], error: "empty_snapshot" };
-          const parsed = JSON.parse(raw);
-          const arr = Array.isArray(parsed) ? parsed : [parsed];
-          const processes = arr
-            .filter((p) => p && Number.isSafeInteger(p.pid) && p.pid > 0)
-            .map((p) => ({
-              pid: p.pid,
-              ppid: Number.isSafeInteger(p.ppid) ? p.ppid : 0,
-              startTime: typeof p.startTime === "string" && p.startTime ? p.startTime : null,
-              name: typeof p.name === "string" ? p.name : null,
-            }));
-          return { verifiable: true, processes };
+          );
+          return parseWindowsProcessSnapshot(raw);
         }
 
         const raw = execFileSync("ps", ["-eo", "pid=,ppid=,lstart=,comm="], {
@@ -112,28 +152,46 @@ export function createOsProcessInspector() {
           maxBuffer: 8 * 1024 * 1024,
           stdio: ["ignore", "pipe", "pipe"],
         });
-        const processes = [];
-        for (const line of raw.split(/\r?\n/)) {
-          const m = line
-            .trim()
-            .match(/^(\d+)\s+(\d+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/);
-          if (!m) continue;
-          const pid = Number(m[1]);
-          const ppid = Number(m[2]);
-          if (!Number.isSafeInteger(pid) || pid <= 0) continue;
-          processes.push({
-            pid,
-            ppid: Number.isSafeInteger(ppid) ? ppid : 0,
-            startTime: m[3].trim(),
-            name: m[4].trim(),
-          });
-        }
-        return { verifiable: processes.length > 0, processes };
+        return parsePosixProcessSnapshot(raw);
       } catch (err) {
         return {
           verifiable: false,
           processes: [],
-          error: err?.message ?? "os_inspection_failed",
+          error: classifySnapshotError(err),
+        };
+      }
+    },
+
+    async snapshotAsync({ timeoutMs } = {}) {
+      const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.floor(timeoutMs)
+        : (IS_WIN ? 10_000 : 5_000);
+      try {
+        if (IS_WIN) {
+          const { stdout } = await execFileAsync(
+            "powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-Command", WIN_PROCESS_SNAPSHOT_SCRIPT],
+            {
+              encoding: "utf8",
+              timeout: effectiveTimeout,
+              windowsHide: true,
+              maxBuffer: 8 * 1024 * 1024,
+            },
+          );
+          return parseWindowsProcessSnapshot(stdout);
+        }
+
+        const { stdout } = await execFileAsync("ps", ["-eo", "pid=,ppid=,lstart=,comm="], {
+          encoding: "utf8",
+          timeout: effectiveTimeout,
+          maxBuffer: 8 * 1024 * 1024,
+        });
+        return parsePosixProcessSnapshot(stdout);
+      } catch (err) {
+        return {
+          verifiable: false,
+          processes: [],
+          error: classifySnapshotError(err),
         };
       }
     },
@@ -414,10 +472,10 @@ function deserializeExecutionRow(row) {
 }
 
 /**
- * Evaluate whether a tracked process and its entire descendant tree are verifiably stopped.
- * Fail-closed on any missing identity or OS inspection error.
+ * Evaluate whether a tracked process and its entire descendant tree are verifiably stopped
+ * using an already-captured OS process snapshot. Fail-closed on missing identity or bad snapshot.
  */
-export function verifyProcessRecordStopped(record, inspector) {
+export function verifyProcessRecordStoppedFromSnapshot(record, snap) {
   if (!record) {
     return { executorStopped: false, processTreeStopped: false, reason: "missing_execution_record" };
   }
@@ -433,7 +491,6 @@ export function verifyProcessRecordStopped(record, inspector) {
     return { executorStopped: false, processTreeStopped: false, reason: "unverifiable_process_start_time" };
   }
 
-  const snap = inspector.snapshot();
   if (!snap || snap.verifiable !== true || !Array.isArray(snap.processes)) {
     return {
       executorStopped: false,
@@ -477,6 +534,27 @@ export function verifyProcessRecordStopped(record, inspector) {
   }
 
   return { executorStopped: true, processTreeStopped: true, reason: "process_tree_verified_stopped" };
+}
+
+/**
+ * Evaluate whether a tracked process and its entire descendant tree are verifiably stopped.
+ * Fail-closed on any missing identity or OS inspection error.
+ */
+export function verifyProcessRecordStopped(record, inspector) {
+  if (!record) {
+    return { executorStopped: false, processTreeStopped: false, reason: "missing_execution_record" };
+  }
+  if (record.notStarted && record.pid === null) {
+    return { executorStopped: true, processTreeStopped: true, reason: "codex_not_started" };
+  }
+  if (record.pid === null) {
+    return { executorStopped: false, processTreeStopped: false, reason: "missing_process_identity" };
+  }
+  if (!record.processStartTime) {
+    return { executorStopped: false, processTreeStopped: false, reason: "unverifiable_process_start_time" };
+  }
+  const snap = inspector.snapshot();
+  return verifyProcessRecordStoppedFromSnapshot(record, snap);
 }
 
 /**
