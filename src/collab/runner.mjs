@@ -1,8 +1,21 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { codexBinary } from "./catalog.mjs";
+import { classifyExecutionFailure, ExecutionFailure } from "./fallback-errors.mjs";
 
-export function runCodex(task, signal, binary = codexBinary()) {
+export function runCodex(task, signal, binary, spawnProcess = spawn) {
+  if (signal.aborted) {
+    const {kind} = classifyExecutionFailure(signal.reason);
+    return Promise.reject(new ExecutionFailure(kind, {notStarted: true}));
+  }
+  if (binary === undefined) {
+    try {
+      binary = codexBinary();
+    } catch {
+      return Promise.reject(new ExecutionFailure("cli_unavailable", {notStarted: true}));
+    }
+  }
   const args = ["exec","--ignore-user-config","--ephemeral","--sandbox","workspace-write",
     "--model", task.model, "--effort", task.effort,
     "-c","sandbox_workspace_write.exclude_tmpdir_env_var=true",
@@ -19,11 +32,13 @@ export function runCodex(task, signal, binary = codexBinary()) {
     if (process.env[key]) env[key] = process.env[key];
   }
   return new Promise((resolve,reject) => {
-    signal.throwIfAborted();
-    const child = spawn(binary, args, {
-      cwd:task.directory, env, windowsHide:true, shell:false, stdio:["pipe","pipe","ignore"]
+    const child = spawnProcess(binary, args, {
+      cwd:task.directory, env, windowsHide:true, shell:false, stdio:["pipe","pipe","pipe"]
     });
     let reply = "", completed = false, failed = false;
+    let diagnostic, stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", text => { stderr = (stderr + text).slice(-8192); });
     const stop = () => {
       if (!child.pid || child.exitCode !== null) return;
       if (process.platform === "win32") {
@@ -40,17 +55,34 @@ export function runCodex(task, signal, binary = codexBinary()) {
         const e = JSON.parse(line);
         if (e.type === "turn.completed") completed = true;
         if (e.type === "turn.failed") failed = true;
+        if (e.type === "turn.failed" || e.type === "error") {
+          const info = e.error ?? e;
+          const failure = classifyExecutionFailure({
+            code: info.code ?? info.codex_error_info ?? info.codexErrorInfo,
+            message: info.message
+          });
+          if (!diagnostic || failure.kind !== "execution_failed") diagnostic = failure;
+        }
         if (e.type === "item.completed" && e.item?.type === "agent_message" && e.item.phase !== "commentary")
           reply = String(e.item.text).slice(0,12000);
       } catch { /* No raw events, commands or environment data on the shared board. */ }
     });
     child.stdin.on("error", () => { failed = true; });
-    child.once("error", () => reject(Error("Codex CLI launch failed")));
+    child.once("error", error => {
+      // ENOENT can refer to the working directory as well as the executable.
+      const missingCli = error.code === "ENOENT" && error.path === binary &&
+        typeof task.directory === "string" && existsSync(task.directory);
+      const kind = missingCli ? "cli_unavailable" : classifyExecutionFailure(error).kind;
+      reject(new ExecutionFailure(kind, {notStarted: !child.pid}));
+    });
     child.once("close", code => {
       signal.removeEventListener("abort",stop);
-      if (signal.aborted) return reject(Error("Codex stopped"));
-      if (code !== 0 || !completed || failed || !reply)
-        return reject(Error("Codex did not complete. Check login, quota, model and sandbox locally."));
+      if (signal.aborted) return reject(new ExecutionFailure(classifyExecutionFailure(signal.reason).kind));
+      if (code !== 0 || !completed || failed || !reply) {
+        const failure = diagnostic?.kind !== "execution_failed" && diagnostic
+          ? diagnostic : classifyExecutionFailure(stderr);
+        return reject(failure);
+      }
       resolve(reply);
     });
     child.stdin.end([
