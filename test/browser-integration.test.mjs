@@ -232,7 +232,7 @@ test("dual OAuth clients share one manager across stateless requests; ordinary t
   assert.equal(missingTab.code, "INVALID_ARGUMENT");
 
   const connect = await browser(tokenA, "connect", {});
-  assert.equal(connect.code, "UNSUPPORTED");
+  assert.equal(connect.code, "INVALID_ARGUMENT");
 });
 
 test("task-bound tab: owner/session/lease enforced, board handoff rejects old session, download commit + in-flight blocks handoff", async (t) => {
