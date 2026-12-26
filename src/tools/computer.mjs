@@ -28,7 +28,23 @@ const UIA_MAX_NODES = 2000;
 const UIA_DEFAULT_MAX_RESULTS = 20;
 const UIA_MAX_RESULTS = 100;
 const UIA_MAX_TEXT_CHARS = 500;
+const UIA_MAX_HWND = 0xffff_ffff;
 const UIA_TEXT_FIELDS = new Set(["name", "value", "automationId", "className"]);
+const UIA_ELEMENT_FIELDS = new Set([
+  "name",
+  "controlType",
+  "automationId",
+  "className",
+  "rect",
+  "enabled",
+  "offscreen",
+  "focused",
+  "isPassword",
+  "patterns",
+  "runtimeId",
+  "nameTruncated",
+  "value",
+]);
 const UIA_UNKNOWN_METHOD_RE = /\b(unknown method|method not found|unsupported method|not implemented)\b|-32601/i;
 
 export const COMPUTER_OPS = Object.freeze([
@@ -72,19 +88,35 @@ const UIA_OPS_SET = new Set([
 ]);
 
 export class ControllerError extends ToolError {
-  constructor(message) {
+  constructor(message, { code = null, retryable = false, unknownOutcome = false, details = null } = {}) {
     super(message);
     this.name = "ControllerError";
+    if (code) this.code = code;
+    this.retryable = Boolean(retryable);
+    this.unknownOutcome = Boolean(unknownOutcome);
+    if (details) this.details = details;
   }
 }
 
 export class ControllerManager {
-  constructor(exePath, { host = DEFAULT_CONTROLLER_HOST, port = DEFAULT_CONTROLLER_PORT } = {}) {
+  constructor(
+    exePath,
+    {
+      host = DEFAULT_CONTROLLER_HOST,
+      port = DEFAULT_CONTROLLER_PORT,
+      maxRestarts = 3,
+      restartCooldownMs = 30_000,
+    } = {},
+  ) {
     this.exePath = exePath || "";
     this.host = host;
     this.port = port;
     this._proc = null;
     this._ensuring = null;
+    this._restartAttempts = 0;
+    this._lastRestartAt = 0;
+    this._maxRestarts = maxRestarts;
+    this._restartCooldownMs = restartCooldownMs;
   }
 
   _isProcAlive() {
@@ -116,6 +148,7 @@ export class ControllerManager {
 
   async _ensureInner() {
     if (await this._ping(2000)) {
+      this._restartAttempts = 0;
       return { pid: this._pid(), started: false };
     }
 
@@ -126,12 +159,26 @@ export class ControllerManager {
       throw new ControllerError(`controller exe not found: ${this.exePath}`);
     }
 
+    const now = Date.now();
+    if (now - this._lastRestartAt > this._restartCooldownMs) {
+      this._restartAttempts = 0;
+    }
+    if (this._restartAttempts >= this._maxRestarts) {
+      throw new ControllerError(
+        `controller restart limit reached (${this._maxRestarts}); refusing automatic respawn`,
+        { code: "CONTROLLER_RESTART_EXHAUSTED", retryable: false },
+      );
+    }
+    this._restartAttempts += 1;
+    this._lastRestartAt = now;
+
     if (this._isProcAlive()) {
       try {
         this._proc.kill();
       } catch {
         // Ignore termination errors.
       }
+      this._proc = null;
       await new Promise((r) => setTimeout(r, 300));
     }
 
@@ -219,7 +266,23 @@ export class ControllerManager {
         resolve(result);
       };
 
-      socket.setTimeout(timeoutMs, () => fail(new ControllerError("controller RPC timed out")));
+      socket.setTimeout(timeoutMs, () => {
+        if (this._isProcAlive()) {
+          try {
+            this._proc.kill();
+          } catch {
+            // Only terminate the process spawned by this manager instance.
+          }
+          this._proc = null;
+        }
+        fail(
+          new ControllerError("controller RPC timed out", {
+            code: "CONTROLLER_TIMEOUT",
+            retryable: false,
+            unknownOutcome: true,
+          }),
+        );
+      });
       socket.on("error", (err) => fail(err));
 
       socket.on("connect", () => {
@@ -275,8 +338,25 @@ function needStr(params, key) {
   return val;
 }
 
+function rejectNul(val, label) {
+  if (val.includes("\0")) {
+    throw new ToolError(`computer param '${label}' must not contain NUL characters`);
+  }
+  return val;
+}
+
+function needHwnd(val, label = "hwnd") {
+  if (typeof val !== "number" || !Number.isInteger(val)) {
+    throw new ToolError(`computer param '${label}' must be an integer`);
+  }
+  if (val < 1 || val > UIA_MAX_HWND) {
+    throw new ToolError(`computer param '${label}' must be between 1 and ${UIA_MAX_HWND}`);
+  }
+  return val;
+}
+
 function needText(params, key) {
-  const val = needStr(params, key);
+  const val = rejectNul(needStr(params, key), key);
   if (val.length > MAX_TEXT_CHARS) {
     throw new ToolError(
       `computer param '${key}' is ${val.length} chars, over the ${MAX_TEXT_CHARS} cap; split the input`,
@@ -323,12 +403,14 @@ function validateUiaSelector(selector) {
   const controlType = optStr(selector, "controlType", "selector.controlType");
   const windowTitle = optStr(selector, "windowTitle", "selector.windowTitle");
 
+  if (name !== undefined) rejectNul(name, "selector.name");
+  if (automationId !== undefined) rejectNul(automationId, "selector.automationId");
+  if (controlType !== undefined) rejectNul(controlType, "selector.controlType");
+  if (windowTitle !== undefined) rejectNul(windowTitle, "selector.windowTitle");
+
   let hwnd;
   if (selector.hwnd !== undefined && selector.hwnd !== null) {
-    if (typeof selector.hwnd !== "number" || !Number.isInteger(selector.hwnd)) {
-      throw new ToolError("computer param 'selector.hwnd' must be an integer");
-    }
-    hwnd = selector.hwnd;
+    hwnd = needHwnd(selector.hwnd, "selector.hwnd");
   }
 
   const hasName = typeof name === "string" && name.trim().length > 0;
@@ -352,10 +434,10 @@ function prepareUiaOp(op, params) {
     case "uia-tree": {
       const rpcParams = {};
       if (params.hwnd !== undefined && params.hwnd !== null) {
-        rpcParams.hwnd = needInt(params, "hwnd");
+        rpcParams.hwnd = needHwnd(params.hwnd, "hwnd");
       }
       const windowTitle = optStr(params, "windowTitle");
-      if (windowTitle !== undefined) rpcParams.windowTitle = windowTitle;
+      if (windowTitle !== undefined) rpcParams.windowTitle = rejectNul(windowTitle, "windowTitle");
       rpcParams.maxDepth = optBoundedInt(params, "maxDepth", {
         defaultValue: UIA_DEFAULT_MAX_DEPTH,
         min: 1,
@@ -386,12 +468,20 @@ function prepareUiaOp(op, params) {
     case "uia-invoke":
     case "uia-focus": {
       const selector = validateUiaSelector(params.selector);
-      return { rpcParams: { selector }, limits: {} };
+      const rpcParams = { selector };
+      if (params.allowOffscreen !== undefined && params.allowOffscreen !== null) {
+        rpcParams.allowOffscreen = needBool(params, "allowOffscreen");
+      }
+      return { rpcParams, limits: {} };
     }
     case "uia-set-value": {
       const selector = validateUiaSelector(params.selector);
       const value = needText(params, "value");
-      return { rpcParams: { selector, value }, limits: {} };
+      const rpcParams = { selector, value };
+      if (params.allowOffscreen !== undefined && params.allowOffscreen !== null) {
+        rpcParams.allowOffscreen = needBool(params, "allowOffscreen");
+      }
+      return { rpcParams, limits: {} };
     }
     default:
       throw new ToolError(`unknown op: '${op}'`);
@@ -420,7 +510,8 @@ function sanitizeUiaElement(el, { includeChildren = true, maxDepth = UIA_MAX_DEP
   const out = {};
   for (const [key, val] of Object.entries(el)) {
     if (key === "children") continue;
-    if (password && (key === "value" || key === "Value" || key === "text" || key === "Text")) {
+    if (!UIA_ELEMENT_FIELDS.has(key)) continue;
+    if (password && key === "value") {
       continue;
     }
     if (UIA_TEXT_FIELDS.has(key) && typeof val === "string") {
@@ -482,9 +573,13 @@ function sanitizeUiaResult(op, result, limits = {}) {
       const matches = rawMatches.slice(0, maxResults).map((el) =>
         sanitizeUiaElement(el, { includeChildren: true, maxDepth: UIA_MAX_DEPTH, maxNodes: UIA_MAX_NODES }, { count: 0, truncated: false }, 0),
       );
+      const total = Number.isInteger(result.total) && result.total >= 0 ? result.total : rawMatches.length;
+      const truncated = Boolean(result.truncated) || rawMatches.length > maxResults || total > matches.length;
       return {
         ...result,
         matches,
+        total,
+        truncated,
       };
     }
     case "uia-invoke":
@@ -504,6 +599,8 @@ function sanitizeUiaResult(op, result, limits = {}) {
         out.verified = false;
         delete out.value;
         delete out.Value;
+        delete out.text;
+        delete out.Text;
         delete out.echo;
       } else if (typeof out.value === "string") {
         out.value = truncateUiaText(out.value, null);

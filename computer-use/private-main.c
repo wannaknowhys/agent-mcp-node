@@ -9,11 +9,20 @@
 #include "uia.h"
 
 static HANDLE parent, connected;
+static volatile LONG64 active_req_start = 0;
+#define REQUEST_WATCHDOG_MS 45000ULL
 
 static DWORD WINAPI watch(LPVOID ignored) {
     HANDLE events[] = {parent, connected};
-    if (WaitForMultipleObjects(2, events, FALSE, 30000) == WAIT_OBJECT_0 + 1)
-        WaitForSingleObject(parent, INFINITE);
+    if (WaitForMultipleObjects(2, events, FALSE, 30000) == WAIT_OBJECT_0 + 1) {
+        for (;;) {
+            if (WaitForSingleObject(parent, 1000) != WAIT_TIMEOUT) break;
+            LONG64 start = InterlockedCompareExchange64(&active_req_start, 0, 0);
+            if (start > 0 && (GetTickCount64() - (ULONGLONG)start) > REQUEST_WATCHDOG_MS) {
+                ExitProcess(9);
+            }
+        }
+    }
     ExitProcess(0);
 }
 
@@ -114,9 +123,11 @@ int main(int argc, char **argv) {
         const char *derr = NULL;
         JsonValue *dparsed = json_parse(buf, len, &derr);
         const char *dop = dparsed ? json_as_str(json_get(dparsed, "method")) : NULL;
+        InterlockedExchange64(&active_req_start, (LONG64)GetTickCount64());
         int rc = (dop && strncmp(dop, "uia-", 4) == 0)
                      ? uia_handle_frame(buf, len, &out)
                      : rpc_handle_frame(buf, len, &out);
+        InterlockedExchange64(&active_req_start, 0);
         if (dparsed) json_free(dparsed);
         free(buf);
         BOOL ok = !rc && reply(pipe, out.buf, out.len);

@@ -10,6 +10,12 @@ import { ControllerError } from "./computer.mjs";
 
 const disabled = () => new ControllerError("Admin controller unavailable. Start it locally from Start-Muse-Desktop.bat.");
 const invalid = () => new ControllerError("Unexpected private controller response.");
+const timedOut = () =>
+  new ControllerError("Admin controller RPC timed out; outcome unknown (not retried).", {
+    code: "CONTROLLER_TIMEOUT",
+    retryable: false,
+    unknownOutcome: true,
+  });
 
 async function connect(instance) {
   const name = "\\\\.\\pipe\\mcp-lin-" + instance;
@@ -27,15 +33,39 @@ async function connect(instance) {
   throw disabled();
 }
 
+function defaultTerminateOwned(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  try {
+    process.kill(pid);
+  } catch {
+    // Only terminates the single PID started/owned by this controller instance.
+  }
+}
+
 export class AdminController {
   #socket;
   #stream;
   #info;
   #id = 0;
   #queue = Promise.resolve();
+  #root = null;
+  #ownedPid = null;
+  #terminateOwned;
+  #maxRestarts;
+  #restarts = 0;
+  #lastRestartAt = 0;
+  #cooldownMs;
+  #recovering = null;
+
+  constructor({ terminateOwned = defaultTerminateOwned, maxRestarts = 2, cooldownMs = 30_000 } = {}) {
+    this.#terminateOwned = terminateOwned;
+    this.#maxRestarts = maxRestarts;
+    this.#cooldownMs = cooldownMs;
+  }
 
   async start(root) {
     if (process.platform !== "win32" || this.#socket) throw disabled();
+    this.#root = root;
     const instance = randomBytes(16).toString("hex");
     // Hold a read-only handle across verification and ShellExecute. No input from MCP.
     const command = String.raw`
@@ -66,6 +96,7 @@ export class AdminController {
       if (e.code === 42) throw new ControllerError("Controller checksum mismatch.");
       throw new ControllerError("Controller could not start or UAC was cancelled.");
     }
+    this.#ownedPid = pid;
     await this.attach(instance, pid);
   }
 
@@ -80,6 +111,7 @@ export class AdminController {
       if (hello.pid !== pid || hello.version !== "0.1.0" || hello.elevated !== true) throw invalid();
       if (await this.#exchange("ping", {}, 5000) !== "pong") throw invalid();
       this.#info = Object.freeze({ pid, version: hello.version, elevated: true, transport: "private-pipe" });
+      this.#restarts = 0;
     } catch (e) {
       this.close();
       throw e;
@@ -93,12 +125,47 @@ export class AdminController {
     return this.#info;
   }
 
+  /**
+   * Finite recovery for a controller previously started locally via start(root).
+   * Never replays any timed-out or unknown-outcome operation.
+   */
+  async recover() {
+    if (this.isReady()) return this.#info;
+    if (!this.#root) throw disabled();
+    if (this.#recovering) return this.#recovering;
+    const now = Date.now();
+    if (now - this.#lastRestartAt > this.#cooldownMs) {
+      this.#restarts = 0;
+    }
+    if (this.#restarts >= this.#maxRestarts) {
+      throw new ControllerError(
+        `Admin controller recovery limit reached (${this.#maxRestarts}); manual restart required.`,
+        { code: "CONTROLLER_RESTART_EXHAUSTED", retryable: false },
+      );
+    }
+    this.#restarts += 1;
+    this.#lastRestartAt = now;
+    this.#recovering = (async () => {
+      this.close({ terminateOwned: true });
+      await this.start(this.#root);
+      return this.#info;
+    })().finally(() => {
+      this.#recovering = null;
+    });
+    return this.#recovering;
+  }
+
   async #read(timeoutMs) {
-    const timer = setTimeout(() => this.close(), timeoutMs);
+    let didTimeout = false;
+    const timer = setTimeout(() => {
+      didTimeout = true;
+      this.close({ terminateOwned: true });
+    }, timeoutMs);
     try {
       let frame = Buffer.alloc(4), used = 0, header = true;
       for (;;) {
         const { value, done } = await this.#stream.next();
+        if (didTimeout) throw timedOut();
         if (done) throw disabled();
         let offset = 0;
         while (offset < value.length) {
@@ -117,7 +184,11 @@ export class AdminController {
           header = false;
         }
       }
-    } catch {
+    } catch (err) {
+      if (didTimeout || err?.code === "CONTROLLER_TIMEOUT") {
+        this.close({ terminateOwned: true });
+        throw timedOut();
+      }
       this.close();
       throw disabled();
     } finally {
@@ -150,8 +221,16 @@ export class AdminController {
     return task;
   }
 
-  close() {
+  close({ terminateOwned = false } = {}) {
+    const owned = this.#ownedPid;
     this.#info = undefined;
-    this.#socket?.destroy();
+    const sock = this.#socket;
+    this.#socket = undefined;
+    this.#stream = undefined;
+    sock?.destroy();
+    if (terminateOwned && owned) {
+      this.#ownedPid = null;
+      this.#terminateOwned(owned);
+    }
   }
 }

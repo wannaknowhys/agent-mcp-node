@@ -103,10 +103,24 @@ if exist "%HASH_PATH%" (
   )
 )
 
-rem Promote staged binary and hash into target directory.
-copy /y "%STAGE_EXE%" "%EXE_PATH%" >nul
+rem Promote staged binary and hash into target directory via temp files + atomic move.
+set "TMP_EXE=%OUT_DIR%\controller-admin.exe.new"
+set "TMP_HASH=%OUT_DIR%\controller-admin.exe.sha256.new"
+if exist "%TMP_EXE%" del /f /q "%TMP_EXE%" >nul 2>&1
+if exist "%TMP_HASH%" del /f /q "%TMP_HASH%" >nul 2>&1
+
+copy /y "%STAGE_EXE%" "%TMP_EXE%" >nul
 if errorlevel 1 goto :promote_fail
-copy /y "%STAGE_HASH%" "%HASH_PATH%" >nul
+copy /y "%STAGE_HASH%" "%TMP_HASH%" >nul
+if errorlevel 1 goto :promote_fail
+
+rem Pre-move hash verification on temp target copy.
+node -e "const fs=require('fs'),c=require('crypto');const [exe,hashFile]=process.argv.slice(1);const actual=c.hash('sha256',fs.readFileSync(exe)).toUpperCase();const expected=fs.readFileSync(hashFile,'utf8').trim().toUpperCase();if(actual!==expected)throw Error('staged temp copy hash mismatch');" "%TMP_EXE%" "%TMP_HASH%"
+if errorlevel 1 goto :promote_fail
+
+move /y "%TMP_EXE%" "%EXE_PATH%" >nul
+if errorlevel 1 goto :promote_fail
+move /y "%TMP_HASH%" "%HASH_PATH%" >nul
 if errorlevel 1 goto :promote_fail
 
 rem Post-promotion hash check.
@@ -117,10 +131,28 @@ echo [build-private] BUILD AND PROMOTE OK: %EXE_PATH%
 exit /b 0
 
 :promote_fail
+if exist "%TMP_EXE%" del /f /q "%TMP_EXE%" >nul 2>&1
+if exist "%TMP_HASH%" del /f /q "%TMP_HASH%" >nul 2>&1
 echo [build-private] ERROR: promotion or post-check failed; attempting rollback...
-if exist "%BAK_EXE%" copy /y "%BAK_EXE%" "%EXE_PATH%" >nul
-if exist "%BAK_HASH%" copy /y "%BAK_HASH%" "%HASH_PATH%" >nul
-echo [build-private] Rollback attempted. Verify previous binary before restart.
+set "RB_ERR=0"
+if exist "%BAK_EXE%" (
+  copy /y "%BAK_EXE%" "%EXE_PATH%" >nul || set "RB_ERR=1"
+)
+if exist "%BAK_HASH%" (
+  copy /y "%BAK_HASH%" "%HASH_PATH%" >nul || set "RB_ERR=1"
+)
+if "%RB_ERR%"=="1" (
+  echo [build-private] ERROR: rollback restore failed. Manual recovery required.
+  exit /b 43
+)
+if exist "%BAK_EXE%" if exist "%BAK_HASH%" (
+  node -e "const fs=require('fs'),c=require('crypto');const [exe,hashFile]=process.argv.slice(1);const actual=c.hash('sha256',fs.readFileSync(exe)).toUpperCase();const expected=fs.readFileSync(hashFile,'utf8').trim().toUpperCase();if(actual!==expected)throw Error('rollback hash mismatch');" "%EXE_PATH%" "%HASH_PATH%"
+  if errorlevel 1 (
+    echo [build-private] ERROR: rollback checksum mismatch after promote failure.
+    exit /b 43
+  )
+)
+echo [build-private] Rollback attempted and verified. Verify previous binary before restart.
 exit /b 42
 
 :rollback
