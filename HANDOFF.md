@@ -1,5 +1,15 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25｜任务定义扩展（基线 e353ea3）
+
+本次用户指定本地合并后不重启，由用户手动重启后生效。不推送。没有创建队列、检查点、额度识别、故障接管这四项实际任务。仅批准 agent-mcp-node，其他项目必须先问用户。服务重启后各网页客户端需刷新工具列表，检查 collab_create 是否有 description 等字段；未刷新前勿用旧参数创建需要完整说明的任务。
+
+- collab_create 保留 project、title、requestId 三个必填项。新增可选 description、acceptanceCriteria（字符串数组）、dependencies（已存在的任务 UUID 数组）、fileScope（仓库相对路径或 glob 数组）、priority（urgent/high/normal/low，默认 normal）、execution（auto/mcp/codex）、model、reasoningEffort。后三项默认 auto。重复请求必须复用同一个 requestId 和同样的任务要求。旧行读取时自动补默认值，无需迁移数据库。
+- 先查 collab_board 的 blockedBy 和文件范围摘要，再用 collab_status(id) 读取完整 spec、事件和交接说明。前置任务全部 done 才能 claim，不会自动合入依赖分支。若依赖被取消，应另建更正任务。优先级只影响列表顺序；fileScope 用于分工和提醒，不是操作系统隔离。完成前按验收条件逐项验证，在 complete 的 note 中记录证据。
+- 创建者默认不指定执行方式。由领取者（含交接后的新领取者）决定复杂度、模型和思考强度。用户明确指定时才能锁定。execution=mcp 禁用本任务的 Codex 委派，即使 complexity=complex 也省略 prompt/model/effort；execution=codex 仅接受 complex。auto 下固定模型或强度只约束实际委派。调用 collab_route 时固定项可省略、不得冲突，未固定项由领取者查 collab_models 自选；创建时 reasoningEffort 对应派单时 effort。模型与强度在实际派单时验证，完整 spec 与实际执行记录分开保存。
+- src/collab/spec.mjs 定义参数和路由约束。实际 Codex 输入包含描述、验收条件、文件范围、依赖 ID 和领取者的 prompt。任务详情在所有获授权的客户端之间共享，不要写入敏感信息。
+- 独立工作树 npm test 共 57 项，54 通过，0 失败，3 项原生控制器测试跳过。双 OAuth 回环已验证工具列表和任务交接字段。Codex 派单使用模拟执行器，未消耗真实模型额度。
+
 ## 2026-12-25 最新交接 | Multi-Agent Collaboration
 
 **Muse、Gemini、ChatGPT 接手必读。用户只批准 agent-mcp-node。每个新项目必须先询问用户，未经逐项批准不得扩展范围、改项目根或借 shell 代为派单。** 不自动合并、推送、部署或重启。用户特批本次功能测试通过后本地合并和重启 8765，不是长期发布许可。任何本项目改动都要同步更新 HANDOFF.md 并一同提交。下方旧日志是历史背景。

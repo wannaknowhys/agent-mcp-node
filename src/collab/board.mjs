@@ -6,6 +6,7 @@ import path from "node:path";
 import { listModels } from "./catalog.mjs";
 import { validateRoute } from "./routing.mjs";
 import { runCodex } from "./runner.mjs";
+import { makeSpec, routeOptions, assignment } from "./spec.mjs";
 
 export const PROJECT = "agent-mcp-node";
 const git = (cwd,...args) => execFileSync("git",args,{
@@ -37,7 +38,9 @@ export class Board {
   get(id) {
     const row = this.db.prepare("SELECT body FROM tasks WHERE id=?").get(id);
     if (!row) throw Error("Task not found");
-    return JSON.parse(row.body);
+    const task=JSON.parse(row.body);
+    task.spec ??= makeSpec({});
+    return task;
   }
   save(task,who,action,changes,note="") {
     const next = {...task,...changes,rev:task.rev+1,updated:new Date().toISOString()};
@@ -54,26 +57,43 @@ export class Board {
       return next;
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
   }
-  create(who,{title,requestId,project}) {
+  create(who,{title,requestId,project,...options}) {
     if (project!==PROJECT) throw Error("Ask the owner before adding another project");
+    const spec=makeSpec(options);
     const request = who + ":" + requestId;
     const old = this.db.prepare("SELECT body FROM tasks WHERE request=?").get(request);
     if (old) {
       const t=JSON.parse(old.body);
-      if (title!==t.title) throw Error("requestId already used for another task");
+      t.spec ??= makeSpec({});
+      if (title!==t.title || JSON.stringify(spec)!==JSON.stringify(t.spec))
+        throw Error("requestId already used for different task requirements");
       return t;
     }
+    // Dependencies are immutable references to earlier tasks, so cycles cannot form.
+    for (const dependency of spec.dependencies) {
+      const row=this.db.prepare("SELECT body FROM tasks WHERE id=?").get(dependency);
+      if (!row || JSON.parse(row.body).project!==project) throw Error("Unknown dependency: "+dependency);
+      if (JSON.parse(row.body).state==="cancelled") throw Error("Cancelled dependency: "+dependency);
+    }
     const id=randomUUID();
-    return this.save({id,request,title,project,rev:0,owner:null,state:"open"},who,"create",{});
+    return this.save({id,request,title,project,spec,rev:0,owner:null,state:"open"},who,"create",{});
+  }
+  blockedBy(spec) {
+    const state=this.db.prepare("SELECT json_extract(body,'$.state') AS state FROM tasks WHERE id=?");
+    return spec.dependencies.filter(id=>state.get(id)?.state!=="done");
   }
   inspect(id) {
-    return {...this.get(id), history:this.db.prepare("SELECT * FROM events WHERE task=? ORDER BY rev DESC LIMIT 20").all(id)};
+    const task=this.get(id);
+    return {...task,blockedBy:this.blockedBy(task.spec),history:this.db.prepare("SELECT * FROM events WHERE task=? ORDER BY rev DESC LIMIT 20").all(id)};
   }
   list(who,offset=0) {
-    const rows=this.db.prepare("SELECT body FROM tasks ORDER BY json_extract(body,'$.updated') DESC LIMIT 25 OFFSET ?").all(offset);
+    const rows=this.db.prepare(`SELECT body FROM tasks ORDER BY
+      CASE json_extract(body,'$.spec.priority') WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'low' THEN 3 ELSE 2 END,
+      json_extract(body,'$.updated') DESC,id LIMIT 25 OFFSET ?`).all(offset);
     return {you:who, tasks:rows.map(({body})=>{
-      const {id,rev,title,owner,state,updated,target}=JSON.parse(body);
-      return {id,rev,title,owner,state,updated,target};
+      const {id,rev,title,owner,state,updated,target,spec=makeSpec({})}=JSON.parse(body);
+      return {id,rev,title,owner,state,updated,target,priority:spec.priority,execution:spec.execution,
+        blockedBy:this.blockedBy(spec),fileScope:spec.fileScope.slice(0,5),fileCount:spec.fileScope.length};
     })};
   }
   checkout(t) {
@@ -98,6 +118,8 @@ export class Board {
     if (t.rev!==rev) throw Error("Stale revision. Read the task again.");
     if (action==="claim") {
       if (t.state!=="open" || (t.target && t.target!==who)) throw Error("Task unavailable");
+      const blocked=this.blockedBy(t.spec);
+      if (blocked.length) throw Error("Unfinished dependencies: "+blocked.join(", "));
       return this.save(t,who,action,{...this.checkout(t),state:"claimed",owner:who,target:null});
     }
     if (t.owner!==who) throw Error("Only the current assignee can change this task");
@@ -114,15 +136,18 @@ export class Board {
     throw Error("Invalid task transition");
   }
   async route(who,args) {
-    const {id,rev,model,effort,reason,prompt,complexity}=args;
+    const {id,rev,reason,prompt,complexity}=args;
     const check=()=>{
       const t=this.get(id);
       if (t.owner!==who || t.rev!==rev || !["claimed","review","failed","interrupted","stopped"].includes(t.state))
         throw Error("Claim the task first or refresh its revision");
       return t;
     };
-    check();
-    const route=validateRoute(args,complexity==="complex" ? await this.models() : []);
+    const {direct,model,effort}=routeOptions(check().spec,args);
+    if (direct && prompt !== undefined) throw Error("Direct MCP uses no Codex prompt");
+    const route=direct
+      ? validateRoute({...args,complexity:"simple"})
+      : validateRoute({...args,model,effort},await this.models());
     const t=check();
     this.checkout(t);
     if (route==="mcp") return this.save(t,who,"direct",{state:"claimed",route,model:null,effort:null},reason);
@@ -140,7 +165,7 @@ export class Board {
     };
     Promise.resolve().then(()=>{
       controller.signal.throwIfAborted();
-      return this.run({...next,prompt},controller.signal);
+      return this.run({...next,prompt:assignment(t.spec,prompt)},controller.signal);
     })
       .then(result=>controller.signal.aborted ? finish("stopped",null) : finish("review",result),
         ()=>finish(controller.signal.aborted?"stopped":"failed","Inspect worktree. Check sandbox, login, quota and model. No automatic retry."))
