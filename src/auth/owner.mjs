@@ -14,6 +14,21 @@ const CHATGPT = "https://chatgpt.com/connector_platform_oauth_redirect";
 const JWKS = "https://www.googleapis.com/oauth2/v3/certs";
 const TOKEN = "https://oauth2.googleapis.com/token";
 
+// JWKS cache policy. A successful fetch replaces the key set outright, so a
+// key Google stops publishing (rotation or revocation) stops being trusted as
+// soon as that fetch lands. Freshness follows the response Cache-Control
+// max-age, clamped so a hostile or broken header can neither pin keys for an
+// unbounded time nor force a fetch on every login. If a refresh fetch fails,
+// a cached key that matches the token's kid may still be used for a bounded
+// stale grace past its fresh expiry; an unknown kid or a cache older than
+// that is never trusted. Token claim checks (exp/iss/aud/nonce/email/sub)
+// are unchanged in every path.
+export const JWKS_DEFAULT_MAX_AGE_MS = 300_000;
+export const JWKS_MIN_MAX_AGE_MS = 30_000;
+export const JWKS_MAX_MAX_AGE_MS = 3_600_000;
+export const JWKS_STALE_GRACE_MS = 15 * 60_000;
+export const JWKS_MIN_FETCH_INTERVAL_MS = 15_000;
+
 export function allowedRedirect(uri, extra = []) {
   if (typeof uri !== "string" || uri.length > 1024 || /[^\x21-\x7e]|[\\#*]/.test(uri)) return false;
   if (!URL.canParse(uri) || uri.includes("@")) return false;
@@ -43,7 +58,21 @@ function unprotect(blob) {
   });
 }
 
-export function loadOwner(config) {
+/**
+ * Parse owner configuration without decrypting or returning any secret.
+ *
+ * Secret storage contract:
+ * - `web.client_secret_dpapi` (Windows CurrentUser DPAPI) is the supported
+ *   production form and is authoritative when present: if it cannot be
+ *   decrypted, loading fails and never downgrades to a plaintext value that
+ *   may also be present in the file.
+ * - `web.client_secret` plaintext is a legacy/development compatibility form.
+ *   It still loads, but `secretSource` reports "plaintext" and loadOwner
+ *   warns at startup so the exposure is explicit, not silent.
+ * Local management tooling uses this metadata form so listing or revoking
+ * clients never needs the Google client secret at all.
+ */
+function parseOwnerFile(config) {
   const issuer = config.public_url;
   if (!issuer?.startsWith("https://") || !URL.canParse(issuer) ||
       new URL(issuer).origin !== issuer || issuer.includes("*")) {
@@ -58,28 +87,85 @@ export function loadOwner(config) {
         !/^[\w.-]+\.apps\.googleusercontent\.com$/.test(clientId) ||
         !Array.isArray(redirects) || !redirects.includes(issuer + CALLBACK) ||
         !Array.isArray(extra) || !extra.every(uri => allowedRedirect(uri, extra))) throw new Error();
-    const secret = Object.hasOwn(doc.web, "client_secret_dpapi")
-      ? unprotect(doc.web.client_secret_dpapi) : doc.web.client_secret;
-    if (typeof secret !== "string" || !secret.trim()) throw new Error();
-    return { issuer, email, clientId, secret, extra };
+    const hasDpapi = Object.hasOwn(doc.web, "client_secret_dpapi");
+    const hasPlaintext = Object.hasOwn(doc.web, "client_secret");
+    if (!hasDpapi && !hasPlaintext) throw new Error();
+    return {
+      meta: {
+        issuer, email, clientId, extra,
+        secretSource: hasDpapi ? "dpapi" : "plaintext",
+        hasPlaintextSecret: hasPlaintext,
+      },
+      web: doc.web,
+    };
   } catch {
     throw new Error("Invalid Google owner configuration, callback or Windows user. Check owner_file.");
   }
 }
 
-async function googleJson(url, options = {}) {
+export function loadOwnerMetadata(config) {
+  return parseOwnerFile(config).meta;
+}
+
+export function loadOwner(config, { warn = message => console.warn(message) } = {}) {
+  const { meta: owner, web } = parseOwnerFile(config);
+  let secret;
+  try {
+    secret = owner.secretSource === "dpapi" ? unprotect(web.client_secret_dpapi) : web.client_secret;
+  } catch {
+    throw new Error("Invalid Google owner configuration, callback or Windows user. Check owner_file.");
+  }
+  if (typeof secret !== "string" || !secret.trim()) {
+    throw new Error("Invalid Google owner configuration, callback or Windows user. Check owner_file.");
+  }
+  if (owner.secretSource === "plaintext") {
+    warn("WARNING: owner client_secret is stored in plaintext in owner_file; " +
+      "migrate to client_secret_dpapi (Windows CurrentUser DPAPI) and remove the plaintext value.");
+  } else if (owner.hasPlaintextSecret) {
+    warn("WARNING: owner_file also contains a plaintext client_secret next to client_secret_dpapi; " +
+      "the DPAPI value is authoritative, remove the plaintext value.");
+  }
+  return { ...owner, secret };
+}
+
+async function googleFetch(url, options = {}) {
   const response = await fetch(url, { ...options, redirect: "error", signal: AbortSignal.timeout(8000) });
   if (!response.ok) throw new Error("Google request failed");
-  return response.json();
+  return response;
+}
+
+async function googleJson(url, options = {}) {
+  return (await googleFetch(url, options)).json();
+}
+
+function jwksMaxAgeMs(cacheControl) {
+  const match = /(?:^|,)\s*max-age\s*=\s*"?(\d+)"?/i.exec(cacheControl ?? "");
+  if (!match) return JWKS_DEFAULT_MAX_AGE_MS;
+  const seconds = Number(match[1]);
+  if (!Number.isSafeInteger(seconds)) return JWKS_DEFAULT_MAX_AGE_MS;
+  return Math.min(JWKS_MAX_MAX_AGE_MS, Math.max(JWKS_MIN_MAX_AGE_MS, seconds * 1000));
+}
+
+function usableKeys(keys) {
+  if (!Array.isArray(keys)) return null;
+  const usable = keys.filter(k => k && typeof k === "object" &&
+    typeof k.kid === "string" && k.kid && k.kty === "RSA" &&
+    (!k.use || k.use === "sig") && (!k.alg || k.alg === "RS256") &&
+    typeof k.n === "string" && k.n && typeof k.e === "string" && k.e).slice(0, 32);
+  return usable.length ? usable : null;
 }
 
 export class GoogleLogin {
-  constructor(owner) {
+  constructor(owner, { now = () => Date.now(), staleGraceMs = JWKS_STALE_GRACE_MS,
+    minFetchIntervalMs = JWKS_MIN_FETCH_INTERVAL_MS } = {}) {
     this.owner = owner;
     this.keys = [];
     this.nextFetch = 0;
     this.expires = 0;
     this.fetching = null;
+    this.now = now;
+    this.staleGraceMs = staleGraceMs;
+    this.minFetchIntervalMs = minFetchIntervalMs;
   }
 
   url({ state, nonce, verifier }, redirectUri = this.owner.issuer + CALLBACK) {
@@ -90,24 +176,57 @@ export class GoogleLogin {
     });
   }
 
-  async key(kid) {
-    const find = () => this.keys.find(k => k.kid === kid && k.kty === "RSA" &&
+  #find(kid) {
+    return this.keys.find(k => k.kid === kid && k.kty === "RSA" &&
       (!k.use || k.use === "sig") && (!k.alg || k.alg === "RS256"));
-    if (this.expires <= Date.now() || !find()) {
-      if (!this.fetching) {
-        if (Date.now() < this.nextFetch) throw new Error("Signing key unavailable");
-        this.nextFetch = Date.now() + 5000;
-        this.fetching = googleJson(JWKS).then(({ keys }) => {
-          if (!Array.isArray(keys)) throw new Error("Invalid Google signing keys");
-          this.keys = keys;
-          this.expires = Date.now() + 300000;
-        }).finally(() => { this.fetching = null; });
-      }
-      await this.fetching;
+  }
+
+  #publicKey(jwk) {
+    try {
+      return createPublicKey({ key: jwk, format: "jwk" });
+    } catch {
+      throw new Error("Unknown signing key");
     }
-    const jwk = find();
+  }
+
+  async key(kid) {
+    const cached = this.#find(kid);
+    if (cached && this.expires > this.now()) return this.#publicKey(cached);
+
+    // Bounded stale fallback: only a kid we already hold, only within the
+    // grace window past fresh expiry. Anything else must fetch or fail.
+    const staleUsable = () => {
+      const hit = this.#find(kid);
+      return hit && this.expires > 0 && this.now() < this.expires + this.staleGraceMs ? hit : null;
+    };
+
+    if (!this.fetching) {
+      if (this.now() < this.nextFetch) {
+        const stale = staleUsable();
+        if (stale) return this.#publicKey(stale);
+        throw new Error("Signing key unavailable");
+      }
+      this.nextFetch = this.now() + this.minFetchIntervalMs;
+      this.fetching = (async () => {
+        const response = await googleFetch(JWKS);
+        const { keys } = await response.json();
+        const usable = usableKeys(keys);
+        // A malformed payload must not evict a still-usable cache.
+        if (!usable) throw new Error("Invalid Google signing keys");
+        this.keys = usable;
+        this.expires = this.now() + jwksMaxAgeMs(response.headers?.get?.("cache-control"));
+      })().finally(() => { this.fetching = null; });
+    }
+    try {
+      await this.fetching;
+    } catch (error) {
+      const stale = staleUsable();
+      if (stale) return this.#publicKey(stale);
+      throw error;
+    }
+    const jwk = this.#find(kid);
     if (!jwk) throw new Error("Unknown signing key");
-    return createPublicKey({ key: jwk, format: "jwk" });
+    return this.#publicKey(jwk);
   }
 
   async verifyIdToken(jwt, nonce) {

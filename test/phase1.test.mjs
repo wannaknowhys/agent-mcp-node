@@ -36,7 +36,11 @@ test("requires exact HTTPS owner callback, verifies binding before importing Pyt
   fs.writeFileSync(ownerFile, JSON.stringify({ owner_email: owner.email, web: {
     client_id: owner.clientId, client_secret: owner.secret, redirect_uris: [issuer + CALLBACK],
   } }));
-  assert.equal(loadOwner({ ownerFile, public_url: issuer }).email, owner.email);
+  const warnings = [];
+  const loaded = loadOwner({ ownerFile, public_url: issuer }, { warn: m => warnings.push(m) });
+  assert.equal(loaded.email, owner.email);
+  assert.equal(loaded.secretSource, "plaintext", "plaintext secret compat is explicit, not silent");
+  assert.equal(warnings.length, 1);
   for (const public_url of ["", "http://example.test", issuer + "/mcp", "https://wrong.example.test"]) {
     assert.throws(() => loadOwner({ ownerFile, public_url }));
   }

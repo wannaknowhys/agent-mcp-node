@@ -89,15 +89,24 @@ function returnPage(res, approved, redirect) {
   return true;
 }
 
-function consent(res, redirect, csrf) {
+function consent(res, redirect, csrf, client) {
   res.writeHead(200, {
     "Content-Type": "text/html; charset=utf-8",
     "Content-Security-Policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   });
+  // client_name is self-reported at registration and unverified: a second
+  // registration on an allowlisted callback domain can claim any name, so it
+  // is shown only as a recognition aid next to the exact callback and the
+  // registration id (the id `manage.mjs list` shows for revocation).
+  const reported = client?.name
+    ? `<p>客户端自报名称（未经验证）：<strong>${escapeHtml(client.name)}</strong></p>` : "";
+  const registration = client?.id
+    ? `<p>注册 ID：<code>${escapeHtml(client.id)}</code></p>` : "";
   res.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Personal Agent MCP</title><h1>允许此连接控制电脑？</h1>
 <p>请确认你刚刚主动发起了连接，并核对以下回调地址。</p><p><code>${escapeHtml(redirect)}</code></p>
+${reported}${registration}
 <p>此授权允许查看屏幕、操作键鼠、读写文件和运行系统命令，有效期最长 30 天。</p>
 <form method="post" action="/oauth/consent"><input type="hidden" name="csrf" value="${csrf}">
 <button name="decision" value="deny">拒绝</button>
@@ -166,7 +175,10 @@ export async function handleOAuthRequest(req, res, url, { authStore: store, audi
       const clientId = store.authenticate(p, req.headers.authorization);
       if (!clientId) return fail("invalid_client", 401);
       if (!["authorization_code", "refresh_token"].includes(p.get("grant_type"))) return fail("unsupported_grant_type");
-      const pair = store.exchange(clientId, p);
+      const { pair, outcome: exchangeOutcome } = store.exchangeDetailed(clientId, p);
+      // Constant outcome code for the audit log only (e.g.
+      // refresh_replay_family_revoked); callers still see plain invalid_grant.
+      outcome = exchangeOutcome;
       return pair ? json(pair) : fail("invalid_grant");
     }
     const clientId = q.get("client_id");
@@ -203,9 +215,13 @@ export async function handleOAuthRequest(req, res, url, { authStore: store, audi
   if (path === REVIEW) {
     const login = take(store, browserKey("review", req), req);
     if (!login) return fail("access_denied", 403);
+    // A client revoked locally after the Google callback must not reach a
+    // consent page; re-read the registration instead of trusting the login.
+    const client = store.client(login.clientId);
+    if (!client?.redirects.includes(login.redirect)) return fail("access_denied", 403);
     const csrf = randomToken();
     store.pending.set("consent:" + csrf, login);
-    return consent(res, login.redirect, csrf);
+    return consent(res, login.redirect, csrf, client);
   }
 
   if (path === CONTINUE) {
