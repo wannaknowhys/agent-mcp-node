@@ -384,3 +384,12 @@ npm test
 
 - 2026-12-25 危险确认改进：用户口头批准（确认码路径执行）后自动关闭桌面确认弹窗。弹窗启动时记录 PID/启动时间到待确认记录，确认码批准、错误码作废、记录过期时只终止自己启动的那个弹窗进程（child 身份校验，不按进程名杀）；弹窗点「是」批准后确认码立即作废。测试 47/47。
 
+
+
+## 2026-12-26 Playwright merge to main branch
+
+- PW-01/02/03/04 chain cherry-picked onto feature/google-owner-oauth above WebUI integration b48301b: eafaa4c, 8a2e821, 1b916fa, 3ed7e48. Only conflict was the import block in src/http/server.mjs; resolved keeping both handleWebUiRequest and createBrowserRuntime.
+- npm install with PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 (playwright 1.66.1). Full npm test: 223 tests, 220 pass / 3 fail / 0 skipped. The 3 failures are pre-existing collab usage available-vs-unknown assertions (real Codex quota observation on this machine), unrelated to the Playwright merge; assertions not changed.
+- PW-05 was still open in board.sqlite; it was hidden because the board returns only the latest 25 tasks. Claim+handoff refreshed it back into view; still open, PW-04 dependency satisfied.
+- Merge only: not deployed, not restarted, not pushed. Deployment needs a service restart to load the browser tool plus browser config and real-client rendering checks.
+
