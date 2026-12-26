@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { actor } from "../collab/board.mjs";
 import { redactSecrets } from "../collab/checkpoint.mjs";
+import { buildOverviewPayload } from "./overview.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(MODULE_DIR, "public");
@@ -23,6 +24,7 @@ const VALID_STATES = new Set([
   "cancelled",
 ]);
 const VALID_PRIORITIES = new Set(["urgent", "high", "normal", "low"]);
+const VALID_LEASES = new Set(["active", "expired", "none"]);
 
 const MIME_TYPES = Object.freeze({
   ".html": "text/html; charset=utf-8",
@@ -282,17 +284,24 @@ function methodNotAllowed(res, sendJson) {
 }
 
 /**
- * Handle read-only WebUI static routes (/ui, /ui/*) and API routes (/api/board, /api/tasks/:id).
+ * Handle read-only WebUI static routes (/ui, /ui/*) and API routes
+ * (/api/overview, /api/board, /api/tasks/:id).
  * Returns true if the request was handled by this module.
  */
-export async function handleWebUiRequest(req, res, url, { config, authStore, board, audit, sendJson }) {
+export async function handleWebUiRequest(
+  req,
+  res,
+  url,
+  { config, authStore, board, audit, readiness = null, shutdown = null, sendJson },
+) {
   const pathname = url.pathname;
 
   const isUiRoute = pathname === "/ui" || pathname.startsWith("/ui/");
+  const isOverviewApi = pathname === "/api/overview";
   const isBoardApi = pathname === "/api/board";
   const isTaskApi = pathname.startsWith("/api/tasks/");
 
-  if (!isUiRoute && !isBoardApi && !isTaskApi) {
+  if (!isUiRoute && !isOverviewApi && !isBoardApi && !isTaskApi) {
     return false;
   }
 
@@ -323,9 +332,30 @@ export async function handleWebUiRequest(req, res, url, { config, authStore, boa
     return true;
   }
 
-  // 2. Read-only authenticated API routes (/api/board, /api/tasks/:id)
+  // 2. Read-only authenticated API routes (/api/overview, /api/board, /api/tasks/:id)
   const verified = requireBearerAuth(req, res, { config, authStore, audit, sendJson, pathname });
   if (!verified) return true;
+
+  let who;
+  try {
+    who = actor(verified.clientId);
+  } catch {
+    who = null;
+  }
+
+  if (isOverviewApi) {
+    const payload = buildOverviewPayload({
+      readiness,
+      shutdown,
+      board,
+      who,
+      loadAllBoardTasks,
+      buildSummary,
+      sanitizeText,
+    });
+    sendJson(res, 200, payload, SECURITY_HEADERS);
+    return true;
+  }
 
   if (!board) {
     sendJson(
@@ -337,17 +367,11 @@ export async function handleWebUiRequest(req, res, url, { config, authStore, boa
     return true;
   }
 
-  let who;
-  try {
-    who = actor(verified.clientId);
-  } catch {
-    who = null;
-  }
-
   if (isBoardApi) {
     const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
     const stateFilter = (url.searchParams.get("state") ?? "").trim().toLowerCase();
     const priorityFilter = (url.searchParams.get("priority") ?? "").trim().toLowerCase();
+    const leaseFilter = (url.searchParams.get("lease") ?? "").trim().toLowerCase();
 
     const allTasks = loadAllBoardTasks(board, who);
     const summary = buildSummary(allTasks);
@@ -355,6 +379,10 @@ export async function handleWebUiRequest(req, res, url, { config, authStore, boa
     const filtered = allTasks.filter((task) => {
       if (stateFilter && VALID_STATES.has(stateFilter) && task.state !== stateFilter) return false;
       if (priorityFilter && VALID_PRIORITIES.has(priorityFilter) && task.priority !== priorityFilter) return false;
+      if (leaseFilter && VALID_LEASES.has(leaseFilter)) {
+        if (leaseFilter === "none" && task.leaseState) return false;
+        if (leaseFilter !== "none" && task.leaseState !== leaseFilter) return false;
+      }
       if (q) {
         const haystack = [
           task.id,
@@ -362,6 +390,7 @@ export async function handleWebUiRequest(req, res, url, { config, authStore, boa
           task.owner ?? "",
           task.state,
           task.priority,
+          task.leaseState ?? "",
           ...(task.fileScope ?? []),
         ]
           .join(" ")
@@ -384,6 +413,7 @@ export async function handleWebUiRequest(req, res, url, { config, authStore, boa
           q: q ? sanitizeText(url.searchParams.get("q").trim()) : "",
           state: stateFilter && VALID_STATES.has(stateFilter) ? stateFilter : "",
           priority: priorityFilter && VALID_PRIORITIES.has(priorityFilter) ? priorityFilter : "",
+          lease: leaseFilter && VALID_LEASES.has(leaseFilter) ? leaseFilter : "",
         },
         tasks: filtered,
       },

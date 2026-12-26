@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="same-origin" />
-    <title>agent-mcp-node · 协作看板（只读）</title>
+    <title>agent-mcp-node · 协作看板与服务总览（只读）</title>
     <link rel="stylesheet" href="/ui/styles.css" />
   </head>
   <body>
@@ -12,10 +12,35 @@
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">M</div>
         <div>
-          <h1>协作看板</h1>
-          <p class="subtitle">agent-mcp-node · <span class="badge-readonly">只读 v1</span></p>
+          <h1>MCP 控制台</h1>
+          <p class="subtitle">agent-mcp-node · <span class="badge-readonly">只读 v2</span></p>
         </div>
       </div>
+
+      <nav class="tab-switcher" role="tablist" aria-label="视图切换">
+        <button
+          id="tab-board"
+          class="tab-btn is-active"
+          type="button"
+          role="tab"
+          aria-selected="true"
+          aria-controls="board-view"
+          data-tab="board"
+        >
+          看板
+        </button>
+        <button
+          id="tab-overview"
+          class="tab-btn"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          aria-controls="overview-view"
+          data-tab="overview"
+        >
+          总览
+        </button>
+      </nav>
 
       <div class="topbar-actions">
         <span id="last-updated" class="meta-text" aria-live="polite">未同步</span>
@@ -30,9 +55,9 @@
     <main class="container">
       <section id="auth-panel" class="auth-panel hidden" aria-label="访问令牌">
         <div class="auth-card">
-          <h2>输入访问令牌以查看看板</h2>
+          <h2>输入访问令牌以查看控制台</h2>
           <p>
-            看板 API 沿用服务现有 OAuth Bearer 鉴权。令牌仅保存在当前标签页内存中，不会写入 URL、日志或持久化存储，页面本身不提供任何写操作。
+            看板与总览 API 沿用服务现有 OAuth Bearer 鉴权。令牌仅保存在当前标签页内存中，不会写入 URL、日志或持久化存储，页面本身不提供任何写操作。
           </p>
           <div class="auth-row">
             <input
@@ -50,76 +75,136 @@
         </div>
       </section>
 
-      <section id="summary-strip" class="summary-strip" aria-label="任务统计">
-        <div class="stat-card">
-          <span class="stat-label">全部</span>
-          <strong id="stat-total" class="stat-value">0</strong>
-        </div>
-        <div class="stat-card">
-          <span class="stat-label">待认领</span>
-          <strong id="stat-open" class="stat-value">0</strong>
-        </div>
-        <div class="stat-card">
-          <span class="stat-label">进行中</span>
-          <strong id="stat-active" class="stat-value">0</strong>
-        </div>
-        <div class="stat-card">
-          <span class="stat-label">需关注</span>
-          <strong id="stat-attention" class="stat-value">0</strong>
-        </div>
-        <div class="stat-card">
-          <span class="stat-label">已完成</span>
-          <strong id="stat-done" class="stat-value">0</strong>
-        </div>
-        <div class="stat-card">
-          <span class="stat-label">被阻塞</span>
-          <strong id="stat-blocked" class="stat-value">0</strong>
-        </div>
-      </section>
-
-      <section class="toolbar" aria-label="筛选与刷新">
-        <div class="filter-group">
-          <input
-            id="search-input"
-            type="search"
-            placeholder="搜索标题、ID、负责人、fileScope…"
-            aria-label="搜索任务"
-          />
-          <select id="state-filter" aria-label="按状态筛选">
-            <option value="">全部状态</option>
-            <option value="open">open（待认领）</option>
-            <option value="claimed">claimed（已认领）</option>
-            <option value="running">running（运行中）</option>
-            <option value="review">review（待评审）</option>
-            <option value="failed">failed（失败）</option>
-            <option value="interrupted">interrupted（中断）</option>
-            <option value="stopped">stopped（已停止）</option>
-            <option value="done">done（已完成）</option>
-            <option value="cancelled">cancelled（已取消）</option>
-          </select>
-          <select id="priority-filter" aria-label="按优先级筛选">
-            <option value="">全部优先级</option>
-            <option value="urgent">urgent</option>
-            <option value="high">high</option>
-            <option value="normal">normal</option>
-            <option value="low">low</option>
-          </select>
-        </div>
-
-        <div class="refresh-group">
-          <label class="select-label" for="auto-refresh">自动刷新</label>
-          <select id="auto-refresh" aria-label="自动刷新间隔">
-            <option value="0">关闭</option>
-            <option value="15">15 秒</option>
-            <option value="30">30 秒</option>
-            <option value="60">60 秒</option>
-          </select>
-        </div>
-      </section>
-
       <p id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></p>
 
-      <section id="board-columns" class="board-grid" aria-label="任务看板列"></section>
+      <section id="board-view" role="tabpanel" aria-labelledby="tab-board">
+        <section id="summary-strip" class="summary-strip" aria-label="任务统计">
+          <div class="stat-card">
+            <span class="stat-label">全部</span>
+            <strong id="stat-total" class="stat-value">0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">待认领</span>
+            <strong id="stat-open" class="stat-value">0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">进行中</span>
+            <strong id="stat-active" class="stat-value">0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">需关注</span>
+            <strong id="stat-attention" class="stat-value">0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">已完成</span>
+            <strong id="stat-done" class="stat-value">0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">被阻塞</span>
+            <strong id="stat-blocked" class="stat-value">0</strong>
+          </div>
+        </section>
+
+        <section class="toolbar" aria-label="筛选与刷新">
+          <div class="filter-group">
+            <input
+              id="search-input"
+              type="search"
+              placeholder="搜索标题、ID、负责人、fileScope…"
+              aria-label="搜索任务"
+            />
+            <select id="state-filter" aria-label="按状态筛选">
+              <option value="">全部状态</option>
+              <option value="open">open（待认领）</option>
+              <option value="claimed">claimed（已认领）</option>
+              <option value="running">running（运行中）</option>
+              <option value="review">review（待评审）</option>
+              <option value="failed">failed（失败）</option>
+              <option value="interrupted">interrupted（中断）</option>
+              <option value="stopped">stopped（已停止）</option>
+              <option value="done">done（已完成）</option>
+              <option value="cancelled">cancelled（已取消）</option>
+            </select>
+            <select id="priority-filter" aria-label="按优先级筛选">
+              <option value="">全部优先级</option>
+              <option value="urgent">urgent</option>
+              <option value="high">high</option>
+              <option value="normal">normal</option>
+              <option value="low">low</option>
+            </select>
+            <select id="lease-filter" aria-label="按租约状态筛选">
+              <option value="">全部租约</option>
+              <option value="active">active（活跃租约）</option>
+              <option value="expired">expired（过期租约）</option>
+              <option value="none">无租约</option>
+            </select>
+          </div>
+
+          <div class="refresh-group">
+            <label class="select-label" for="auto-refresh">自动刷新</label>
+            <select id="auto-refresh" aria-label="自动刷新间隔">
+              <option value="0">关闭</option>
+              <option value="15">15 秒</option>
+              <option value="30">30 秒</option>
+              <option value="60">60 秒</option>
+            </select>
+          </div>
+        </section>
+
+        <section id="board-columns" class="board-grid" aria-label="任务看板列"></section>
+      </section>
+
+      <section id="overview-view" class="overview-view hidden" role="tabpanel" aria-labelledby="tab-overview">
+        <div id="overview-hero" class="overview-hero">
+          <div class="overview-hero-main">
+            <div class="overview-status-row">
+              <span id="ov-status-pill" class="pill pill-state-open">未知</span>
+              <h2 id="ov-server-name">agent-mcp-node</h2>
+            </div>
+            <p class="subtitle">只读聚合 `/healthz`、`/readyz`、协作看板与租约状态</p>
+          </div>
+          <div class="kv-grid overview-instance-grid">
+            <div class="kv-item">
+              <div class="kv-label">版本</div>
+              <div id="ov-version" class="kv-value mono">—</div>
+            </div>
+            <div class="kv-item">
+              <div class="kv-label">Instance ID</div>
+              <div id="ov-instance-id" class="kv-value mono">—</div>
+            </div>
+            <div class="kv-item">
+              <div class="kv-label">运行时长</div>
+              <div id="ov-uptime" class="kv-value mono">—</div>
+            </div>
+            <div class="kv-item">
+              <div class="kv-label">在途请求</div>
+              <div id="ov-inflight" class="kv-value mono">0</div>
+            </div>
+          </div>
+        </div>
+
+        <section class="overview-section" aria-label="组件健康状态">
+          <div class="section-header">
+            <h3>组件就绪状态</h3>
+          </div>
+          <div id="ov-components" class="component-grid"></div>
+        </section>
+
+        <section class="overview-section" aria-label="协作与租约概览">
+          <div class="section-header">
+            <h3>协作负载与租约</h3>
+          </div>
+          <div id="ov-workload" class="summary-strip"></div>
+        </section>
+
+        <section class="overview-section" aria-label="快捷跳转看板">
+          <div class="section-header">
+            <h3>快捷跳转</h3>
+            <span class="meta-text">点击一键切到看板并应用筛选</span>
+          </div>
+          <div id="ov-quick-links" class="quick-links-grid"></div>
+        </section>
+      </section>
     </main>
 
     <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>

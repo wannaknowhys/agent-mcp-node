@@ -6,15 +6,28 @@ const COLUMNS = [
   { key: "cancelled", label: "已取消 (cancelled)", states: ["cancelled"], hideWhenEmpty: true },
 ];
 
+const COMPONENT_LABELS = {
+  http: "HTTP 服务",
+  oauth: "OAuth 鉴权",
+  collaboration: "协作看板",
+  desktop: "桌面控制器",
+};
+
 const state = {
   token: "",
+  activeTab: "board",
   tasks: [],
   summary: null,
+  overview: null,
   timer: null,
   theme: null,
 };
 
 const els = {
+  tabBoard: document.getElementById("tab-board"),
+  tabOverview: document.getElementById("tab-overview"),
+  boardView: document.getElementById("board-view"),
+  overviewView: document.getElementById("overview-view"),
   lastUpdated: document.getElementById("last-updated"),
   themeToggle: document.getElementById("theme-toggle"),
   tokenToggle: document.getElementById("token-toggle"),
@@ -33,9 +46,19 @@ const els = {
   searchInput: document.getElementById("search-input"),
   stateFilter: document.getElementById("state-filter"),
   priorityFilter: document.getElementById("priority-filter"),
+  leaseFilter: document.getElementById("lease-filter"),
   autoRefresh: document.getElementById("auto-refresh"),
   statusBanner: document.getElementById("status-banner"),
   boardColumns: document.getElementById("board-columns"),
+  ovStatusPill: document.getElementById("ov-status-pill"),
+  ovServerName: document.getElementById("ov-server-name"),
+  ovVersion: document.getElementById("ov-version"),
+  ovInstanceId: document.getElementById("ov-instance-id"),
+  ovUptime: document.getElementById("ov-uptime"),
+  ovInflight: document.getElementById("ov-inflight"),
+  ovComponents: document.getElementById("ov-components"),
+  ovWorkload: document.getElementById("ov-workload"),
+  ovQuickLinks: document.getElementById("ov-quick-links"),
   drawerBackdrop: document.getElementById("drawer-backdrop"),
   detailDrawer: document.getElementById("detail-drawer"),
   drawerTitle: document.getElementById("drawer-title"),
@@ -63,6 +86,18 @@ function formatTime(iso) {
     second: "2-digit",
     hour12: false,
   });
+}
+
+function formatUptime(totalSeconds) {
+  const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
 }
 
 function shortId(id) {
@@ -95,6 +130,31 @@ function showAuthError(msg) {
   els.authError.classList.remove("hidden");
 }
 
+function switchTab(tab) {
+  const next = tab === "overview" ? "overview" : "board";
+  state.activeTab = next;
+
+  const isBoard = next === "board";
+  els.tabBoard.classList.toggle("is-active", isBoard);
+  els.tabBoard.setAttribute("aria-selected", String(isBoard));
+  els.tabOverview.classList.toggle("is-active", !isBoard);
+  els.tabOverview.setAttribute("aria-selected", String(!isBoard));
+
+  els.boardView.classList.toggle("hidden", !isBoard);
+  els.overviewView.classList.toggle("hidden", isBoard);
+
+  if (isBoard) fetchBoard();
+  else fetchOverview();
+}
+
+function applyQuickFilter(filter) {
+  els.searchInput.value = filter?.q ?? "";
+  els.stateFilter.value = filter?.state ?? "";
+  els.priorityFilter.value = filter?.priority ?? "";
+  els.leaseFilter.value = filter?.lease ?? "";
+  switchTab("board");
+}
+
 function renderSummary(summary) {
   const s = summary?.byState ?? {};
   els.statTotal.textContent = String(summary?.total ?? 0);
@@ -118,6 +178,9 @@ function buildTaskCard(task) {
   left.append(el("span", `pill pill-state-${task.state || "open"}`, task.state || "open"));
   if (Array.isArray(task.blockedBy) && task.blockedBy.length > 0) {
     left.append(el("span", "pill pill-blocked", `阻塞 ${task.blockedBy.length}`));
+  }
+  if (task.leaseState === "expired") {
+    left.append(el("span", "pill pill-blocked", "租约过期"));
   }
   top.append(left);
   top.append(el("span", "mono", `rev ${task.rev ?? 0}`));
@@ -167,14 +230,79 @@ function renderBoard(tasks) {
   }
 }
 
+function renderOverview(data) {
+  const status = data?.status || "unknown";
+  els.ovStatusPill.className = `pill pill-health-${status}`;
+  els.ovStatusPill.textContent = data?.statusLabel || status;
+  els.ovServerName.textContent = data?.server?.name || "agent-mcp-node";
+  els.ovVersion.textContent = data?.server?.version || "—";
+  els.ovInstanceId.textContent = data?.server?.instanceId ? shortId(data.server.instanceId) : "—";
+  els.ovInstanceId.title = data?.server?.instanceId || "";
+  els.ovUptime.textContent = formatUptime(data?.runtime?.uptimeSeconds);
+  els.ovInflight.textContent = String(data?.runtime?.inFlight ?? 0);
+
+  els.ovComponents.textContent = "";
+  const comps = data?.components ?? {};
+  for (const key of ["http", "oauth", "collaboration", "desktop"]) {
+    const comp = comps[key] ?? { enabled: false, ready: false, status: "unknown", label: "未知" };
+    const card = el("div", "component-card");
+    card.dataset.component = key;
+
+    const top = el("div", "component-card-top");
+    top.append(el("h4", "component-name", COMPONENT_LABELS[key] || key));
+    top.append(el("span", `pill pill-health-${comp.status || "unknown"}`, comp.label || comp.status || "未知"));
+
+    const meta = el("div", "component-meta");
+    meta.append(el("span", "mono", `status: ${comp.status || "unknown"}`));
+    meta.append(el("span", "", comp.enabled ? (comp.ready ? "就绪" : "未就绪") : "未启用"));
+    if (comp.inFlight !== undefined) meta.append(el("span", "", `inFlight: ${comp.inFlight}`));
+    if (comp.activeJobs !== undefined) meta.append(el("span", "", `activeJobs: ${comp.activeJobs}`));
+
+    card.append(top, meta);
+    els.ovComponents.append(card);
+  }
+
+  els.ovWorkload.textContent = "";
+  const summary = data?.board?.summary ?? {};
+  const leases = data?.board?.leases ?? {};
+  const cards = [
+    ["全部任务", summary.total ?? 0],
+    ["活跃租约", leases.active ?? 0],
+    ["过期租约", leases.expired ?? 0],
+    ["需关注", data?.board?.attentionCount ?? 0],
+    ["被阻塞", summary.blockedCount ?? 0],
+    ["待认领", summary.byState?.open ?? 0],
+  ];
+  for (const [label, value] of cards) {
+    const c = el("div", "stat-card");
+    c.append(el("span", "stat-label", label));
+    c.append(el("strong", "stat-value", String(value)));
+    els.ovWorkload.append(c);
+  }
+
+  els.ovQuickLinks.textContent = "";
+  const links = Array.isArray(data?.quickLinks) ? data.quickLinks : [];
+  for (const link of links) {
+    const btn = el("button", `quick-link-btn quick-link-${link.tone || "neutral"}`);
+    btn.type = "button";
+    btn.dataset.quickLink = link.key;
+    btn.append(el("span", "quick-link-label", `${link.label} →`));
+    btn.append(el("span", "quick-link-count", String(link.count ?? 0)));
+    btn.addEventListener("click", () => applyQuickFilter(link.filter));
+    els.ovQuickLinks.append(btn);
+  }
+}
+
 async function fetchBoard() {
   const params = new URLSearchParams();
   const q = els.searchInput.value.trim();
   const st = els.stateFilter.value;
   const pr = els.priorityFilter.value;
+  const lease = els.leaseFilter.value;
   if (q) params.set("q", q);
   if (st) params.set("state", st);
   if (pr) params.set("priority", pr);
+  if (lease) params.set("lease", lease);
 
   const query = params.toString();
   const url = query ? `/api/board?${query}` : "/api/board";
@@ -207,6 +335,39 @@ async function fetchBoard() {
   } catch {
     showBanner("无法连接到 MCP 服务，请确认服务正在运行。");
   }
+}
+
+async function fetchOverview() {
+  try {
+    const res = await fetch("/api/overview", { headers: authHeaders(), cache: "no-store" });
+    if (res.status === 401) {
+      els.authPanel.classList.remove("hidden");
+      showAuthError(state.token ? "令牌无效或已过期，请重新输入。" : "");
+      showBanner("需要 OAuth Bearer 访问令牌才能读取服务总览。");
+      return;
+    }
+    if (!res.ok) {
+      showBanner(`读取服务总览失败（HTTP ${res.status}）。`);
+      return;
+    }
+    const data = await res.json();
+    showAuthError("");
+    showBanner("");
+    state.overview = data;
+    if (state.token) {
+      els.authPanel.classList.add("hidden");
+      els.tokenClear.classList.remove("hidden");
+    }
+    renderOverview(data);
+    els.lastUpdated.textContent = `更新于 ${formatTime(data.generatedAt)}`;
+  } catch {
+    showBanner("无法连接到 MCP 服务，请确认服务正在运行。");
+  }
+}
+
+function refreshActive() {
+  if (state.activeTab === "overview") fetchOverview();
+  else fetchBoard();
 }
 
 function addKv(grid, label, value, isMono = false) {
@@ -337,7 +498,7 @@ function updateAutoRefresh() {
   }
   const seconds = Number(els.autoRefresh.value);
   if (Number.isFinite(seconds) && seconds > 0) {
-    state.timer = setInterval(fetchBoard, seconds * 1000);
+    state.timer = setInterval(refreshActive, seconds * 1000);
   }
 }
 
@@ -348,8 +509,12 @@ els.searchInput.addEventListener("input", () => {
 });
 els.stateFilter.addEventListener("change", fetchBoard);
 els.priorityFilter.addEventListener("change", fetchBoard);
-els.refreshBtn.addEventListener("click", fetchBoard);
+els.leaseFilter.addEventListener("change", fetchBoard);
+els.refreshBtn.addEventListener("click", refreshActive);
 els.autoRefresh.addEventListener("change", updateAutoRefresh);
+
+els.tabBoard.addEventListener("click", () => switchTab("board"));
+els.tabOverview.addEventListener("click", () => switchTab("overview"));
 
 els.themeToggle.addEventListener("click", () => {
   const root = document.documentElement;
@@ -366,14 +531,14 @@ els.tokenToggle.addEventListener("click", () => {
 els.tokenConnect.addEventListener("click", () => {
   state.token = els.tokenInput.value.trim();
   els.tokenInput.value = "";
-  fetchBoard();
+  refreshActive();
 });
 
 els.tokenInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     state.token = els.tokenInput.value.trim();
     els.tokenInput.value = "";
-    fetchBoard();
+    refreshActive();
   }
 });
 
