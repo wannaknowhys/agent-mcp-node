@@ -12,7 +12,7 @@ const ROUTES = new Set([META, "/.well-known/openid-configuration", PROTECTED, PR
   "/register", "/authorize", CALLBACK, REVIEW, "/oauth/consent", CONTINUE, "/token"]);
 
 // Count attempts at the socket boundary. Never trust arbitrary forwarding headers.
-// A reverse proxy may share a bucket, so only throttle registration and login starts.
+// A reverse proxy may share a bucket, so keep /token generous while still bounding floods.
 const buckets = new WeakMap();
 function limited(store, req, path) {
   const window = Math.floor(Date.now() / 60000);
@@ -25,7 +25,7 @@ function limited(store, req, path) {
   const attempts = (bucket.counts.get(key) ?? 0) + 1;
   if (attempts === 1 && bucket.counts.size >= 1024) return true;
   bucket.counts.set(key, attempts);
-  return attempts > (path === "/register" ? 20 : 60);
+  return attempts > (path === "/register" ? 20 : path === "/token" ? 120 : 60);
 }
 
 function escapeHtml(s) {
@@ -153,7 +153,7 @@ export async function handleOAuthRequest(req, res, url, { authStore: store, audi
     token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic", "none"],
   });
 
-  if ((path === "/register" || path === "/authorize") && limited(store, req, path)) {
+  if ((path === "/register" || path === "/authorize" || path === "/token") && limited(store, req, path)) {
     res.setHeader("Retry-After", "60");
     return fail("temporarily_unavailable", 429);
   }

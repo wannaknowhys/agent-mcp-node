@@ -247,6 +247,9 @@ export function writeTool(workspace, config, { path: rawPath, content }, options
       throw new ToolError(`Refusing to overwrite binary file: ${disp}`);
     }
     const decoded = decodeText(existing);
+    if (decoded.encoding === "latin1") {
+      throw new ToolError(`Refusing to overwrite non-UTF-8 file (could corrupt encoding): ${disp}`);
+    }
     bom = decoded.bom;
     encoding = decoded.encoding;
   }
@@ -278,6 +281,9 @@ export function editTool(workspace, config, { path: rawPath, oldString, newStrin
   }
 
   const decoded = decodeText(raw);
+  if (decoded.encoding === "latin1") {
+    throw new ToolError(`Refusing to edit non-UTF-8 file (could corrupt encoding): ${disp}`);
+  }
   const textNorm = normalizeNewlines(decoded.text);
   const oldNorm = normalizeNewlines(oldString);
   const newNorm = normalizeNewlines(newString);
