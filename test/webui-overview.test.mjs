@@ -116,7 +116,7 @@ test("GET /api/overview returns healthy aggregated status, redacts secrets, and 
     priority: "high",
     execution: "mcp",
   });
-  server.board.create(who, {
+  const t2 = server.board.create(who, {
     project: PROJECT,
     title: "Open Task",
     requestId: "req-ov-2",
@@ -127,10 +127,30 @@ test("GET /api/overview returns healthy aggregated status, redacts secrets, and 
   });
   server.board.update(who, { id: t1.id, rev: t1.rev, action: "claim" });
 
-  // Simulate one expired lease directly in the board DB
-  const expiredRow = server.board.get(t1.id);
-  const activeCountBefore = expiredRow.lease ? 1 : 0;
-  assert.equal(activeCountBefore, 1);
+  // Create a truly expired lease task, a legacy pre-lease task, and keep t2 with no lease
+  const tExpired = server.board.create(who, {
+    project: "agent-mcp-node",
+    title: "Expired lease task",
+    requestId: "ov-expired-1",
+    priority: "urgent",
+    execution: "auto",
+  });
+  const claimedExpired = server.board.update(who, { id: tExpired.id, rev: tExpired.rev, action: "claim" });
+  const expiredBody = {
+    ...claimedExpired,
+    lease: { ...claimedExpired.lease, expiresAt: Date.now() - 5_000 },
+  };
+  server.board.db.prepare("UPDATE tasks SET body=? WHERE id=?").run(JSON.stringify(expiredBody), tExpired.id);
+
+  const tLegacy = server.board.create(who, {
+    project: "agent-mcp-node",
+    title: "Legacy pre-lease task",
+    requestId: "ov-legacy-1",
+    priority: "normal",
+    execution: "auto",
+  });
+  const legacyBody = { ...tLegacy, owner: who, state: "review", lease: null };
+  server.board.db.prepare("UPDATE tasks SET body=? WHERE id=?").run(JSON.stringify(legacyBody), tLegacy.id);
 
   const res = await fetch(`${baseUrl}/api/overview`, { headers: authHeader });
   assert.equal(res.status, 200);
@@ -154,14 +174,23 @@ test("GET /api/overview returns healthy aggregated status, redacts secrets, and 
   assert.equal(data.components.desktop.status, "disabled");
   assert.equal(data.components.desktop.label, "未启用");
 
-  // Board & lease counts
+  // Board & lease counts (active=1, expired=1, none=1, other/legacy=1)
   assert.equal(data.board.enabled, true);
-  assert.equal(data.board.summary.total, 2);
-  assert.equal(data.board.summary.byState.claimed, 1);
+  assert.equal(data.board.summary.total, 4);
+  assert.equal(data.board.summary.byState.claimed, 2);
   assert.equal(data.board.summary.byState.open, 1);
+  assert.equal(data.board.summary.byState.review, 1);
   assert.equal(data.board.leases.active, 1);
-  assert.equal(data.board.leases.expired, 0);
+  assert.equal(data.board.leases.expired, 1);
+  assert.equal(data.board.leases.none, 1);
+  assert.equal(data.board.leases.other, 1);
   assert.ok(Array.isArray(data.quickLinks) && data.quickLinks.length >= 4);
+
+  const expiredLink = data.quickLinks.find((l) => l.key === "expired-leases");
+  assert.equal(expiredLink.count, 1);
+  const activeStateLink = data.quickLinks.find((l) => l.key === "active");
+  assert.equal(activeStateLink.count, 2);
+  assert.equal(activeStateLink.filter.state, "active");
 
   // Redaction & omission of sensitive internals
   const raw = JSON.stringify(data);
@@ -181,7 +210,15 @@ test("GET /api/overview returns healthy aggregated status, redacts secrets, and 
   const expiredRes = await fetch(`${baseUrl}/api/board?lease=expired`, { headers: authHeader });
   assert.equal(expiredRes.status, 200);
   const expiredData = await expiredRes.json();
-  assert.equal(expiredData.tasks.length, 0);
+  assert.equal(expiredData.tasks.length, 1);
+  assert.equal(expiredData.tasks[0].id, tExpired.id);
+  assert.equal(expiredData.tasks[0].leaseState, "expired");
+
+  const noneRes = await fetch(`${baseUrl}/api/board?lease=none`, { headers: authHeader });
+  assert.equal(noneRes.status, 200);
+  const noneData = await noneRes.json();
+  assert.equal(noneData.tasks.length, 1);
+  assert.equal(noneData.tasks[0].id, t2.id);
 });
 
 test("GET /api/overview reports disabled collaboration, degraded desktop, and draining state", async (t) => {
