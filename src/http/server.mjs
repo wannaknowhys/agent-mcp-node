@@ -281,6 +281,7 @@ export function createHttpServer({
             scopes: verified.scopes,
             extra: {
               mode: verified.mode,
+              family: verified.family,
               userAgent,
             },
           };

@@ -5,11 +5,19 @@ import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { Board, PROJECT, actor } from "../src/collab/board.mjs";
+import { sessionIdentity } from "../src/collab/lease.mjs";
 
 const fake=[{id:"test",efforts:["high"]}];
 const complex={complexity:"complex",model:"test",effort:"high",reason:"Multi-module testing",prompt:"Test"};
 const request={project:PROJECT,title:"Integration tests",requestId:"stable-key"};
 const a=actor("a"), b=actor("b"), c=actor("c");
+const sessB=sessionIdentity("b","family-b"), sessC=sessionIdentity("c","family-c");
+async function approveTakeover(board,who,task,session){
+  const challenge=await board.takeover(who,task,session);
+  assert.equal(challenge.approvalRequired,true);
+  fs.mkdirSync(path.dirname(challenge.approvalFile),{recursive:true});
+  fs.writeFileSync(challenge.approvalFile,JSON.stringify(challenge.approvalTemplate));
+}
 function setup(t,opts={}) {
   const base=fs.mkdtempSync(path.join(os.tmpdir(),"collab-test-"));
   const rootDir=path.join(base,PROJECT),dataDir=path.join(base,"data");
@@ -59,7 +67,7 @@ test("owner-only renewal survives restart, expires exactly at deadline",async t=
   assert.throws(()=>next.heartbeat(a,h),/inactive/);
   assert.throws(()=>next.update(a,{...h,action:"handoff",note:"x"}),/inactive/);
   await assert.rejects(next.route(a,{...h,...complex}),/inactive/);
-  await assert.rejects(next.takeover(b,{...h,...stopped()}),/not verified/);
+  await assert.rejects(next.takeover(b,{...h,...stopped()}),/distinguishable OAuth/);
 });
 
 test("both stop checks mandatory, one concurrent winner, dirty worktree preserved",async t=>{
@@ -69,12 +77,15 @@ test("both stop checks mandatory, one concurrent winner, dirty worktree preserve
   const dirty=path.join(task.directory,"untouched.txt");
   fs.writeFileSync(dirty,"unfinished");
   time(1100);
-  await assert.rejects(board.takeover(b,task),/not verified/);
+  await approveTakeover(board,b,task,sessB);
+  await assert.rejects(board.takeover(b,task,sessB),/not verified/);
   proof={processTreeStopped:true};
-  await assert.rejects(board.takeover(b,task),/not verified/);
+  await approveTakeover(board,b,task,sessB);
+  await assert.rejects(board.takeover(b,task,sessB),/not verified/);
   proof=stopped();
-  const results=await Promise.allSettled([b,c].map(who=>board.takeover(who,task)));
-  const winners=results.filter(x=>x.status==="fulfilled");
+  await approveTakeover(board,b,task,sessB);
+  const results=await Promise.allSettled([board.takeover(b,task,sessB),board.takeover(c,task,sessC)]);
+  const winners=results.filter(x=>x.status==="fulfilled"&&x.value.owner);
   assert.equal(winners.length,1);
   const {value:h}=winners[0];
   assert.equal(h.directory,task.directory);
@@ -82,7 +93,7 @@ test("both stop checks mandatory, one concurrent winner, dirty worktree preserve
   assert.equal(fs.readFileSync(dirty,"utf8"),"unfinished");
   assert.throws(()=>board.heartbeat(a,h),/assignee/);
   assert.throws(()=>board.update(a,{...h,action:"complete",note:"x"}),/assignee/);
-  assert.equal(board.update(h.owner,{...h,action:"complete",note:"done"}).lease,null);
+  assert.equal(board.update(h.owner,{...h,action:"complete",note:"done"},h.lease.session).lease,null);
 });
 
 test("running heartbeat does not discard the runner result; live job blocks takeover",async t=>{

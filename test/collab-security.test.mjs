@@ -16,9 +16,9 @@ import { fixture, tokens } from "./owner-fixture.mjs";
 
 const IS_WIN = process.platform === "win32";
 const fakeModels = [{ id: "codex-mini", efforts: ["medium", "high"], tier: "efficient" }];
-const authA = { mode: "oauth", clientId: "sec-client-alpha" };
-const authB = { mode: "oauth", clientId: "sec-client-beta" };
-const authC = { mode: "oauth", clientId: "sec-client-gamma" };
+const authA = { mode: "oauth", clientId: "sec-client-alpha", family: "sec-family-alpha" };
+const authB = { mode: "oauth", clientId: "sec-client-beta", family: "sec-family-beta" };
+const authC = { mode: "oauth", clientId: "sec-client-gamma", family: "sec-family-gamma" };
 const whoA = actor(authA.clientId);
 const whoB = actor(authB.clientId);
 const whoC = actor(authC.clientId);
@@ -79,16 +79,16 @@ test("negative proofs: Web AI expiry, post-restart missing memory, and erroneous
     reason: "Direct MCP edit",
   });
   now = 10_500; // Lease expired
-  // Even with spoofed client proof flags, cross-client takeover of Web AI MUST be denied
-  await assert.rejects(
-    integration.takeover(authB, {
-      id: rWeb.id,
-      rev: rWeb.rev,
-      executorStopped: true,
-      processTreeStopped: true,
-    }),
-    /Stop not verified/,
-  );
+  // Even with spoofed client proof flags, cross-client takeover of Web AI
+  // MUST NOT be granted without owner-local approval.
+  const approval = await integration.takeover(authB, {
+    id: rWeb.id,
+    rev: rWeb.rev,
+    executorStopped: true,
+    processTreeStopped: true,
+  });
+  assert.equal(approval.approvalRequired, true);
+  assert.equal(board.get(rWeb.id).owner, whoA);
 
   // --- Scenario 2 (Old Bug 3): Erroneous markExited while process is STILL alive -> rejected ---
   const tMark = board.create(whoA, { project: PROJECT, title: "Erroneous markExited", requestId: "neg-mark-1" });
@@ -244,8 +244,8 @@ test("PID reuse, surviving child processes, OS inspection failure, and same-clie
   const selfDirty = path.join(cSelf.directory, "self-wip.txt");
   fs.writeFileSync(selfDirty, "self-uncommitted");
   now = 22_500;
-  // Another client B is rejected
-  await assert.rejects(integration.takeover(authB, { id: cSelf.id, rev: cSelf.rev }), /Stop not verified/);
+  // Another client B is not granted without owner approval
+  assert.equal((await integration.takeover(authB, { id: cSelf.id, rev: cSelf.rev })).approvalRequired, true);
   // Same client A reconnects -> succeeds, rotates generation, preserves worktree
   const reconnected = await integration.takeover(authA, { id: cSelf.id, rev: cSelf.rev });
   assert.equal(reconnected.owner, whoA);

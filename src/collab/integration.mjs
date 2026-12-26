@@ -3,7 +3,7 @@ import { codexBinary } from "./catalog.mjs";
 import { CheckpointStore, createCheckpointHooks, inspectWorktree, inspectWorktreeAsync, redactSecrets } from "./checkpoint.mjs";
 import { Fallback } from "./fallback.mjs";
 import { ExecutionFailure } from "./fallback-errors.mjs";
-import { leaseState, requireActive, requireActor } from "./lease.mjs";
+import { leaseState, requireActive, requireActor, requireLeaseSession, sessionIdentity } from "./lease.mjs";
 import {
   createOsProcessInspector,
   createSecureStopVerifier,
@@ -183,15 +183,23 @@ function defaultCliStatus() {
 
 export function normalizeAuth(authOrClientId) {
   if (typeof authOrClientId === "string") {
-    return { mode: "oauth", clientId: authOrClientId };
+    return { mode: "oauth", clientId: authOrClientId, family: null, session: null };
   }
   if (authOrClientId && typeof authOrClientId === "object") {
+    const clientId = authOrClientId.clientId;
+    const family = authOrClientId.family ?? null;
     return {
       mode: authOrClientId.mode ?? "oauth",
-      clientId: authOrClientId.clientId
+      clientId,
+      family,
+      session: authOrClientId.session ?? sessionIdentity(clientId, family),
     };
   }
-  return { mode: null, clientId: null };
+  return { mode: null, clientId: null, family: null, session: null };
+}
+
+export function sessionFromAuth(authOrClientId) {
+  return normalizeAuth(authOrClientId).session;
 }
 
 export function actorFromAuth(authOrClientId) {
@@ -361,9 +369,10 @@ export class CollabIntegration {
     return { accountKey, cli, models, usage };
   }
 
-  _queueTask(who, args) {
+  _queueTask(who, args, session) {
     const task = this.board.get(args.id);
     if (task.owner !== who || task.rev !== args.rev) throw Error("Current task owner and revision required");
+    requireLeaseSession(task, session);
     requireActive(task, this.board.clock());
     return task;
   }
@@ -411,6 +420,7 @@ export class CollabIntegration {
     if (task.owner !== who) {
       throw Error("Only the current assignee can save a checkpoint");
     }
+    requireLeaseSession(task, sessionFromAuth(authOrClientId));
     requireActive(task, this.board.clock());
     const sourceMap = { web_ai: "mcp", codex_cli: "codex", manual: "mcp", mcp: "mcp", codex: "codex" };
     const source = sourceMap[args.source] ?? "mcp";
@@ -475,7 +485,7 @@ export class CollabIntegration {
 
   heartbeat(authOrClientId, args) {
     const who = actorFromAuth(authOrClientId);
-    const updated = this.board.heartbeat(who, { id: args.id, rev: args.rev });
+    const updated = this.board.heartbeat(who, { id: args.id, rev: args.rev }, sessionFromAuth(authOrClientId));
     const cpResult = this.checkpointHooks.onWebHeartbeat({
       who,
       task: updated,
@@ -496,7 +506,7 @@ export class CollabIntegration {
     };
   }
 
-  _buildAnomalyReport(task, who, now, { processCheck, worktree }) {
+  _buildAnomalyReport(task, who, now, { processCheck, worktree, session = null }) {
     const lState = leaseState(task, now);
     const liveJob = this.board.jobs.has(task.id);
     const processAlive = processCheck.verified ? processCheck.alive : null;
@@ -518,7 +528,7 @@ export class CollabIntegration {
     let isDirty = false;
     if (task.directory && worktree) {
       isDirty = worktree.status === "collected" && Array.isArray(worktree.all) && worktree.all.length > 0;
-      if (worktree.status === "missing") anomalies.push("missing_worktree");
+      if (["missing", "unavailable"].includes(worktree.status)) anomalies.push("missing_worktree");
       else if (worktree.status === "unverified") anomalies.push("worktree_unverified");
       else if (isDirty) anomalies.push("worktree_dirty");
     }
@@ -526,7 +536,9 @@ export class CollabIntegration {
     const latest = this.checkpoints.latestValid(task.id);
     const latestCheckpoint = latest?.checkpoint ?? null;
     let recommendedAction = "none";
-    const canSelfReconnect = execRecord?.executorType === "web_ai" && task.owner === who;
+    const canSelfReconnect = execRecord?.executorType === "web_ai" && task.owner === who &&
+      (task.lease?.session ?? null) === session;
+    const canOwnerApprove = execRecord?.executorType === "web_ai" && !canSelfReconnect && Boolean(session);
     const canCodexTakeover = execRecord?.executorType === "codex" && processCheck.verified && processAlive === false;
     if (
       lState === "expired" &&
@@ -535,11 +547,12 @@ export class CollabIntegration {
       processAlive === false &&
       task.state !== "running" &&
       task.directory &&
+      worktree?.status === "collected" &&
       task.project === PROJECT &&
-      (canSelfReconnect || canCodexTakeover)
+      (canSelfReconnect || canCodexTakeover || canOwnerApprove)
     ) {
-      recommendedAction = task.owner === who ? "resume_or_takeover" : "takeover";
-    } else if (!processCheck.verified || worktree?.status === "unverified") {
+      recommendedAction = canOwnerApprove ? "request_owner_approval" : task.owner === who ? "resume_or_takeover" : "takeover";
+    } else if (!processCheck.verified || (worktree && worktree.status !== "collected")) {
       recommendedAction = "manual_verify";
     } else if (fb?.state === "blocked" && task.owner === who) {
       recommendedAction = "reconcile_fallback";
@@ -577,18 +590,18 @@ export class CollabIntegration {
     };
   }
 
-  _inspectAnomalies(task, who, now, { sharedSnapshot = null } = {}) {
+  _inspectAnomalies(task, who, now, { sharedSnapshot = null, session = null } = {}) {
     const processCheck = this.tracker.isAliveWithSnapshot(task.id, task.lease?.generation ?? null, sharedSnapshot);
     const worktree = task.directory ? inspectWorktree(task.directory) : null;
-    return this._buildAnomalyReport(task, who, now, { processCheck, worktree });
+    return this._buildAnomalyReport(task, who, now, { processCheck, worktree, session });
   }
 
-  async _inspectAnomaliesAsync(task, who, now, { sharedSnapshot = null, scanTimeoutMs = undefined } = {}) {
+  async _inspectAnomaliesAsync(task, who, now, { sharedSnapshot = null, scanTimeoutMs = undefined, session = null } = {}) {
     const processCheck = this.tracker.isAliveWithSnapshot(task.id, task.lease?.generation ?? null, sharedSnapshot);
     const worktree = task.directory
       ? await inspectWorktreeAsync(task.directory, scanTimeoutMs ? { timeoutMs: scanTimeoutMs } : {})
       : null;
-    return this._buildAnomalyReport(task, who, now, { processCheck, worktree });
+    return this._buildAnomalyReport(task, who, now, { processCheck, worktree, session });
   }
 
   async _captureBatchProcessSnapshot(timeoutMs) {
@@ -668,7 +681,7 @@ export class CollabIntegration {
       return {
         you: who,
         checkedAt: new Date(now).toISOString(),
-        ...this._inspectAnomalies(task, who, now)
+        ...this._inspectAnomalies(task, who, now, { session: sessionFromAuth(authOrClientId) })
       };
     }
     return this.recoverAsync(authOrClientId, args);
@@ -684,7 +697,7 @@ export class CollabIntegration {
     if (args?.id) {
       const task = this.board.get(args.id);
       const sharedSnapshot = await this._captureBatchProcessSnapshot(scanTimeoutMs);
-      const report = await this._inspectAnomaliesAsync(task, who, now, { sharedSnapshot, scanTimeoutMs });
+      const report = await this._inspectAnomaliesAsync(task, who, now, { sharedSnapshot, scanTimeoutMs, session: sessionFromAuth(authOrClientId) });
       return {
         you: who,
         checkedAt: new Date(now).toISOString(),
@@ -717,7 +730,7 @@ export class CollabIntegration {
     const reports = await mapWithConcurrency(
       tasks,
       concurrency,
-      (task) => this._inspectAnomaliesAsync(task, who, now, { sharedSnapshot, scanTimeoutMs }),
+      (task) => this._inspectAnomaliesAsync(task, who, now, { sharedSnapshot, scanTimeoutMs, session: sessionFromAuth(authOrClientId) }),
     );
 
     const anomalies = includeAll ? reports : reports.filter((r) => r.anomalies.length > 0);
@@ -747,7 +760,16 @@ export class CollabIntegration {
 
   async takeover(authOrClientId, args) {
     const who = actorFromAuth(authOrClientId);
-    const next = await this.board.takeover(who, { id: args.id, rev: args.rev });
+    const session = sessionFromAuth(authOrClientId);
+    const before = this.board.get(args.id);
+    if (this.pendingDispatches.has(args.id)) throw Error("Takeover blocked: local dispatch still pending");
+    if (!before.directory) throw Error("Takeover blocked: task worktree is missing; manual owner recovery required");
+    const worktree = await inspectWorktreeAsync(before.directory);
+    if (worktree.status !== "collected" || !worktree.head || worktree.branch !== before.branch) {
+      throw Error("Takeover blocked: task worktree cannot be verified; manual owner recovery required");
+    }
+    const next = await this.board.takeover(who, { id: args.id, rev: args.rev }, session);
+    if (next.approvalRequired) return next;
     // Clear any stale fallback queue entry from the prior assignee after stop is verified
     try {
       this.board.db.prepare("DELETE FROM fallback_queue WHERE task=? AND owner!=?").run(next.id, who);
@@ -815,11 +837,11 @@ export class CollabIntegration {
       return this._fallbackGuidance(this.board.get(args.id), current);
     }
     if (action === "cancel") {
-      this._queueTask(who, args);
+      this._queueTask(who, args, auth.session);
       return this.fallback.cancel(auth, { id: args.id, rev: args.rev });
     }
     if (action === "reconcile") {
-      const task = this._queueTask(who, args);
+      const task = this._queueTask(who, args, auth.session);
       this.board.assertNoInflight(task, "fallback reconciliation");
       if (this.pendingDispatches.has(args.id) || this.board.jobs.has(args.id) || this.tracker.isAlive(args.id)) {
         throw Error("Cannot reconcile while local execution is still running");
@@ -833,7 +855,7 @@ export class CollabIntegration {
       });
     }
     if (action === "poll") {
-      this._queueTask(who, args);
+      this._queueTask(who, args, auth.session);
       const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
       if (!prompt) {
         const current = this.fallback.status(auth, { id: args.id, rev: args.rev });
@@ -845,7 +867,7 @@ export class CollabIntegration {
         };
       }
       const context = await this._runtimeContext();
-      const task = this._queueTask(who, args);
+      const task = this._queueTask(who, args, auth.session);
       if (context.cli !== "unavailable" && !context.accountKey) {
         const current = this.fallback.status(auth, { id: args.id, rev: args.rev });
         return {
@@ -868,7 +890,7 @@ export class CollabIntegration {
             reason: args.reason ?? "Fallback retry dispatch",
             prompt,
             _fallback: { auth, lease: decision.dispatch.lease, fallback: this.fallback }
-          });
+          }, auth.session);
           return { ...routed, dispatched: true, fallback: decision };
         } catch (err) {
           try {
@@ -939,6 +961,7 @@ export class CollabIntegration {
       throw Error("Claim the task first or refresh its revision");
     }
     requireActor(who);
+    requireLeaseSession(task, auth.session);
     requireActive(task, this.board.clock());
 
     const { direct, model, effort } = routeOptions(task.spec, args);
@@ -954,13 +977,13 @@ export class CollabIntegration {
         throw Error("Direct MCP violates task restrictions");
       }
       this.board.assertNoInflight(task, "direct fallback");
-      return this.board.route(who, args);
+      return this.board.route(who, args, auth.session);
     }
 
     // Complex Codex route goes through restricted Fallback to prevent duplicate execution
     // and handle quota exhaustion / unavailable CLI / unavailable model safely.
     const context = await this._runtimeContext();
-    this._queueTask(who, args);
+    this._queueTask(who, args, auth.session);
     if (context.cli !== "unavailable" && !context.accountKey) {
       return {
         id: task.id,
@@ -1000,7 +1023,7 @@ export class CollabIntegration {
         model: decision.dispatch.model,
         effort: decision.dispatch.effort,
         _fallback: { auth, lease: decision.dispatch.lease, fallback: this.fallback }
-      });
+      }, auth.session);
       return {
         ...routed,
         dispatched: true,

@@ -1,4 +1,5 @@
-import { DEFAULT_LEASE_MS, leaseState, newLease, requireActive, requireActor } from "./lease.mjs";
+import { DEFAULT_LEASE_MS, leaseState, newLease, requireActive, requireActor, requireLeaseSession } from "./lease.mjs";
+import { TakeoverApprovalStore } from "./takeover.mjs";
 import { LeaseExecutionStore, createOsProcessInspector, verifyProcessRecordStopped, verifyInflightOperationsStopped } from "./lease-guard.mjs";
 import { acquireBoardInstance } from "./instance-lock.mjs";
 import { InflightOperationStore } from "./lease-inflight.mjs";
@@ -81,6 +82,7 @@ export class Board {
         PRIMARY KEY(task,rev));`);
       this.executionStore = new LeaseExecutionStore(this.db);
       this.inflightStore = new InflightOperationStore(this.db, { clock: this.clock, instanceId: this.instance.id });
+      this.takeoverApprovals = new TakeoverApprovalStore(this);
       this._inflightInspector = null;
     } catch (error) {
       try { this.db?.close(); } finally { this.instance.release(); }
@@ -280,14 +282,15 @@ export class Board {
     if (t.rev!==rev) throw Error("Stale revision. Read the task again.");
     return t;
   }
-  heartbeat(who,args) {
+  heartbeat(who,args,session=null) {
     const t=this.leaseTask(who,args);
     if (t.owner!==who) throw Error("Only the current assignee can renew");
+    const bound=requireLeaseSession(t,session,{allowLegacyBind:true});
     const now=this.clock();
     requireActive(t,now);
-    return this.save(t,who,"heartbeat",{lease:newLease(now,this.leaseMs,t.lease.generation)});
+    return this.save(t,who,"heartbeat",{lease:newLease(now,this.leaseMs,t.lease.generation,bound)});
   }
-  async takeover(who,args) {
+  async takeover(who,args,session=null) {
     const t=this.leaseTask(who,args);
     const eligible=task=>{
       if (leaseState(task,this.clock())!=="expired" || this.jobs.has(task.id) ||
@@ -295,8 +298,19 @@ export class Board {
         throw Error("Task not eligible for takeover");
     };
     eligible(t);
+    this.assertNoInflight(t,"takeover");
+    const sameSession = t.owner===who && (t.lease?.session ?? null)===session;
+    let ownerApprovalVerified=false;
+    if (!sameSession) {
+      const record=t.lease?.generation ? this.executionStore.get(t.id,t.lease.generation) : null;
+      if (record?.executorType!=="codex") {
+        ownerApprovalVerified=this.takeoverApprovals.consume(t,{targetActor:who,targetSession:session});
+        if (!ownerApprovalVerified)
+          return this.takeoverApprovals.request(t,{targetActor:who,targetSession:session});
+      }
+    }
     // Only a server-side verifier may attest to this exact revision. Ignore client flags.
-    const proof=await this.verifyStopped({...structuredClone(t),requestedBy:who});
+    const proof=await this.verifyStopped({...structuredClone(t),requestedBy:who,requestedSession:session,ownerApprovalVerified});
     if (proof?.executorStopped!==true || proof?.processTreeStopped!==true)
       throw Error("Stop not verified");
     const current=this.leaseTask(who,{id:t.id,rev:t.rev});
@@ -306,18 +320,19 @@ export class Board {
     this.assertNoInflight(current,"takeover");
     this.checkout(current);
     return this.save(current,who,"takeover",{owner:who,state:"claimed",target:null,
-      route:null,model:null,effort:null,lease:newLease(this.clock(),this.leaseMs)});
+      route:null,model:null,effort:null,lease:newLease(this.clock(),this.leaseMs,undefined,session)});
   }
-  update(who,{id,rev,action,note="",target=null}) {
+  update(who,{id,rev,action,note="",target=null},session=null) {
     const t=this.leaseTask(who,{id,rev});
     if (action==="claim") {
       if (t.state!=="open" || (t.target && t.target!==who)) throw Error("Task unavailable");
       this.assertNoInflight(t,"claim");
       const blocked=this.blockedBy(t.spec);
       if (blocked.length) throw Error("Unfinished dependencies: "+blocked.join(", "));
-      return this.save(t,who,action,{...this.checkout(t),state:"claimed",owner:who,target:null,lease:newLease(this.clock(),this.leaseMs)});
+      return this.save(t,who,action,{...this.checkout(t),state:"claimed",owner:who,target:null,lease:newLease(this.clock(),this.leaseMs,undefined,session)});
     }
     if (t.owner!==who) throw Error("Only the current assignee can change this task");
+    requireLeaseSession(t,session);
     if (action==="cancel" && t.state==="running") {
       this.jobs.get(id)?.abort(new ExecutionFailure("cancelled", { notStarted: false }));
       this.checkpointHooks?.onInterrupt?.({ task: t, reason: "cancelled_by_owner" });
@@ -351,13 +366,14 @@ export class Board {
     }
     throw Error("Invalid task transition");
   }
-  async route(who,args) {
+  async route(who,args,session=null) {
     const {id,rev,reason,prompt,complexity,_fallback}=args;
     const check=()=>{
       const t=this.get(id);
       if (t.owner!==who || t.rev!==rev || !["claimed","review","failed","interrupted","stopped"].includes(t.state))
         throw Error("Claim the task first or refresh its revision");
       requireActor(who);
+      requireLeaseSession(t,session);
       requireActive(t,this.clock());
       return t;
     };
@@ -440,7 +456,7 @@ export class Board {
           this.processTracker?.refreshChildren?.(id, next.lease.generation);
           const cur = this.get(id);
           if (cur.state === "running" && cur.owner === who && cur.lease?.generation === next.lease.generation) {
-            this.heartbeat(who, { id, rev: cur.rev });
+            this.heartbeat(who, { id, rev: cur.rev }, cur.lease?.session ?? null);
             lastHeartbeatAt = now;
           }
         } catch { /* lease expired or concurrent update; do not crash runner */ }

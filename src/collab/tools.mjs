@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { actor, PROJECT } from "./board.mjs";
+import { sessionIdentity } from "./lease.mjs";
 import { redactSecrets } from "./checkpoint.mjs";
 import { attachIntegration } from "./integration.mjs";
 import { routingGuide } from "./routing.mjs";
@@ -21,8 +22,9 @@ export function registerCollaboration(board, server, register, audit, authContex
       authContext,
       handler: async (args, extra) => {
         const clientId = extra?.authInfo?.clientId ?? authContext?.clientId;
+        const family = extra?.authInfo?.extra?.family ?? authContext?.family ?? null;
         const mode = extra?.authInfo ? "oauth" : (authContext?.mode ?? "oauth");
-        const auth = { mode, clientId };
+        const auth = { mode, clientId, family, session: sessionIdentity(clientId, family) };
         const who = actor(clientId);
         const value = await handler(who, args, auth);
         return { content: [{ type: "text", text: JSON.stringify(redactSecrets(value)) }] };
@@ -60,7 +62,7 @@ export function registerCollaboration(board, server, register, audit, authContex
       note: z.string().max(2000).optional(),
       target: z.string().regex(/^[a-f0-9]{24}$/).optional()
     },
-    (who, a) => board.update(who, a));
+    (who, a, auth) => board.update(who, a, auth.session));
 
   tool("collab_models",
     "Discover local Codex models and supported reasoning levels for complex tasks. No inference. Catalog does not guarantee quota or model access.",
@@ -130,7 +132,7 @@ export function registerCollaboration(board, server, register, audit, authContex
     (_, a, auth) => integration.recoverAsync(auth, a));
 
   tool("collab_takeover",
-    "Safely take over an expired task and reuse its existing worktree only after server-side verification confirms the previous executor and process tree have stopped. Never commits or overwrites uncommitted changes.",
+    "Safely take over an expired task and reuse its existing worktree only after server-side verification confirms the previous executor and process tree have stopped. Cross-client/cross-session Web-AI takeover first returns an owner-approval challenge; the project owner must place the bound approval file locally, then retry. Never commits or overwrites uncommitted changes.",
     { id, rev },
     (_, a, auth) => integration.takeover(auth, a));
 

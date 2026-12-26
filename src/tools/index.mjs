@@ -42,6 +42,7 @@ export function registerAllTools(
       extra?.authInfo?.extra?.mode ??
       (extra?.authInfo ? "oauth" : (authContext?.mode ?? "unknown")),
     clientId: extra?.authInfo?.clientId ?? authContext?.clientId ?? "unknown",
+    family: extra?.authInfo?.extra?.family ?? authContext?.family ?? null,
   });
 
   // --- Phase 2: Core Development Tools ---

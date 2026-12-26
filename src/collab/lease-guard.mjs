@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { leaseState } from "./lease.mjs";
+import { leaseState, sessionIdentity } from "./lease.mjs";
 import { ToolError } from "../tools/workspace.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -89,7 +89,9 @@ function parseWindowsProcessSnapshot(rawOutput) {
       startTime: typeof p.startTime === "string" && p.startTime ? p.startTime : null,
       name: typeof p.name === "string" ? p.name : null,
     }));
-  return { verifiable: true, processes };
+  return processes.some(p => p.pid === process.pid)
+    ? { verifiable: true, processes }
+    : { verifiable: false, processes, error: "os_inspection_incomplete" };
 }
 
 function parsePosixProcessSnapshot(rawOutput) {
@@ -110,7 +112,9 @@ function parsePosixProcessSnapshot(rawOutput) {
       name: m[4].trim(),
     });
   }
-  return { verifiable: processes.length > 0, processes };
+  return processes.some(p => p.pid === process.pid)
+    ? { verifiable: true, processes }
+    : { verifiable: false, processes, error: "os_inspection_incomplete" };
 }
 
 function classifySnapshotError(err) {
@@ -712,11 +716,17 @@ export function createSecureStopVerifier(board, tracker, options = {}) {
       // A remote Web AI client cannot be OS-verified as stopped for another client.
       // Only the SAME OAuth client reconnecting after its own lease expired may reclaim its worktree
       // (provided no local job or tracked process is alive).
-      if (task.requestedBy && task.requestedBy === task.owner) {
+      const sameSession = task.requestedBy === task.owner &&
+        (task.lease?.session ?? null) === (task.requestedSession ?? null);
+      if (sameSession || task.ownerApprovalVerified === true) {
         if (record.pid !== null) {
           return verifyProcessRecordStopped(record, inspector);
         }
-        return { executorStopped: true, processTreeStopped: true, reason: "same_client_reconnect" };
+        return {
+          executorStopped: true,
+          processTreeStopped: true,
+          reason: sameSession ? "same_session_reconnect" : "owner_approved_cross_session_takeover",
+        };
       }
       return { executorStopped: false, processTreeStopped: false, reason: "web_ai_stop_unverifiable" };
     }
@@ -751,6 +761,11 @@ function extractOAuthActor(auth, actorFn) {
   }
 }
 
+function extractOAuthSession(auth) {
+  if (!auth || typeof auth !== "object" || auth.mode !== "oauth") return null;
+  return auth.session ?? sessionIdentity(auth.clientId, auth.family ?? null);
+}
+
 /**
  * Enforces task worktree write ownership, active lease, and shell security boundaries
  * across read/write/edit/patch/shell/transfer tools while keeping non-collaboration paths compatible.
@@ -773,6 +788,10 @@ export class WorktreeWriteGuard {
   }
 
   findProtectedTarget(canonicalPath) {
+    const approvalDir = this.board.takeoverApprovals?.dir;
+    if (approvalDir && isPathWithin(canonicalPath, resolveCanonicalPath(approvalDir))) {
+      return { kind: "owner_approval", task: null };
+    }
     const tasks = this._listTasksWithDirs();
     for (const task of tasks) {
       if (task.directory) {
@@ -795,7 +814,7 @@ export class WorktreeWriteGuard {
     return null;
   }
 
-  _assertTaskWritable(task, who, toolName, expectedGeneration = null) {
+  _assertTaskWritable(task, who, toolName, expectedGeneration = null, session = null) {
     if (!who) {
       throw new ToolError(`Task worktree write denied (${toolName}): verified OAuth actor required.`);
     }
@@ -833,6 +852,11 @@ export class WorktreeWriteGuard {
         `Task worktree write denied (${toolName}): stale lease generation for task ${task.id}.`,
       );
     }
+    if (task.lease?.session && task.lease.session !== session) {
+      throw new ToolError(
+        `Task worktree write denied (${toolName}): lease belongs to a different OAuth session for task ${task.id}.`,
+      );
+    }
   }
 
   assertWriteAllowed(resolvedPath, { tool = "write", auth = null, expectedGeneration = null } = {}) {
@@ -841,12 +865,12 @@ export class WorktreeWriteGuard {
     if (!hit) return; // Non-collaboration path -> fully compatible.
 
     const who = extractOAuthActor(auth, this.actorFn);
-    if (hit.kind === "tasks_root" || hit.kind === "git_worktrees_root") {
+    if (hit.kind === "tasks_root" || hit.kind === "git_worktrees_root" || hit.kind === "owner_approval") {
       throw new ToolError(
         `Task worktree write denied (${tool}): direct mutation of collaboration task root is forbidden.`,
       );
     }
-    this._assertTaskWritable(hit.task, who, tool, expectedGeneration);
+    this._assertTaskWritable(hit.task, who, tool, expectedGeneration, extractOAuthSession(auth));
   }
 
   /**
@@ -858,17 +882,18 @@ export class WorktreeWriteGuard {
     const canonical = resolveCanonicalPath(resolvedPath);
     const hit = this.findProtectedTarget(canonical);
     if (!hit) return null;
-    if (hit.kind === "tasks_root" || hit.kind === "git_worktrees_root") {
+    if (hit.kind === "tasks_root" || hit.kind === "git_worktrees_root" || hit.kind === "owner_approval") {
       throw new ToolError(
         "Task worktree write denied (transfer_issue): direct mutation of collaboration task root is forbidden.",
       );
     }
     const who = extractOAuthActor(auth, this.actorFn);
-    this._assertTaskWritable(hit.task, who, "transfer_issue");
+    this._assertTaskWritable(hit.task, who, "transfer_issue", null, extractOAuthSession(auth));
     return {
       taskId: hit.task.id,
       owner: who,
       generation: hit.task.lease.generation,
+      session: hit.task.lease.session ?? null,
       canonicalTarget: canonical,
       // Original (non-canonicalized) path, re-canonicalized at commit so a
       // symlink/junction swapped after issue is detected as redirection.
@@ -897,7 +922,7 @@ export class WorktreeWriteGuard {
       );
     }
     // Owner, state, active lease and exact generation must still match.
-    this._assertTaskWritable(hit.task, binding.owner, "transfer_commit", binding.generation);
+    this._assertTaskWritable(hit.task, binding.owner, "transfer_commit", binding.generation, binding.session ?? null);
   }
 
   beginUpload(binding, targetPath) {
@@ -1023,13 +1048,19 @@ export class WorktreeWriteGuard {
     const cmdLower = cmdText.toLowerCase();
     const cmdNorm = cmdLower.replace(/\\/g, "/");
     const tasks = this._listTasksWithDirs();
+    if (this.board.takeoverApprovals?.dir) {
+      const approvalNorm = normalizePathForCompare(this.board.takeoverApprovals.dir).replace(/\\/g, "/");
+      if (cmdNorm.includes(approvalNorm) || cmdNorm.includes("collaboration/owner-approvals")) {
+        throw new ToolError("Owner takeover approval must be created locally by the project owner.");
+      }
+    }
 
     // 1. If workdir itself is inside a protected task directory (or tasks root).
     if (cwdHit) {
-      if (cwdHit.kind === "tasks_root" || cwdHit.kind === "git_worktrees_root") {
+      if (cwdHit.kind === "tasks_root" || cwdHit.kind === "git_worktrees_root" || cwdHit.kind === "owner_approval") {
         throw new ToolError("Task worktree shell denied: cannot execute commands in collaboration task root.");
       }
-      this._assertTaskWritable(cwdHit.task, who, "shell", expectedGeneration);
+      this._assertTaskWritable(cwdHit.task, who, "shell", expectedGeneration, extractOAuthSession(auth));
       if (background) {
         throw new ToolError(
           "Task worktree shell denied: background shell execution is forbidden inside collaboration worktrees because detached processes cannot be bounded to lease expiry.",
@@ -1104,7 +1135,7 @@ export class WorktreeWriteGuard {
         );
       }
       for (const task of referencedTasks) {
-        this._assertTaskWritable(task, who, "shell", expectedGeneration);
+        this._assertTaskWritable(task, who, "shell", expectedGeneration, extractOAuthSession(auth));
       }
       for (const pattern of UNCONSTRAINABLE_SHELL_PATTERNS) {
         if (pattern.test(cmdText)) {
@@ -1137,7 +1168,7 @@ export class WorktreeWriteGuard {
         const candidate = resolveCanonicalPath(tok, canonicalCwd);
         const hit = this.findProtectedTarget(candidate);
         if (hit) {
-          if (hit.kind === "tasks_root" || hit.kind === "git_worktrees_root") {
+          if (hit.kind === "tasks_root" || hit.kind === "git_worktrees_root" || hit.kind === "owner_approval") {
             throw new ToolError(
               "Task worktree shell denied: command resolves into collaboration task storage.",
             );
@@ -1147,7 +1178,7 @@ export class WorktreeWriteGuard {
               "Task worktree shell denied: background shell commands targeting collaboration worktrees are forbidden.",
             );
           }
-          this._assertTaskWritable(hit.task, who, "shell", expectedGeneration);
+          this._assertTaskWritable(hit.task, who, "shell", expectedGeneration, extractOAuthSession(auth));
           tokenTasks.set(hit.task.id, {
             taskId: hit.task.id,
             owner: who,
