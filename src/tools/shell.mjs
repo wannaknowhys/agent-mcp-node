@@ -180,8 +180,9 @@ class BoundedOutputCollector {
 }
 
 export class ShellRunner {
-  constructor(workspace) {
+  constructor(workspace, { inflightTracker = null } = {}) {
     this.workspace = workspace;
+    this.inflightTracker = inflightTracker;
   }
 
   resolveWorkdir(workdir) {
@@ -195,7 +196,7 @@ export class ShellRunner {
     return resolved;
   }
 
-  runBackground(command, cwd) {
+  runBackground(command, cwd, inflightHandles = []) {
     const logDir = path.join(this.workspace.root, ".agent-mcp", "shell");
     fs.mkdirSync(logDir, { recursive: true });
 
@@ -219,6 +220,27 @@ export class ShellRunner {
         stdio: ["ignore", logFd, logFd],
       });
       child.unref();
+      if (inflightHandles.length > 0) {
+        this.inflightTracker?.attachShellProcess(inflightHandles, child.pid);
+        const refresh = setInterval(() => {
+          this.inflightTracker?.refreshShellProcess(inflightHandles, child.pid);
+        }, 5000);
+        refresh.unref();
+        child.on("error", (err) => {
+          clearInterval(refresh);
+          this.inflightTracker?.finishShell(inflightHandles, { spawnError: err.message });
+        });
+        child.on("close", () => {
+          clearInterval(refresh);
+          this.inflightTracker?.refreshShellProcess(inflightHandles, child.pid);
+          this.inflightTracker?.finishShell(inflightHandles, {});
+        });
+      }
+    } catch (err) {
+      if (inflightHandles.length > 0) {
+        this.inflightTracker?.finishShell(inflightHandles, { spawnError: err.message });
+      }
+      throw err;
     } finally {
       fs.closeSync(logFd);
     }
@@ -240,15 +262,28 @@ export class ShellRunner {
     }
 
     const cwd = this.resolveWorkdir(workdir);
-    this.workspace.assertShellAllowed({
-      command,
-      workdir: cwd,
-      background,
-      auth: options.auth ?? null,
-    });
+    const admission = this.workspace.guard
+      ? this.workspace.guard.assertShellAllowed({
+          command,
+          workdir: cwd,
+          background,
+          auth: options.auth ?? null,
+        })
+      : (this.workspace.assertShellAllowed({
+          command,
+          workdir: cwd,
+          background,
+          auth: options.auth ?? null,
+        }),
+        { tasks: [] });
+    // Register protected-task shell executions before spawning so handoff,
+    // takeover and same-client reconnect cannot create a second writer
+    // while this process tree is alive.
+    const inflightHandles =
+      this.inflightTracker?.beginShell(admission, { workdir: cwd }) ?? [];
 
     if (background) {
-      return this.runBackground(command, cwd);
+      return this.runBackground(command, cwd, inflightHandles);
     }
 
     const timeoutMs = Math.max(
@@ -269,6 +304,23 @@ export class ShellRunner {
 
       const collector = new BoundedOutputCollector();
       let timedOut = false;
+      if (inflightHandles.length > 0) {
+        this.inflightTracker?.attachShellProcess(inflightHandles, child.pid);
+      }
+      const refreshTimer =
+        inflightHandles.length > 0
+          ? setInterval(() => {
+              this.inflightTracker?.refreshShellProcess(inflightHandles, child.pid);
+            }, 1000)
+          : null;
+      refreshTimer?.unref();
+      const finishInflight = (opts) => {
+        if (refreshTimer) clearInterval(refreshTimer);
+        if (inflightHandles.length > 0) {
+          this.inflightTracker?.refreshShellProcess(inflightHandles, child.pid);
+          this.inflightTracker?.finishShell(inflightHandles, opts);
+        }
+      };
 
       const onData = (chunk) => {
         collector.push(chunk);
@@ -284,11 +336,13 @@ export class ShellRunner {
 
       child.on("error", (err) => {
         clearTimeout(timer);
+        finishInflight({ spawnError: err.message });
         reject(new ToolError(`Failed to spawn shell: ${err.message}`));
       });
 
       child.on("close", (code) => {
         clearTimeout(timer);
+        finishInflight({ timedOut });
         const body = collector.format().trimEnd();
         const parts = [];
         if (body) parts.push(body);

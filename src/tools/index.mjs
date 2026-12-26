@@ -1,5 +1,6 @@
 // Tool registration for all Phase 2 + Phase 3 MCP tools (11 tools total + health).
 
+import path from "node:path";
 import { z } from "zod";
 import { actor } from "../collab/board.mjs";
 import { WorktreeWriteGuard } from "../collab/lease-guard.mjs";
@@ -23,10 +24,13 @@ export function registerAllTools(
   { config, audit, authContext = null, transferStore = null, controllerManager = null, board = null },
 ) {
   const activeBoard = board ?? authContext?.board ?? null;
+  const writeGuard = activeBoard
+    ? (activeBoard.writeGuard ??= new WorktreeWriteGuard(activeBoard, actor))
+    : null;
   const workspace = new Workspace(config.work_dir, config.allow_outside_root, {
-    guard: activeBoard ? new WorktreeWriteGuard(activeBoard, actor) : null,
+    guard: writeGuard,
   });
-  const shellRunner = new ShellRunner(workspace);
+  const shellRunner = new ShellRunner(workspace, { inflightTracker: writeGuard });
   const dangerGuard = getSharedGuard({
     enabled: config.dangerous_confirm === true,
     popupEnabled: config.dangerous_confirm_popup === true,
@@ -178,14 +182,26 @@ export function registerAllTools(
       if (!transferStore) {
         throw new Error("Transfer store is not initialized.");
       }
+      const bindings = [];
       if (args.op === "upload") {
         const auth = resolveCallAuth(extra);
         for (const spec of args.files) {
           const resolved = workspace.resolve(spec.path, { mustExist: false, allowRoot: false });
-          workspace.assertWriteAllowed(resolved, { tool: "transfer_issue", auth });
+          // Bind task-worktree uploads to task/owner/generation/canonical
+          // target; ordinary paths return null and stay fully compatible.
+          bindings.push(
+            writeGuard
+              ? writeGuard.authorizeUpload(resolved, {
+                  auth,
+                  requestedPath: path.isAbsolute(spec.path)
+                    ? spec.path
+                    : path.join(workspace.root, spec.path),
+                })
+              : (workspace.assertWriteAllowed(resolved, { tool: "transfer_issue", auth }), null),
+          );
         }
       }
-      const grant = await transferStore.issue(args.op, args.files, authContext.family);
+      const grant = await transferStore.issue(args.op, args.files, authContext.family, { bindings });
       return { content: [{ type: "text", text: JSON.stringify(grant) }] };
     },
   });

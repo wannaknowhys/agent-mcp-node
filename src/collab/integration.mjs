@@ -203,6 +203,7 @@ export class CollabIntegration {
     // Wire lifecycle hooks onto the Board instance
     board.checkpointHooks = this.checkpointHooks;
     board.processTracker = this.tracker;
+    if (this.tracker.inspector) board._inflightInspector = this.tracker.inspector;
     if (!board._hasCustomStopVerifier) {
       board.verifyStopped =
         options.verifyStopped ??

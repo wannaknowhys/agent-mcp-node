@@ -131,7 +131,9 @@ export class TransferStore {
     this.workspace = workspace;
     this.stagingRoot = path.resolve(stagingRoot);
     fs.mkdirSync(this.stagingRoot, { recursive: true });
-    this.limits = { ...DEFAULT_TRANSFER_LIMITS, ...limits };
+    const { uploadGuard = null, ...limitOverrides } = limits;
+    this.uploadGuard = uploadGuard;
+    this.limits = { ...DEFAULT_TRANSFER_LIMITS, ...limitOverrides };
     this._byToken = new Map(); // tokenHash -> session
     this._byId = new Map(); // sessionId -> session
     this._timers = new Set();
@@ -206,7 +208,7 @@ export class TransferStore {
     }
   }
 
-  async issue(op, files, family = null) {
+  async issue(op, files, family = null, { bindings = [] } = {}) {
     if (op !== "download" && op !== "upload") {
       throw new ToolError("op must be 'download' or 'upload'");
     }
@@ -221,7 +223,7 @@ export class TransferStore {
     const seen = new Set();
     let totalBytes = 0;
 
-    for (const entry of files) {
+    for (const [entryIndex, entry] of files.entries()) {
       if (!entry || typeof entry !== "object") {
         throw new ToolError("each file entry must be an object");
       }
@@ -288,9 +290,20 @@ export class TransferStore {
       seen.add(key);
       totalBytes += size;
 
+      const binding = op === "upload" ? (bindings[entryIndex] ?? null) : null;
+      if (binding) {
+        const boundKey =
+          process.platform === "win32"
+            ? path.resolve(binding.canonicalTarget).toLowerCase()
+            : path.resolve(binding.canonicalTarget);
+        if (boundKey !== key) {
+          throw new ToolError(`upload binding target mismatch for ${rawPath}`);
+        }
+      }
       grants.push({
         fileId: crypto.randomUUID().replace(/-/g, ""),
         path: resolved,
+        binding,
         display: this.workspace.display(resolved),
         op,
         size,
@@ -553,6 +566,26 @@ export class TransferStore {
       return;
     }
 
+    // Task-worktree uploads are bound to task/owner/generation at issue time.
+    // Register in-flight before receiving the body so handoff/takeover are
+    // mutually exclusive with this upload, and fail closed without a guard.
+    let inflightHandle = null;
+    let inflightOutcome = "failed";
+    if (grant.binding) {
+      if (!this.uploadGuard) {
+        sendJson(res, 409, { error: "upload_guard_unavailable" });
+        return;
+      }
+      try {
+        this.uploadGuard.revalidateUploadBinding(grant.binding, grant.path);
+        inflightHandle = this.uploadGuard.beginUpload(grant.binding, grant.path);
+      } catch (err) {
+        this._failGrant(session, grant, `lease binding invalid: ${err.message}`);
+        sendJson(res, 409, { error: "lease_binding_invalid", detail: err.message });
+        return;
+      }
+    }
+    try {
     const declared = grant.size;
     if (req.headers["content-length"] !== undefined) {
       const cl = Number(req.headers["content-length"]);
@@ -647,15 +680,32 @@ export class TransferStore {
       return;
     }
 
+    // Final commit gate, executed synchronously with the rename below (no
+    // await in between): session/family must still be valid and, for task
+    // worktrees, owner + active lease + exact generation + canonical target
+    // are revalidated. A stale generation can never overwrite newer results.
     try {
+      if (Date.now() >= session.expiresAtMs || session.terminalAt !== null) {
+        throw new Error("transfer session expired before commit");
+      }
+      if (session.family && authStore && !authStore.activeFamily(session.family)) {
+        throw new Error("grant family no longer active");
+      }
+      if (grant.status !== "in_progress") {
+        throw new Error(`upload no longer in progress (${grant.status})`);
+      }
+      if (grant.binding) {
+        this.uploadGuard.revalidateUploadBinding(grant.binding, grant.path);
+      }
       commitStagingFile(stagingPath, grant.path);
     } catch (err) {
       cleanupStaging();
-      this._failGrant(session, grant, `commit failed: ${err.message}`);
-      sendJson(res, 500, { error: "commit failed" });
+      this._failGrant(session, grant, `commit denied: ${err.message}`);
+      sendJson(res, 409, { error: "commit_denied", detail: err.message });
       return;
     }
 
+    inflightOutcome = "finished";
     grant.status = "done";
     this._checkAllTerminal(session);
     sendJson(res, 200, {
@@ -664,6 +714,11 @@ export class TransferStore {
       size: written,
       sha256: actualSha,
     });
+    } finally {
+      if (inflightHandle) {
+        this.uploadGuard?.finishInflight(inflightHandle, inflightOutcome);
+      }
+    }
   }
 
   _failGrant(session, grant, reason) {

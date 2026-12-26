@@ -1,6 +1,7 @@
 import { DEFAULT_LEASE_MS, leaseState, newLease, requireActive, requireActor } from "./lease.mjs";
-import { LeaseExecutionStore, createOsProcessInspector, verifyProcessRecordStopped } from "./lease-guard.mjs";
+import { LeaseExecutionStore, createOsProcessInspector, verifyProcessRecordStopped, verifyInflightOperationsStopped } from "./lease-guard.mjs";
 import { acquireBoardInstance } from "./instance-lock.mjs";
+import { InflightOperationStore } from "./lease-inflight.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -79,6 +80,8 @@ export class Board {
       CREATE TABLE IF NOT EXISTS events(task TEXT, rev INTEGER, who TEXT, action TEXT, note TEXT, at TEXT,
         PRIMARY KEY(task,rev));`);
       this.executionStore = new LeaseExecutionStore(this.db);
+      this.inflightStore = new InflightOperationStore(this.db, { clock: this.clock, instanceId: this.instance.id });
+      this._inflightInspector = null;
     } catch (error) {
       try { this.db?.close(); } finally { this.instance.release(); }
       throw error;
@@ -116,6 +119,25 @@ export class Board {
     }
     this.startupRecovered = true;
   }
+  /**
+   * Ownership transitions (claim/handoff/complete/cancel) are mutually
+   * exclusive with registered in-flight uploads/direct shells: while one is
+   * active (or not yet OS-verified stopped after a restart) the transition
+   * is refused, so an old generation can never land writes after handover.
+   */
+  assertNoInflight(task, action) {
+    if (!this.inflightStore) return;
+    this._inflightInspector ??= createOsProcessInspector();
+    const proof = verifyInflightOperationsStopped(this.inflightStore, this._inflightInspector, task.id);
+    if (!proof.stopped) {
+      const kinds = [...new Set(proof.active.map((op) => op.kind))].join(", ");
+      throw Error(
+        `Task ${action} blocked: ${proof.active.length} in-flight operation(s) (${kinds}) ` +
+          `still active for task ${task.id}; wait for them to finish or verify them stopped first.`,
+      );
+    }
+  }
+
   get(id) {
     const row = this.db.prepare("SELECT body FROM tasks WHERE id=?").get(id);
     if (!row) throw Error("Task not found");
@@ -254,6 +276,9 @@ export class Board {
       throw Error("Stop not verified");
     const current=this.leaseTask(who,{id:t.id,rev:t.rev});
     eligible(current);
+    // Re-check in-flight operations after the async stop verification so a
+    // direct shell/upload registered meanwhile cannot race the takeover.
+    this.assertNoInflight(current,"takeover");
     this.checkout(current);
     return this.save(current,who,"takeover",{owner:who,state:"claimed",target:null,
       route:null,model:null,effort:null,lease:newLease(this.clock(),this.leaseMs)});
@@ -262,6 +287,7 @@ export class Board {
     const t=this.leaseTask(who,{id,rev});
     if (action==="claim") {
       if (t.state!=="open" || (t.target && t.target!==who)) throw Error("Task unavailable");
+      this.assertNoInflight(t,"claim");
       const blocked=this.blockedBy(t.spec);
       if (blocked.length) throw Error("Unfinished dependencies: "+blocked.join(", "));
       return this.save(t,who,action,{...this.checkout(t),state:"claimed",owner:who,target:null,lease:newLease(this.clock(),this.leaseMs)});
@@ -276,6 +302,7 @@ export class Board {
     requireActive(t,this.clock());
     if (!note.trim()) throw Error("Provide a progress or handoff note");
     if (action==="handoff") {
+      this.assertNoInflight(t,"handoff");
       const next = this.save(t,who,action,{state:"open",owner:null,lease:null,target},note);
       this.checkpointHooks?.onWebUpdate?.({ who, task: t, action: "handoff", note });
       return next;
@@ -286,11 +313,13 @@ export class Board {
       return next;
     }
     if (action==="complete") {
+      this.assertNoInflight(t,"complete");
       const next = this.save(t,who,action,{state:"done",lease:null},note);
       this.checkpointHooks?.onWebUpdate?.({ who, task: next, action: "complete", note });
       return next;
     }
     if (action==="cancel") {
+      this.assertNoInflight(t,"cancel");
       const next = this.save(t,who,action,{state:"cancelled",lease:null},note);
       this.checkpointHooks?.onWebUpdate?.({ who, task: next, action: "cancel", note });
       return next;

@@ -1,8 +1,9 @@
 // Native node:http server hosting OAuth 2.0 endpoints, /transfer routes, and owner-only /mcp transport.
 
 import http from "node:http";
-import { Board } from "../collab/board.mjs";
+import { Board, actor } from "../collab/board.mjs";
 import { attachIntegration } from "../collab/integration.mjs";
+import { WorktreeWriteGuard } from "../collab/lease-guard.mjs";
 import { sameMachinePeer } from "./trial.mjs";
 import path from "node:path";
 import { handleOAuthRequest } from "../auth/oauth.mjs";
@@ -99,11 +100,16 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
   // Shared across stateless transports, scoped to this HTTP server.
   if (!config.public_url || config.public_url !== authStore.issuer) throw new Error("Invalid OAuth issuer");
   const workspace = new Workspace(config.work_dir, config.allow_outside_root);
+  // One shared guard instance binds uploads at issue time, registers them
+  // in-flight, and revalidates lease generation synchronously at commit.
   const stagingRoot = path.join(config.dataDir, "transfer-staging");
   const board = config.collaboration === true ? new Board(config) : null;
   let transferStore, activeController;
   try {
+    const writeGuard = board ? (board.writeGuard ??= new WorktreeWriteGuard(board, actor)) : null;
+    if (writeGuard) workspace.setGuard(writeGuard);
     transferStore = new TransferStore(workspace, stagingRoot, {
+      uploadGuard: writeGuard,
       max_file_bytes: config.transfer_max_file_bytes,
       max_bundle_bytes: config.transfer_max_bundle_bytes,
       max_files: config.transfer_max_files,

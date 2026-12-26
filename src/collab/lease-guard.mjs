@@ -140,7 +140,7 @@ export function createOsProcessInspector() {
   };
 }
 
-function collectDescendantEntries(processes, rootPid, rootStartTime = null) {
+export function collectDescendantEntries(processes, rootPid, rootStartTime = null) {
   const byPpid = new Map();
   const byPid = new Map();
   for (const p of processes) {
@@ -520,6 +520,74 @@ export function snapshotTrackedChildren(store, inspector, { taskId, generation, 
   return descendants;
 }
 
+/** Capture root identity + descendants for a live pid, or null when unverifiable. */
+export function captureProcessTree(inspector, pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const snap = inspector?.snapshot?.();
+  if (!snap?.verifiable || !Array.isArray(snap.processes)) return null;
+  const { root, rootMatches, descendants } = collectDescendantEntries(snap.processes, pid, null);
+  if (!root || !rootMatches) return { pid, processStartTime: null, children: descendants, rootAlive: false };
+  return { pid, processStartTime: root.startTime ?? null, children: descendants, rootAlive: true };
+}
+
+/**
+ * Decide whether every registered in-flight operation for a task is stopped.
+ * Same-instance uploads are still receiving/committing in this process and
+ * always block. Records from a previous server instance: uploads can never
+ * commit (their session is gone) and are pruned; shell trees must be
+ * OS-verified stopped with identity, otherwise they block (fail closed).
+ * Verified-stopped records are finished as a side effect.
+ */
+function writerChildren(children) {
+  // Console host processes are not writers; they routinely outlive a shell.
+  return (children ?? []).filter((c) => (c.name ?? "").toLowerCase() !== "conhost.exe");
+}
+
+export function verifyInflightOperationsStopped(store, inspector, taskId) {
+  if (!store || !taskId) return { stopped: true, reason: "no_inflight_store", active: [] };
+  const active = store.listActive(taskId);
+  const blocking = [];
+  for (const op of active) {
+    if (op.instanceId === store.instanceId) {
+      if (op.kind === "shell" && op.pid !== null) {
+        const proof = verifyProcessRecordStopped(
+          { pid: op.pid, processStartTime: op.processStartTime, childPids: writerChildren(op.childPids), notStarted: false },
+          inspector,
+        );
+        if (proof.executorStopped && proof.processTreeStopped) {
+          store.finish(op.id, "finished", "verified_stopped");
+          continue;
+        }
+      }
+      blocking.push(op);
+      continue;
+    }
+    // Previous server instance.
+    if (op.kind === "upload") {
+      store.finish(op.id, "abandoned", "server_restarted_upload_session_gone");
+      continue;
+    }
+    if (op.pid === null) {
+      blocking.push(op);
+      continue;
+    }
+    const proof = verifyProcessRecordStopped(
+      { pid: op.pid, processStartTime: op.processStartTime, childPids: writerChildren(op.childPids), notStarted: false },
+      inspector,
+    );
+    if (proof.executorStopped && proof.processTreeStopped) {
+      store.finish(op.id, "finished", "verified_stopped_after_restart");
+      continue;
+    }
+    blocking.push(op);
+  }
+  return {
+    stopped: blocking.length === 0,
+    reason: blocking.length === 0 ? "inflight_stopped" : "inflight_operations_active",
+    active: blocking,
+  };
+}
+
 /**
  * Fail-closed server-side stop verifier for Board.takeover.
  * Never trusts missing in-memory records, bare PID absence without identity, erroneous markExited,
@@ -535,6 +603,14 @@ export function createSecureStopVerifier(board, tracker, options = {}) {
     }
     if (board.jobs.has(task.id) || task.state === "running") {
       return { executorStopped: false, processTreeStopped: false, reason: "local_job_running" };
+    }
+
+    // In-flight direct uploads/shells bound to any generation of this task
+    // must be finished or OS-verified stopped before ownership can move,
+    // including same-client reconnect after expiry.
+    const inflight = verifyInflightOperationsStopped(board.inflightStore, inspector, task.id);
+    if (!inflight.stopped) {
+      return { executorStopped: false, processTreeStopped: false, reason: "inflight_operations_active" };
     }
 
     const generation = task.lease.generation;
@@ -602,9 +678,10 @@ function extractOAuthActor(auth, actorFn) {
  * across read/write/edit/patch/shell/transfer tools while keeping non-collaboration paths compatible.
  */
 export class WorktreeWriteGuard {
-  constructor(board, actorFn) {
+  constructor(board, actorFn, { processInspector = null } = {}) {
     this.board = board;
     this.actorFn = actorFn;
+    this.inspector = processInspector ?? createOsProcessInspector();
     const canonicalRoot = resolveCanonicalPath(board.root);
     this.tasksRoot = resolveCanonicalPath(path.join(path.dirname(canonicalRoot), ".agent-mcp-tasks"));
     this.gitWorktreesRoot = resolveCanonicalPath(path.join(canonicalRoot, ".git", "worktrees"));
@@ -694,6 +771,172 @@ export class WorktreeWriteGuard {
     this._assertTaskWritable(hit.task, who, tool, expectedGeneration);
   }
 
+  /**
+   * Authorize an upload target at issue time. Returns a binding pinning the
+   * upload to task/owner/lease-generation/canonical target, or null for
+   * ordinary non-task paths (fully compatible).
+   */
+  authorizeUpload(resolvedPath, { auth = null, requestedPath = null } = {}) {
+    const canonical = resolveCanonicalPath(resolvedPath);
+    const hit = this.findProtectedTarget(canonical);
+    if (!hit) return null;
+    if (hit.kind === "tasks_root" || hit.kind === "git_worktrees_root") {
+      throw new ToolError(
+        "Task worktree write denied (transfer_issue): direct mutation of collaboration task root is forbidden.",
+      );
+    }
+    const who = extractOAuthActor(auth, this.actorFn);
+    this._assertTaskWritable(hit.task, who, "transfer_issue");
+    return {
+      taskId: hit.task.id,
+      owner: who,
+      generation: hit.task.lease.generation,
+      canonicalTarget: canonical,
+      // Original (non-canonicalized) path, re-canonicalized at commit so a
+      // symlink/junction swapped after issue is detected as redirection.
+      requestedPath: requestedPath ?? resolvedPath,
+    };
+  }
+
+  /**
+   * Revalidate an upload binding immediately before the synchronous commit.
+   * Must be called in the same tick as the rename so handoff/takeover (also
+   * synchronous board transitions, additionally blocked while an upload is
+   * registered in-flight) cannot interleave between check and landing.
+   */
+  revalidateUploadBinding(binding, resolvedPath) {
+    if (!binding) return;
+    const canonical = resolveCanonicalPath(binding.requestedPath ?? resolvedPath);
+    if (normalizePathForCompare(canonical) !== normalizePathForCompare(binding.canonicalTarget)) {
+      throw new ToolError(
+        `Upload commit denied: target redirected from bound canonical path for task ${binding.taskId}.`,
+      );
+    }
+    const hit = this.findProtectedTarget(canonical);
+    if (!hit || hit.kind !== "task_worktree" || hit.task.id !== binding.taskId) {
+      throw new ToolError(
+        `Upload commit denied: target no longer inside task ${binding.taskId} worktree.`,
+      );
+    }
+    // Owner, state, active lease and exact generation must still match.
+    this._assertTaskWritable(hit.task, binding.owner, "transfer_commit", binding.generation);
+  }
+
+  beginUpload(binding, targetPath) {
+    if (!binding) return null;
+    if (!this.board.inflightStore) {
+      throw new ToolError("Upload denied: in-flight registry unavailable for task worktree upload.");
+    }
+    return this.board.inflightStore.begin({
+      taskId: binding.taskId,
+      owner: binding.owner,
+      generation: binding.generation,
+      kind: "upload",
+      target: targetPath,
+    });
+  }
+
+  finishInflight(handle, state = "finished", detail = null) {
+    if (!handle?.id) return;
+    this.board.inflightStore?.finish(handle.id, state, detail);
+  }
+
+  /** Register admitted direct shell executions (one record per protected task). */
+  beginShell(admission, { workdir = null } = {}) {
+    const tasks = admission?.tasks ?? [];
+    if (tasks.length === 0) return [];
+    if (!this.board.inflightStore) {
+      throw new ToolError("Task worktree shell denied: in-flight registry unavailable.");
+    }
+    return tasks.map((t) =>
+      this.board.inflightStore.begin({
+        taskId: t.taskId,
+        owner: t.owner,
+        generation: t.generation,
+        kind: "shell",
+        target: workdir,
+      }),
+    );
+  }
+
+  attachShellProcess(handles, pid) {
+    if (!handles?.length || !Number.isSafeInteger(pid) || pid <= 0) return;
+    // No OS snapshot here: it is slow and short shells exit before it
+    // returns. Identity/children are captured on refresh and at finish.
+    for (const handle of handles) {
+      this.board.inflightStore?.updateProcess(handle.id, { pid });
+    }
+  }
+
+  refreshShellProcess(handles, pid) {
+    if (!handles?.length || !Number.isSafeInteger(pid) || pid <= 0) return;
+    const captured = captureProcessTree(this.inspector, pid);
+    if (!captured) return;
+    for (const handle of handles) {
+      const existing = this.board.inflightStore?.get(handle.id);
+      if (!existing || existing.state !== "active") continue;
+      const merged = mergeChildren(writerChildren(existing.childPids), writerChildren(captured.children));
+      this.board.inflightStore.updateProcess(handle.id, {
+        pid,
+        processStartTime: captured.processStartTime ?? existing.processStartTime,
+        children: merged,
+      });
+    }
+  }
+
+  /**
+   * Release shell records only once the whole tree is verifiably stopped.
+   * Detached grandchildren that outlive the shell keep the record active so
+   * handoff/takeover stay blocked until they are confirmed stopped.
+   */
+  finishShell(handles, { timedOut = false, spawnError = null } = {}) {
+    if (!handles?.length) return;
+    for (const handle of handles) {
+      const existing = this.board.inflightStore?.get(handle.id);
+      if (!existing || existing.state !== "active") continue;
+      if (spawnError) {
+        this.board.inflightStore.finish(handle.id, "failed", `spawn_error: ${spawnError}`);
+        continue;
+      }
+      if (existing.pid === null) {
+        this.board.inflightStore.finish(handle.id, "finished", timedOut ? "timeout_no_pid" : "finished_no_pid");
+        continue;
+      }
+      // The shell close event observed by this process is authoritative for
+      // root exit. When no start-time identity was captured (short shell),
+      // only recorded writer children still need OS verification.
+      const children = writerChildren(existing.childPids);
+      const proof = existing.processStartTime
+        ? verifyProcessRecordStopped(
+            {
+              pid: existing.pid,
+              processStartTime: existing.processStartTime,
+              childPids: children,
+              notStarted: false,
+            },
+            this.inspector,
+          )
+        : {
+            executorStopped: true,
+            processTreeStopped: children.every((child) => {
+              const childProof = verifyProcessRecordStopped(
+                { pid: child.pid, processStartTime: child.startTime, childPids: [], notStarted: false },
+                this.inspector,
+              );
+              return childProof.executorStopped && childProof.processTreeStopped;
+            }),
+            reason: "shell_close_observed",
+          };
+      if (proof.executorStopped && proof.processTreeStopped) {
+        this.board.inflightStore.finish(handle.id, timedOut ? "timeout" : "finished", proof.reason);
+      } else {
+        this.board.inflightStore.updateProcess(handle.id, {
+          detail: timedOut ? "timeout_tree_still_alive" : "tree_still_alive_after_shell_exit",
+        });
+      }
+    }
+  }
+
   assertShellAllowed({ command, workdir, background = false, auth = null, expectedGeneration = null } = {}) {
     const canonicalCwd = resolveCanonicalPath(workdir);
     const cwdHit = this.findProtectedTarget(canonicalCwd);
@@ -758,12 +1001,14 @@ export class WorktreeWriteGuard {
           );
         }
       }
-      return;
+      return {
+        tasks: [{ taskId: cwdHit.task.id, owner: who, generation: cwdHit.task.lease.generation }],
+      };
     }
 
     // 2. Workdir is outside task worktrees: keep normal non-collaboration commands compatible,
     //    but block direct/aliased/obfuscated attempts to mutate protected task worktrees.
-    if (tasks.length === 0) return;
+    if (tasks.length === 0) return { tasks: [] };
 
     // Check explicit references to any task ID or task directory path.
     const referencedTasks = [];
@@ -790,7 +1035,13 @@ export class WorktreeWriteGuard {
           );
         }
       }
-      return;
+      return {
+        tasks: referencedTasks.map((task) => ({
+          taskId: task.id,
+          owner: who,
+          generation: task.lease.generation,
+        })),
+      };
     }
 
     if (cmdNorm.includes(".agent-mcp-tasks") || cmdNorm.includes(".git/worktrees")) {
@@ -800,6 +1051,7 @@ export class WorktreeWriteGuard {
     }
 
     // Check path-like tokens in command that resolve via relative/symlink/junction into any task worktree.
+    const tokenTasks = new Map();
     const tokens = cmdText.match(/[^\s"'`;|&<>]+/g) ?? [];
     for (const tok of tokens) {
       if (!tok.includes("/") && !tok.includes("\\") && !tok.includes("..")) continue;
@@ -818,6 +1070,11 @@ export class WorktreeWriteGuard {
             );
           }
           this._assertTaskWritable(hit.task, who, "shell", expectedGeneration);
+          tokenTasks.set(hit.task.id, {
+            taskId: hit.task.id,
+            owner: who,
+            generation: hit.task.lease.generation,
+          });
         }
       } catch (err) {
         if (err instanceof ToolError) throw err;
@@ -832,5 +1089,6 @@ export class WorktreeWriteGuard {
         );
       }
     }
+    return { tasks: [...tokenTasks.values()] };
   }
 }
