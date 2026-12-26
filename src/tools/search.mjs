@@ -1,9 +1,10 @@
 // File search tools: glob and grep (ripgrep-accelerated with pure-JS fallback).
 
-import { spawn, spawnSync } from "node:child_process";
+import { Worker, workerData, parentPort } from "node:worker_threads";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { ToolError, decodeText, looksBinary, normalizeNewlines } from "./workspace.mjs";
+import { Workspace, ToolError, decodeText, looksBinary, normalizeNewlines } from "./workspace.mjs";
 
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 1000;
@@ -175,6 +176,45 @@ function isHiddenName(name) {
   return name.startsWith(".") && name !== "." && name !== "..";
 }
 
+// Bound directory buffers by depth and close handles on early return.
+function* walkFiles(dir, state, hidden, rel = "") {
+  let handle;
+  try {
+    handle = fs.opendirSync(dir);
+  } catch {
+    return;
+  }
+  try {
+    while (!state.timedOut) {
+      if (Date.now() >= state.deadline) {
+        state.timedOut = true;
+        return;
+      }
+      let entry;
+      try {
+        entry = handle.readSync();
+      } catch {
+        return;
+      }
+      if (!entry) return;
+      if (entry.isSymbolicLink() || (!hidden && isHiddenName(entry.name))) continue;
+      const fullPath = path.join(dir, entry.name);
+      const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory() && !IGNORED_DIRS.has(entry.name)) {
+        yield* walkFiles(fullPath, state, hidden, entryRel);
+      } else if (entry.isFile()) {
+        yield { fullPath, entryRel };
+      }
+    }
+  } finally {
+    handle.closeSync();
+  }
+}
+
+function newestFirst(a, b) {
+  return b.mtimeMs - a.mtimeMs || a.display.localeCompare(b.display);
+}
+
 /**
  * Find files matching a glob pattern, sorted newest-first by mtime.
  */
@@ -203,50 +243,26 @@ export function globTool(workspace, { pattern, path: rawPath, hidden = false, li
 
   const matchers = compileGlobMatchers(relPattern);
   const cap = clampLimit(limit);
-  const deadline = Date.now() + TIMEOUT_MS;
+  const state = { deadline: Date.now() + TIMEOUT_MS, timedOut: false };
   const matches = [];
-  let timedOut = false;
-
-  const stack = [{ dir: searchRoot, rel: "" }];
-  while (stack.length > 0) {
-    if (Date.now() > deadline) {
-      timedOut = true;
-      break;
-    }
-    const { dir, rel } = stack.pop();
-    let entries;
+  let total = 0;
+  for (const { fullPath, entryRel } of walkFiles(searchRoot, state, hidden)) {
+    if (!matchers.some((re) => re.test(entryRel))) continue;
+    let mtimeMs = 0;
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      mtimeMs = fs.statSync(fullPath).mtimeMs;
     } catch {
-      continue;
+      // A file can disappear before stat.
     }
-
-    for (const entry of entries) {
-      if (!hidden && isHiddenName(entry.name)) continue;
-      if (entry.isSymbolicLink()) continue;
-
-      const fullPath = path.join(dir, entry.name);
-      const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
-
-      if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
-        stack.push({ dir: fullPath, rel: entryRel });
-      } else if (entry.isFile()) {
-        if (matchers.some((re) => re.test(entryRel))) {
-          let mtimeMs = 0;
-          try {
-            mtimeMs = fs.statSync(fullPath).mtimeMs;
-          } catch {
-            // Keep 0 if stat races with deletion.
-          }
-          matches.push({
-            display: workspace.display(fullPath),
-            mtimeMs,
-          });
-        }
-      }
+    total++;
+    matches.push({ display: workspace.display(fullPath), mtimeMs });
+    // Batch pruning retains the exact top K without storing every match.
+    if (matches.length >= 2 * cap) {
+      matches.sort(newestFirst);
+      matches.length = cap;
     }
   }
+  const { timedOut } = state;
 
   if (matches.length === 0) {
     const suffix = timedOut ? " (search timed out)" : "";
@@ -260,40 +276,19 @@ export function globTool(workspace, { pattern, path: rawPath, hidden = false, li
     };
   }
 
-  matches.sort((a, b) => {
-    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
-    return a.display.localeCompare(b.display);
-  });
-
+  matches.sort(newestFirst);
   const shown = matches.slice(0, cap);
   const lines = [
     `Found ${shown.length} file(s) matching '${pattern}':`,
     ...shown.map((m) => m.display),
   ];
-  if (matches.length > cap) {
-    lines.push(`... [limited to ${cap}; ${matches.length}${timedOut ? "+" : ""} matches]`);
+  if (total > cap) {
+    lines.push(`... [limited to ${cap}; ${total}${timedOut ? "+" : ""} matches]`);
   } else if (timedOut) {
     lines.push("... [search timed out before completing]");
   }
 
   return { content: [{ type: "text", text: lines.join("\n") }] };
-}
-
-let cachedRgAvailable = null;
-
-function hasRipgrep() {
-  if (cachedRgAvailable !== null) return cachedRgAvailable;
-  try {
-    const res = spawnSync("rg", ["--version"], {
-      stdio: "ignore",
-      windowsHide: true,
-      timeout: 3000,
-    });
-    cachedRgAvailable = res.status === 0;
-  } catch {
-    cachedRgAvailable = false;
-  }
-  return cachedRgAvailable;
 }
 
 function escapeRegExp(str) {
@@ -305,7 +300,7 @@ function truncateGrepLine(line) {
   return `${line.slice(0, MAX_GREP_LINE_CHARS)}…`;
 }
 
-function runRipgrep(workspace, targetPath, { pattern, include, caseSensitive, literal, cap }) {
+function runRipgrep(workspace, targetPath, { pattern, include, caseSensitive, literal, cap, deadline }) {
   return new Promise((resolve, reject) => {
     const args = [
       "--no-heading",
@@ -342,11 +337,11 @@ function runRipgrep(workspace, targetPath, { pattern, include, caseSensitive, li
     const timer = setTimeout(() => {
       timedOut = true;
       try {
-        child.kill();
+        child.kill("SIGKILL");
       } catch {
         // Ignore kill error.
       }
-    }, TIMEOUT_MS);
+    }, Math.max(1, deadline - Date.now()));
 
     const processLine = (rawLine) => {
       if (!rawLine || matches.length >= cap) return;
@@ -363,18 +358,20 @@ function runRipgrep(workspace, targetPath, { pattern, include, caseSensitive, li
       if (matches.length >= cap) {
         capped = true;
         try {
-          child.kill();
+          child.kill("SIGKILL");
         } catch {
           // Ignore kill error.
         }
       }
     };
 
+    child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
-      if (capped) return;
-      const text = carry + chunk.toString("utf8");
+      if (capped || timedOut) return;
+      const text = carry + chunk;
       const lines = text.split(/\r?\n/);
-      carry = lines.pop() ?? "";
+      // Keep room for a Windows path, line number and preview.
+      carry = (lines.pop() ?? "").slice(0, 32768 + 64 + MAX_GREP_LINE_CHARS);
       for (const line of lines) {
         processLine(line);
         if (capped) break;
@@ -392,7 +389,7 @@ function runRipgrep(workspace, targetPath, { pattern, include, caseSensitive, li
 
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (carry && !capped) processLine(carry);
+      if (carry && !capped && !timedOut) processLine(carry);
       // rg exit codes: 0 = matches, 1 = no matches, 2 = error (unless killed by us on cap/timeout).
       if (code === 2 && !capped && !timedOut && matches.length === 0) {
         reject(new ToolError(`grep failed: ${stderr.trim() || "invalid pattern"}`));
@@ -403,7 +400,7 @@ function runRipgrep(workspace, targetPath, { pattern, include, caseSensitive, li
   });
 }
 
-function runPureJsGrep(workspace, targetPath, { pattern, include, caseSensitive, literal, cap }) {
+function runPureJsGrep(workspace, targetPath, { pattern, include, caseSensitive, literal, cap, deadline }) {
   let regex;
   try {
     const source = literal ? escapeRegExp(pattern) : pattern;
@@ -413,10 +410,9 @@ function runPureJsGrep(workspace, targetPath, { pattern, include, caseSensitive,
   }
 
   const includeMatchers = include ? compileGlobMatchers(include) : null;
-  const deadline = Date.now() + TIMEOUT_MS;
+  const state = { deadline, timedOut: false };
   const matches = [];
   let capped = false;
-  let timedOut = false;
 
   const inspectFile = (fullPath, relForInclude) => {
     if (includeMatchers) {
@@ -427,71 +423,100 @@ function runPureJsGrep(workspace, targetPath, { pattern, include, caseSensitive,
       if (!ok) return;
     }
 
-    let st;
-    try {
-      st = fs.statSync(fullPath);
-    } catch {
-      return;
-    }
-    if (!st.isFile() || st.size > MAX_GREP_FILE_BYTES) return;
-
+    // Read at most the original file size even if a log keeps growing.
+    let fd;
     let raw;
     try {
-      raw = fs.readFileSync(fullPath);
+      fd = fs.openSync(fullPath, "r");
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.size > MAX_GREP_FILE_BYTES) return;
+      raw = Buffer.allocUnsafe(st.size);
+      let offset = 0;
+      while (offset < raw.length) {
+        const count = fs.readSync(fd, raw, offset, raw.length - offset, null);
+        if (!count) break;
+        offset += count;
+      }
+      raw = raw.subarray(0, offset);
     } catch {
       return;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
     if (looksBinary(raw)) return;
 
     const { text } = decodeText(raw);
-    const lines = normalizeNewlines(text).split("\n");
+    const normalized = normalizeNewlines(text);
     const disp = workspace.display(fullPath);
-
-    for (let i = 0; i < lines.length; i += 1) {
-      if (regex.test(lines[i])) {
-        matches.push(`${disp}:${i + 1}: ${truncateGrepLine(lines[i])}`);
+    let start = 0;
+    for (let number = 1; start <= normalized.length; number++) {
+      if (Date.now() >= deadline) {
+        state.timedOut = true;
+        return;
+      }
+      const end = normalized.indexOf("\n", start);
+      const line = normalized.slice(start, end < 0 ? undefined : end);
+      if (regex.test(line)) {
+        matches.push(`${disp}:${number}: ${truncateGrepLine(line)}`);
         if (matches.length >= cap) {
           capped = true;
           return;
         }
       }
+      if (end < 0) break;
+      start = end + 1;
     }
   };
 
-  const targetStat = fs.statSync(targetPath);
-  if (targetStat.isFile()) {
+  if (fs.statSync(targetPath).isFile()) {
     inspectFile(targetPath, path.basename(targetPath));
-    return { matches, capped, timedOut };
-  }
-
-  const stack = [{ dir: targetPath, rel: "" }];
-  while (stack.length > 0 && !capped) {
-    if (Date.now() > deadline) {
-      timedOut = true;
-      break;
-    }
-    const { dir, rel } = stack.pop();
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const fullPath = path.join(dir, entry.name);
-      const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
-        stack.push({ dir: fullPath, rel: entryRel });
-      } else if (entry.isFile()) {
-        inspectFile(fullPath, entryRel);
-        if (capped) break;
-      }
+  } else {
+    for (const { fullPath, entryRel } of walkFiles(targetPath, state, true)) {
+      inspectFile(fullPath, entryRel);
+      if (capped || state.timedOut) break;
     }
   }
+  return { matches, capped, timedOut: state.timedOut };
+}
 
-  return { matches, capped, timedOut };
+// JS uses ECMAScript regex and includes hidden/ignored files except IGNORED_DIRS.
+// rg uses Rust regex and its own hidden-file and ignore rules. Never retry a
+// rejected rg pattern in a different dialect.
+if (workerData?.kind === "agent-mcp-js-grep") {
+  try {
+    const { root, allowOutside, targetPath, options } = workerData;
+    const result = runPureJsGrep(new Workspace(root, allowOutside), targetPath, options);
+    parentPort.postMessage({ result });
+  } catch (err) {
+    parentPort.postMessage({ error: err.message });
+  }
+}
+
+function isolatedGrep(workspace, targetPath, options) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL(import.meta.url), {
+      workerData: {
+        kind: "agent-mcp-js-grep", root: workspace.root,
+        allowOutside: workspace.allowOutside, targetPath, options,
+      },
+      resourceLimits: { maxOldGenerationSizeMb: 128 },
+    });
+    // A single RegExp.test can outlive all cooperative deadline checks.
+    const timer = setTimeout(() => {
+      resolve({ matches: [], capped: false, timedOut: true });
+      void worker.terminate();
+    }, Math.max(1, options.deadline - Date.now()));
+    worker.once("message", ({ result, error }) => {
+      clearTimeout(timer);
+      if (error) reject(new ToolError(error));
+      else resolve(result);
+    });
+    worker.once("error", reject);
+    worker.once("exit", (code) => {
+      clearTimeout(timer);
+      if (code) reject(new ToolError(`Search worker exited with code ${code}`));
+    });
+  });
 }
 
 /**
@@ -500,6 +525,7 @@ function runPureJsGrep(workspace, targetPath, { pattern, include, caseSensitive,
 export async function grepTool(
   workspace,
   { pattern, path: rawPath, include, caseSensitive = true, literal = false, limit },
+  { timeoutMs = TIMEOUT_MS, useRipgrep = true } = {},
 ) {
   if (typeof pattern !== "string" || pattern.length === 0) {
     throw new ToolError("pattern must be a non-empty string.");
@@ -510,35 +536,18 @@ export async function grepTool(
     : workspace.root;
   const cap = clampLimit(limit);
 
+  const options = {
+    pattern, include, caseSensitive, literal, cap, deadline: Date.now() + timeoutMs,
+  };
   let result;
-  if (hasRipgrep()) {
+  if (useRipgrep) {
     try {
-      result = await runRipgrep(workspace, targetPath, {
-        pattern,
-        include,
-        caseSensitive,
-        literal,
-        cap,
-      });
+      result = await runRipgrep(workspace, targetPath, options);
     } catch (err) {
-      if (err instanceof ToolError) throw err;
-      result = runPureJsGrep(workspace, targetPath, {
-        pattern,
-        include,
-        caseSensitive,
-        literal,
-        cap,
-      });
+      if (err.code !== "ENOENT") throw err;
     }
-  } else {
-    result = runPureJsGrep(workspace, targetPath, {
-      pattern,
-      include,
-      caseSensitive,
-      literal,
-      cap,
-    });
   }
+  result ??= await isolatedGrep(workspace, targetPath, options);
 
   const { matches, capped, timedOut } = result;
   if (matches.length === 0) {

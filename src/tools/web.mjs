@@ -1,5 +1,7 @@
 // Web tools: webfetch (SSRF + DNS-pinned fetch + Defuddle Markdown extraction) and websearch (DuckDuckGo).
 
+import { Transform, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
@@ -52,6 +54,10 @@ function isPrivateIpv4Int(n) {
   if (first === 172 && second >= 16 && second <= 31) return true; // 172.16.0.0/12
   if (first === 192 && second === 168) return true; // 192.168.0.0/16
   if (first === 100 && second >= 64 && second <= 127) return true; // 100.64.0.0/10 CGNAT
+  // Protocol assignments, documentation networks and benchmarking.
+  const prefix = n >>> 8;
+  if ([0xc00000, 0xc00002, 0xc63364, 0xcb0071].includes(prefix)) return true;
+  if (first === 198 && (second === 18 || second === 19)) return true;
   if (first >= 224) return true; // multicast / reserved
   return false;
 }
@@ -128,6 +134,10 @@ export function isPrivateIp(ip) {
     }
     // 100::/64 (discard-only)
     if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+    // 6to4, Teredo, benchmarking and ORCHIDv2.
+    if (g[0] === 0x2002) return true;
+    if (g[0] === 0x2001 && (g[1] === 0 || (g[1] === 2 && g[2] === 0) ||
+        (g[1] & 0xfff0) === 0x20)) return true;
     // 2001:db8::/32 (documentation)
     if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
     // fc00::/7 (Unique Local Address)
@@ -173,17 +183,50 @@ async function resolveAndVerifyHost(hostname, allowPrivate) {
   return records[0];
 }
 
-function decompressBody(buf, encoding) {
-  if (!encoding) return buf;
-  const enc = encoding.toLowerCase().trim();
-  try {
-    if (enc === "gzip" || enc === "x-gzip") return zlib.gunzipSync(buf);
-    if (enc === "deflate") return zlib.inflateSync(buf);
-    if (enc === "br") return zlib.brotliDecompressSync(buf);
-  } catch {
-    // Return raw buffer if decompression fails.
+async function readBody(res, signal) {
+  const stages = [res];
+  let wireBytes = 0;
+  stages.push(new Transform({
+    transform(chunk, _, done) {
+      wireBytes += chunk.length;
+      if (wireBytes > MAX_DOWNLOAD_BYTES) return done(new ToolError("Download exceeds byte limit"));
+      done(null, chunk);
+    },
+  }));
+  switch (res.headers["content-encoding"]?.trim().toLowerCase()) {
+    case "gzip":
+    case "x-gzip": stages.push(zlib.createGunzip()); break;
+    case "deflate": stages.push(zlib.createInflate()); break;
+    case "br": stages.push(zlib.createBrotliDecompress()); break;
   }
-  return buf;
+  let size = 0;
+  // Coalesce tiny HTTP chunks so object overhead is bounded too.
+  const chunks = [];
+  const blockSize = 64 * 1024;
+  stages.push(new Writable({
+    write(chunk, _, done) {
+      if (size + chunk.length > MAX_DOWNLOAD_BYTES) {
+        return done(new ToolError("Decoded body exceeds byte limit"));
+      }
+      let offset = 0;
+      while (offset < chunk.length) {
+        const pos = size % blockSize;
+        if (!pos) chunks.push(Buffer.allocUnsafe(blockSize));
+        const copied = chunk.copy(chunks.at(-1), pos, offset);
+        offset += copied;
+        size += copied;
+      }
+      done();
+    },
+  }));
+  await pipeline(stages, { signal });
+  return {
+    status: res.statusCode || 0,
+    headers: res.headers,
+    body: Buffer.concat(chunks, size),
+    ...parseContentType(res.headers["content-type"]),
+    truncated: false,
+  };
 }
 
 function parseContentType(header) {
@@ -212,7 +255,7 @@ function decodeHtmlBuffer(buf, charset) {
 /**
  * Perform a single HTTP/HTTPS request pinned to a verified IP address.
  */
-function requestPinned(urlObj, pinned, { method = "GET", headers = {}, body = null, timeoutMs = 30_000 }) {
+function requestPinned(urlObj, pinned, { method = "GET", headers = {}, body = null, signal }) {
   const isHttps = urlObj.protocol === "https:";
   const lib = isHttps ? https : http;
 
@@ -228,6 +271,8 @@ function requestPinned(urlObj, pinned, { method = "GET", headers = {}, body = nu
 
     const req = lib.request(
       {
+        signal,
+        agent: false,
         protocol: urlObj.protocol,
         hostname: urlObj.hostname,
         port: urlObj.port || (isHttps ? 443 : 80),
@@ -244,48 +289,10 @@ function requestPinned(urlObj, pinned, { method = "GET", headers = {}, body = nu
         },
       },
       (res) => {
-        const chunks = [];
-        let total = 0;
-        let truncated = false;
-
-        res.on("data", (chunk) => {
-          if (total + chunk.length > MAX_DOWNLOAD_BYTES) {
-            const allow = MAX_DOWNLOAD_BYTES - total;
-            if (allow > 0) chunks.push(chunk.subarray(0, allow));
-            total = MAX_DOWNLOAD_BYTES;
-            truncated = true;
-            res.destroy();
-            return;
-          }
-          chunks.push(chunk);
-          total += chunk.length;
-        });
-
-        const done = () => {
-          const raw = Buffer.concat(chunks);
-          const decoded = decompressBody(raw, res.headers["content-encoding"]);
-          const { contentType, charset } = parseContentType(res.headers["content-type"]);
-          resolve({
-            status: res.statusCode || 0,
-            headers: res.headers,
-            body: decoded,
-            contentType,
-            charset,
-            truncated,
-          });
-        };
-
-        res.on("end", done);
-        res.on("close", () => {
-          if (truncated) done();
-        });
-        res.on("error", reject);
+        readBody(res, signal).then(resolve, reject);
       },
     );
 
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new ToolError(`Request timed out after ${Math.round(timeoutMs / 1000)}s`));
-    });
     req.on("error", (err) => {
       reject(err instanceof ToolError ? err : new ToolError(`Fetch failed: ${err.message}`));
     });
@@ -304,6 +311,29 @@ export async function safeFetch(
   rawUrl,
   { method = "GET", headers = {}, body = null, timeoutMs = 30_000, allowPrivate = false } = {},
 ) {
+  const controller = new AbortController();
+  let timer;
+  // lookup() cannot be aborted. Race it too, and prevent any late connection.
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new ToolError(`Request timed out after ${timeoutMs}ms`);
+      reject(error);
+      controller.abort(error);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([
+      followRedirects(rawUrl, { method, headers, body, allowPrivate, signal: controller.signal }),
+      timeout,
+    ]);
+  } catch (err) {
+    throw err instanceof ToolError ? err : new ToolError(`Fetch failed: ${err.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function followRedirects(rawUrl, { method, headers, body, allowPrivate, signal }) {
   let currentUrl = rawUrl.trim();
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(currentUrl)) {
     currentUrl = `https://${currentUrl}`;
@@ -317,18 +347,20 @@ export async function safeFetch(
     try {
       parsed = new URL(currentUrl);
     } catch {
-      throw new ToolError(`Invalid URL: ${currentUrl}`);
+      throw new ToolError("Invalid URL");
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new ToolError(`Unsupported URL scheme '${parsed.protocol}'; only http and https are allowed.`);
     }
 
+    parsed.username = parsed.password = "";
     const pinned = await resolveAndVerifyHost(parsed.hostname, allowPrivate);
+    signal.throwIfAborted();
     const response = await requestPinned(parsed, pinned, {
       method: currentMethod,
       headers,
       body: currentBody,
-      timeoutMs,
+      signal,
     });
 
     if ([301, 302, 303, 307, 308].includes(response.status) && response.headers.location) {

@@ -79,7 +79,7 @@ export class Workspace {
     const cmp = normalizeForCompare(targetPath);
     if (cmp === this._rootCmp) return true;
     const rel = path.relative(this._rootCmp, cmp);
-    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    return rel !== "" && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
   }
 
   resolve(rawPath, { mustExist = false, allowRoot = true } = {}) {
