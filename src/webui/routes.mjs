@@ -13,6 +13,7 @@ const REAL_PUBLIC_DIR = fs.existsSync(PUBLIC_DIR) ? fs.realpathSync(PUBLIC_DIR) 
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_STATES = new Set([
+  "active",
   "open",
   "claimed",
   "running",
@@ -344,8 +345,12 @@ export async function handleWebUiRequest(
   }
 
   if (isOverviewApi) {
+    const readySnap = typeof readiness?.probeSnapshot === "function"
+      ? await readiness.probeSnapshot()
+      : (readiness?.snapshot?.() ?? null);
     const payload = buildOverviewPayload({
       readiness,
+      readySnap,
       shutdown,
       board,
       who,
@@ -368,37 +373,81 @@ export async function handleWebUiRequest(
   }
 
   if (isBoardApi) {
-    const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
-    const stateFilter = (url.searchParams.get("state") ?? "").trim().toLowerCase();
-    const priorityFilter = (url.searchParams.get("priority") ?? "").trim().toLowerCase();
-    const leaseFilter = (url.searchParams.get("lease") ?? "").trim().toLowerCase();
+    const rawQ = (url.searchParams.get("q") ?? "").trim();
+    const stateParam = (url.searchParams.get("state") ?? "").trim().toLowerCase();
+    const priorityParam = (url.searchParams.get("priority") ?? "").trim().toLowerCase();
+    const leaseParam = (url.searchParams.get("lease") ?? "").trim().toLowerCase();
+    const offsetParam = Number.parseInt(url.searchParams.get("offset") ?? "0", 10);
+    const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "200", 10);
 
-    const allTasks = loadAllBoardTasks(board, who);
-    const summary = buildSummary(allTasks);
+    const effectiveState = stateParam && VALID_STATES.has(stateParam) ? stateParam : "";
+    const effectivePriority = priorityParam && VALID_PRIORITIES.has(priorityParam) ? priorityParam : "";
+    const effectiveLease = leaseParam && VALID_LEASES.has(leaseParam) ? leaseParam : "";
+    const safeOffset = Number.isFinite(offsetParam) && offsetParam > 0 ? offsetParam : 0;
+    const safeLimit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(500, limitParam) : 200;
 
-    const filtered = allTasks.filter((task) => {
-      if (stateFilter && VALID_STATES.has(stateFilter) && task.state !== stateFilter) return false;
-      if (priorityFilter && VALID_PRIORITIES.has(priorityFilter) && task.priority !== priorityFilter) return false;
-      if (leaseFilter && VALID_LEASES.has(leaseFilter)) {
-        if (leaseFilter === "none" && task.leaseState) return false;
-        if (leaseFilter !== "none" && task.leaseState !== leaseFilter) return false;
-      }
-      if (q) {
-        const haystack = [
-          task.id,
-          task.title,
-          task.owner ?? "",
-          task.state,
-          task.priority,
-          task.leaseState ?? "",
-          ...(task.fileScope ?? []),
-        ]
-          .join(" ")
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
-      }
-      return true;
-    });
+    let summary;
+    let tasks;
+    let pagination;
+
+    if (typeof board.summary === "function" && typeof board.query === "function") {
+      const boardSummary = board.summary();
+      summary = {
+        total: boardSummary.total,
+        byState: boardSummary.byState,
+        byPriority: boardSummary.byPriority,
+        blockedCount: boardSummary.blockedCount,
+      };
+      const queried = board.query({
+        state: effectiveState,
+        priority: effectivePriority,
+        lease: effectiveLease,
+        q: rawQ,
+        offset: safeOffset,
+        limit: safeLimit,
+      });
+      tasks = queried.tasks.map(sanitizeTaskSummary);
+      pagination = queried.pagination;
+    } else {
+      const q = rawQ.toLowerCase();
+      const allTasks = loadAllBoardTasks(board, who);
+      summary = buildSummary(allTasks);
+      const matched = allTasks.filter((task) => {
+        if (effectiveState === "active" && task.state !== "claimed" && task.state !== "running") return false;
+        if (effectiveState && effectiveState !== "active" && task.state !== effectiveState) return false;
+        if (effectivePriority && task.priority !== effectivePriority) return false;
+        if (effectiveLease) {
+          if (effectiveLease === "none" && task.leaseState) return false;
+          if (effectiveLease !== "none" && task.leaseState !== effectiveLease) return false;
+        }
+        if (q) {
+          const haystack = [
+            task.id,
+            task.title,
+            task.owner ?? "",
+            task.state,
+            task.priority,
+            task.leaseState ?? "",
+            ...(task.fileScope ?? []),
+          ]
+            .join(" ")
+            .toLowerCase();
+          if (!haystack.includes(q)) return false;
+        }
+        return true;
+      });
+      tasks = matched.slice(safeOffset, safeOffset + safeLimit);
+      const hasMore = safeOffset + tasks.length < matched.length;
+      pagination = {
+        offset: safeOffset,
+        limit: safeLimit,
+        total: matched.length,
+        returned: tasks.length,
+        hasMore,
+        nextOffset: hasMore ? safeOffset + tasks.length : null,
+        truncated: hasMore,
+      };
+    }
 
     sendJson(
       res,
@@ -409,13 +458,14 @@ export async function handleWebUiRequest(
         generatedAt: new Date().toISOString(),
         you: who,
         summary,
+        pagination,
         filters: {
-          q: q ? sanitizeText(url.searchParams.get("q").trim()) : "",
-          state: stateFilter && VALID_STATES.has(stateFilter) ? stateFilter : "",
-          priority: priorityFilter && VALID_PRIORITIES.has(priorityFilter) ? priorityFilter : "",
-          lease: leaseFilter && VALID_LEASES.has(leaseFilter) ? leaseFilter : "",
+          q: rawQ ? sanitizeText(rawQ) : "",
+          state: effectiveState,
+          priority: effectivePriority,
+          lease: effectiveLease,
         },
-        tasks: filtered,
+        tasks,
       },
       SECURITY_HEADERS,
     );

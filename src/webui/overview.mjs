@@ -66,6 +66,7 @@ function computeLeaseCounts(tasks) {
  */
 export function buildOverviewPayload({
   readiness = null,
+  readySnap: precomputedReadySnap = null,
   shutdown = null,
   board = null,
   who = null,
@@ -74,7 +75,7 @@ export function buildOverviewPayload({
   sanitizeText,
 }) {
   const health = readiness?.healthResponse?.()?.body ?? null;
-  const readySnap = readiness?.snapshot?.() ?? null;
+  const readySnap = precomputedReadySnap ?? readiness?.snapshot?.() ?? null;
 
   const draining = Boolean(
     readySnap?.draining ?? health?.draining ?? shutdown?.isDraining?.() ?? false,
@@ -123,15 +124,36 @@ export function buildOverviewPayload({
     : (draining ? "draining" : (health?.status ?? "unknown"));
   const overallReady = Boolean(readySnap?.ready ?? (!draining && overallStatus === "ok"));
 
-  const tasks = board && typeof loadAllBoardTasks === "function" ? loadAllBoardTasks(board, who) : [];
-  const summary = buildSummary(tasks);
-  const leases = computeLeaseCounts(tasks);
+  let summary;
+  let leases;
+  let attentionCount;
+  if (board && typeof board.summary === "function") {
+    const boardSummary = board.summary();
+    summary = {
+      total: boardSummary.total,
+      byState: boardSummary.byState,
+      byPriority: boardSummary.byPriority,
+      blockedCount: boardSummary.blockedCount,
+    };
+    leases = boardSummary.leases ?? { active: 0, expired: 0, none: 0, other: 0 };
+    attentionCount = boardSummary.attentionCount ?? (
+      (summary.byState.review ?? 0) +
+      (summary.byState.failed ?? 0) +
+      (summary.byState.interrupted ?? 0) +
+      (summary.byState.stopped ?? 0)
+    );
+  } else {
+    const tasks = board && typeof loadAllBoardTasks === "function" ? loadAllBoardTasks(board, who) : [];
+    summary = buildSummary(tasks);
+    leases = computeLeaseCounts(tasks);
+    const byStateFallback = summary.byState ?? {};
+    attentionCount =
+      (byStateFallback.review ?? 0) +
+      (byStateFallback.failed ?? 0) +
+      (byStateFallback.interrupted ?? 0) +
+      (byStateFallback.stopped ?? 0);
+  }
   const byState = summary.byState ?? {};
-  const attentionCount =
-    (byState.review ?? 0) +
-    (byState.failed ?? 0) +
-    (byState.interrupted ?? 0) +
-    (byState.stopped ?? 0);
 
   const quickLinks = [
     {
@@ -160,7 +182,7 @@ export function buildOverviewPayload({
       label: "进行中",
       count: (byState.claimed ?? 0) + (byState.running ?? 0),
       tone: "accent",
-      filter: { lease: "", state: "claimed", priority: "", q: "" },
+      filter: { lease: "", state: "active", priority: "", q: "" },
     },
     {
       key: "done",

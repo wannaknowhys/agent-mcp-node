@@ -258,6 +258,171 @@ export class Board {
         blockedBy:this.blockedBy(spec),fileScope:spec.fileScope.slice(0,5),fileCount:spec.fileScope.length};
     })};
   }
+  /**
+   * Compute full-board counts in a single SQL pass without constructing task DTOs
+   * or running N+1 dependency queries. Preserves exact leaseState() semantics
+   * (legacy/unknown are counted in leases.other, never miscounted as active/expired/none).
+   */
+  summary() {
+    const now = this.clock();
+    const rows = this.db.prepare(`SELECT id,
+      json_extract(body,'$.state') AS state,
+      json_extract(body,'$.spec.priority') AS priority,
+      json_extract(body,'$.spec.dependencies') AS deps,
+      json_extract(body,'$.owner') AS owner,
+      json_extract(body,'$.lease') AS lease
+      FROM tasks`).all();
+
+    const byState = {
+      open: 0, claimed: 0, running: 0, review: 0,
+      failed: 0, interrupted: 0, stopped: 0, done: 0, cancelled: 0,
+    };
+    const byPriority = { urgent: 0, high: 0, normal: 0, low: 0 };
+    const leases = { active: 0, expired: 0, none: 0, other: 0 };
+    const doneIds = new Set();
+
+    for (const row of rows) {
+      const st = row.state ?? "open";
+      if (st === "done") doneIds.add(row.id);
+      if (Object.hasOwn(byState, st)) byState[st] += 1;
+      else byState[st] = 1;
+
+      const pr = row.priority ?? "normal";
+      if (Object.hasOwn(byPriority, pr)) byPriority[pr] += 1;
+      else byPriority[pr] = 1;
+
+      const parsedLease = row.lease ? JSON.parse(row.lease) : null;
+      const ls = leaseState({ owner: row.owner ?? null, lease: parsedLease }, now);
+      if (ls === null) leases.none += 1;
+      else if (ls === "active") leases.active += 1;
+      else if (ls === "expired") leases.expired += 1;
+      else leases.other += 1;
+    }
+
+    let blockedCount = 0;
+    for (const row of rows) {
+      if (!row.deps) continue;
+      let deps;
+      try { deps = JSON.parse(row.deps); } catch { deps = null; }
+      if (Array.isArray(deps) && deps.some((depId) => !doneIds.has(depId))) {
+        blockedCount += 1;
+      }
+    }
+
+    const attentionCount =
+      (byState.review ?? 0) +
+      (byState.failed ?? 0) +
+      (byState.interrupted ?? 0) +
+      (byState.stopped ?? 0);
+
+    return {
+      total: rows.length,
+      byState,
+      byPriority,
+      blockedCount,
+      attentionCount,
+      leases,
+    };
+  }
+  /**
+   * Filtered, paginated board query in a single SQL pass (no 1000-task cap, no N+1).
+   * state="active" matches claimed + running to match the overview quick link count.
+   * lease="none" matches only leaseState===null (legacy/unknown are excluded).
+   */
+  query({ state = "", priority = "", lease = "", q = "", offset = 0, limit = 200 } = {}) {
+    const now = this.clock();
+    const safeOffset = Math.max(0, Number.isSafeInteger(offset) ? offset : Math.floor(Number(offset) || 0));
+    const rawLimit = Number.isSafeInteger(limit) ? limit : Math.floor(Number(limit) || 200);
+    const safeLimit = Math.min(500, Math.max(1, rawLimit));
+    const stFilter = String(state ?? "").trim().toLowerCase();
+    const prFilter = String(priority ?? "").trim().toLowerCase();
+    const leaseFilter = String(lease ?? "").trim().toLowerCase();
+    const needle = String(q ?? "").trim().toLowerCase();
+
+    const rows = this.db.prepare(`SELECT id, body, json_extract(body,'$.state') AS state
+      FROM tasks
+      ORDER BY
+        CASE json_extract(body,'$.spec.priority') WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'low' THEN 3 ELSE 2 END,
+        json_extract(body,'$.updated') DESC, id`).all();
+
+    const doneIds = new Set();
+    for (const r of rows) {
+      if (r.state === "done") doneIds.add(r.id);
+    }
+
+    const matched = [];
+    for (const row of rows) {
+      const task = JSON.parse(row.body);
+      const spec = task.spec ?? makeSpec({});
+      const tState = task.state ?? "open";
+      const tPriority = spec.priority ?? "normal";
+      const ls = leaseState(task, now);
+
+      if (stFilter) {
+        if (stFilter === "active") {
+          if (tState !== "claimed" && tState !== "running") continue;
+        } else if (tState !== stFilter) {
+          continue;
+        }
+      }
+      if (prFilter && tPriority !== prFilter) continue;
+      if (leaseFilter) {
+        if (leaseFilter === "none" && ls !== null) continue;
+        if (leaseFilter !== "none" && ls !== leaseFilter) continue;
+      }
+      if (needle) {
+        const haystack = [
+          task.id,
+          task.title ?? "",
+          task.owner ?? "",
+          tState,
+          tPriority,
+          ls ?? "",
+          ...(Array.isArray(spec.fileScope) ? spec.fileScope : []),
+        ].join(" ").toLowerCase();
+        if (!haystack.includes(needle)) continue;
+      }
+
+      matched.push({ task, spec, ls });
+    }
+
+    const total = matched.length;
+    const slice = matched.slice(safeOffset, safeOffset + safeLimit).map(({ task, spec, ls }) => {
+      const clean = sanitizeTaskFields(task);
+      const cleanSpec = clean.spec ?? spec;
+      const deps = Array.isArray(cleanSpec.dependencies) ? cleanSpec.dependencies : [];
+      return {
+        id: clean.id,
+        rev: clean.rev,
+        title: clean.title,
+        owner: clean.owner ?? null,
+        state: clean.state ?? "open",
+        updated: clean.updated ?? null,
+        target: clean.target ?? null,
+        leaseState: ls,
+        priority: cleanSpec.priority ?? "normal",
+        execution: cleanSpec.execution ?? "auto",
+        blockedBy: deps.filter((depId) => !doneIds.has(depId)),
+        fileScope: Array.isArray(cleanSpec.fileScope) ? cleanSpec.fileScope.slice(0, 5) : [],
+        fileCount: Array.isArray(cleanSpec.fileScope) ? cleanSpec.fileScope.length : 0,
+      };
+    });
+
+    const returned = slice.length;
+    const hasMore = safeOffset + returned < total;
+    return {
+      tasks: slice,
+      pagination: {
+        offset: safeOffset,
+        limit: safeLimit,
+        total,
+        returned,
+        hasMore,
+        nextOffset: hasMore ? safeOffset + returned : null,
+        truncated: hasMore,
+      },
+    };
+  }
   checkout(t) {
     if (t.directory) {
       if (fs.realpathSync(t.directory)!==t.directory || git(t.directory,"branch","--show-current")!==t.branch ||

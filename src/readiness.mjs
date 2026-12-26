@@ -121,7 +121,65 @@ export function createReadinessReporter({
   adminDesktopExpected = false,
   isDraining = () => false,
   inFlightCount = () => 0,
+  desktopProbeCacheMs = 2000,
+  desktopProbeTimeoutMs = 2500,
 } = {}) {
+  let cachedDesktopProbe = null;
+  let cachedDesktopAt = 0;
+  let pendingDesktopProbe = null;
+
+  function withTimeout(promise, timeoutMs) {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("desktop_probe_timeout")), timeoutMs);
+      timer.unref?.();
+    });
+    return Promise.race([
+      promise.finally(() => {
+        if (timer) clearTimeout(timer);
+      }),
+      timeoutPromise,
+    ]);
+  }
+
+  async function probeDesktop({ force = false } = {}) {
+    const enabled = Boolean(config?.computer_controller) || adminDesktopExpected || Boolean(controllerManager);
+    if (!enabled) {
+      return { enabled: false, ready: true, status: "disabled" };
+    }
+    if (!controllerManager) {
+      return { enabled: true, ready: false, status: "unavailable" };
+    }
+    if (typeof controllerManager.probeReady !== "function") {
+      return checkDesktop({ config, controllerManager, adminDesktopExpected });
+    }
+    const now = Date.now();
+    if (!force && cachedDesktopProbe && now - cachedDesktopAt < desktopProbeCacheMs) {
+      return cachedDesktopProbe;
+    }
+    if (pendingDesktopProbe) {
+      return pendingDesktopProbe;
+    }
+    pendingDesktopProbe = (async () => {
+      let ok = false;
+      try {
+        ok = (await withTimeout(Promise.resolve(controllerManager.probeReady()), desktopProbeTimeoutMs)) === true;
+      } catch {
+        ok = false;
+      }
+      const result = { enabled: true, ready: ok, status: ok ? "ok" : "disconnected" };
+      // Cache only short-lived healthy probes or briefly remember failures to avoid probe storms;
+      // draining/oauth/collab/browser are always evaluated live inside snapshot().
+      cachedDesktopProbe = result;
+      cachedDesktopAt = Date.now();
+      return result;
+    })().finally(() => {
+      pendingDesktopProbe = null;
+    });
+    return pendingDesktopProbe;
+  }
+
   function snapshot(desktopProbe = undefined) {
     const draining = Boolean(isDraining());
     const oauth = checkOAuth({ config, authStore });
@@ -190,11 +248,14 @@ export function createReadinessReporter({
     snapshot,
     healthResponse,
     readyResponse,
+    async probeSnapshot({ force = false } = {}) {
+      const desktop = await probeDesktop({ force });
+      return snapshot(desktop);
+    },
     async probeReadyResponse() {
       if (typeof controllerManager?.probeReady !== "function") return readyResponse();
-      let ok = false;
-      try { ok = await controllerManager.probeReady() === true; } catch {}
-      const snap = snapshot({ enabled: true, ready: ok, status: ok ? "ok" : "disconnected" });
+      const desktop = await probeDesktop({ force: true });
+      const snap = snapshot(desktop);
       return { statusCode: snap.ready ? 200 : 503, body: snap };
     },
   };
