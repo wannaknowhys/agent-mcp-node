@@ -60,6 +60,29 @@ function setup(t, boardOpts = {}, integrationOpts = {}) {
   return { board, integration, config, base };
 }
 
+test("bare and embedded amcp credentials never reach shared task, event or checkpoint rows", t => {
+  const { board } = setup(t);
+  const markers = ["access", "refresh", "secret", "client"].map(kind => "amcp-" + kind + "-SYNTHETIC9_");
+  const note = markers.join(" ") + " prefix_" + markers[0] + ".txt";
+  const created = board.create(whoA, {
+    project: PROJECT, requestId: "oauth-redact", title: markers[3],
+    description: note, acceptanceCriteria: markers,
+  });
+  const claimed = board.update(whoA, { id: created.id, rev: created.rev, action: "claim" });
+  board.update(whoA, { id: claimed.id, rev: claimed.rev, action: "progress", note });
+  const shared = [
+    board.inspect(created.id),
+    board.db.prepare("SELECT body FROM tasks").all(),
+    board.db.prepare("SELECT note FROM events").all(),
+    board.db.prepare("SELECT body FROM checkpoints").all(),
+  ];
+  for (const item of shared) {
+    const text = JSON.stringify(item);
+    assert.ok(!text.includes("SYNTHETIC9"));
+    assert.ok(text.includes("[REDACTED]"));
+  }
+});
+
 test("unified pre-persistence redaction and defensive legacy output redaction prevent leaks across DB, responses, and logs", async t => {
   let codexReply = `Finished with token Bearer ${DUMMY_SECRETS[2]} and OPENAI_API_KEY=${DUMMY_SECRETS[4]}`;
   const { board, integration } = setup(t, {

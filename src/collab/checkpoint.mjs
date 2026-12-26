@@ -16,7 +16,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { redactSecrets, redactSecretsWithCount } from "../audit.mjs";
 import { actor } from "./board.mjs";
+
+export { redactSecrets, redactSecretsWithCount };
 
 const execFileAsync = promisify(execFile);
 
@@ -46,90 +49,6 @@ export const TEST_STATUSES = Object.freeze(["passed", "failed", "skipped", "part
 
 const ACTOR_RE = /^[a-f0-9]{24}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const REDACTED = "[REDACTED]";
-
-// Sensitive object key names (exact or prefixed snake/kebab/camelCase).
-const SENSITIVE_KEY_RE = /^(?:(?:[a-z0-9_-]*[_-])?(?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|authorization|cookie|set[_-]?cookie|private[_-]?key|session[_-]?id|bearer|credential(?:s)?)|auth|apiKey|accessToken|refreshToken|idToken|clientSecret|privateKey|sessionId|authToken|secretKey|dbPassword|sessionToken)$/i;
-
-// Ordered patterns for scrubbing credentials/tokens from strings.
-const SECRET_PATTERNS = [
-  // PEM private keys
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-  // Authorization headers / Bearer tokens
-  /\b(Bearer\s+)(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi,
-  /\b(Basic\s+)(?!\[REDACTED\])[A-Za-z0-9+/=]{8,}/gi,
-  // JWTs (header.payload.signature)
-  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
-  // Well-known provider tokens (OpenAI, Anthropic, GitHub, GitLab, Google, AWS, Slack, HF, npm)
-  /\b(?:sk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,})\b/g,
-  // URL embedded credentials: scheme://user:pass@host
-  /(\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)(?!\[REDACTED\])([^/\s@]+)(@)/gi,
-  // JSON-style secret fields: "token": "value"
-  /("(?:(?:[a-z0-9_-]*[_-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|authorization|cookie|private[_-]?key)|apiKey|accessToken|refreshToken|idToken|clientSecret|privateKey|authToken|secretKey)"\s*:\s*")(?!\[REDACTED\])([^"\r\n]{1,})(")/gi,
-  // Key=value or Key: value pairs (env vars, headers, query strings)
-  /(\b(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|authorization|cookie|set-cookie|private[_-]?key)|apiKey|accessToken|refreshToken|clientSecret|privateKey|authToken|secretKey)\s*[:=]\s*["']?)(?!\[REDACTED\])([^\s"',;}\r\n]{4,})(["']?)/gi,
-];
-
-/**
- * Redact credentials, tokens, and secrets from strings, arrays, or plain objects.
- * Returns { value, redactions } without mutating the input.
- */
-export function redactSecretsWithCount(input) {
-  let redactions = 0;
-  const seen = new WeakSet();
-
-  function scrubString(str) {
-    let out = str;
-    for (let i = 0; i < SECRET_PATTERNS.length; i++) {
-      const re = SECRET_PATTERNS[i];
-      re.lastIndex = 0;
-      if (i === 1 || i === 2) {
-        out = out.replace(re, (_m, prefix) => {
-          redactions++;
-          return `${prefix}${REDACTED}`;
-        });
-      } else if (i === 5 || i === 6 || i === 7) {
-        out = out.replace(re, (_m, p1, _secret, p3) => {
-          redactions++;
-          return `${p1}${REDACTED}${p3 ?? ""}`;
-        });
-      } else {
-        out = out.replace(re, () => {
-          redactions++;
-          return REDACTED;
-        });
-      }
-    }
-    return out;
-  }
-
-  function walk(val) {
-    if (typeof val === "string") return scrubString(val);
-    if (val === null || val === undefined || typeof val !== "object") return val;
-    if (seen.has(val)) return "[Circular]";
-    seen.add(val);
-    if (Array.isArray(val)) return val.map(walk);
-    const out = {};
-    for (const [k, v] of Object.entries(val)) {
-      const safeKey = scrubString(k);
-      let value;
-      if (SENSITIVE_KEY_RE.test(k) && v !== null && v !== undefined && v !== "") {
-        if (v !== REDACTED) redactions++;
-        value = REDACTED;
-      } else {
-        value = walk(v);
-      }
-      Object.defineProperty(out, safeKey, { value, enumerable: true, writable: true, configurable: true });
-    }
-    return out;
-  }
-
-  return { value: walk(input), redactions };
-}
-
-export function redactSecrets(input) {
-  return redactSecretsWithCount(input).value;
-}
 
 // Zod schemas for parameter validation and MCP integration reuse.
 const shortText = z.string().trim().max(500);

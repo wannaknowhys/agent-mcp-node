@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { actor } from "../collab/board.mjs";
-import { redactSecrets } from "../collab/checkpoint.mjs";
+import { redactSecrets } from "../audit.mjs";
 import { buildOverviewPayload } from "./overview.mjs";
 import {
   handleWebUiAuthRequest,
@@ -267,7 +267,7 @@ function requireApiAuth(req, res, { config, authStore, audit, sendJson, pathname
   audit?.log?.({
     event: "webui_api_auth_failed",
     method: req.method,
-    path: pathname,
+    path: pathname.startsWith("/api/tasks/") ? "/api/tasks/:id" : pathname,
     reason: hasAuthHeader ? "invalid_token" : "missing_auth",
   });
   sendJson(
@@ -380,7 +380,7 @@ export async function handleWebUiRequest(
       buildSummary,
       sanitizeText,
     });
-    sendJson(res, 200, payload, SECURITY_HEADERS);
+    sendJson(res, 200, redactSecrets(payload), SECURITY_HEADERS);
     return true;
   }
 
@@ -474,7 +474,7 @@ export async function handleWebUiRequest(
     sendJson(
       res,
       200,
-      {
+      redactSecrets({
         ok: true,
         readOnly: true,
         generatedAt: new Date().toISOString(),
@@ -488,7 +488,7 @@ export async function handleWebUiRequest(
           lease: effectiveLease,
         },
         tasks,
-      },
+      }),
       SECURITY_HEADERS,
     );
     return true;
@@ -516,7 +516,7 @@ export async function handleWebUiRequest(
       {
         ok: true,
         readOnly: true,
-        task: sanitizeTaskDetail(inspected),
+        task: redactSecrets(sanitizeTaskDetail(inspected)),
       },
       SECURITY_HEADERS,
     );

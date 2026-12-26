@@ -3,6 +3,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { PassThrough, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { ToolError } from "./workspace.mjs";
 
 export const DEFAULT_TRANSFER_LIMITS = Object.freeze({
@@ -35,18 +37,31 @@ function sha256Hex(str) {
   return crypto.createHash("sha256").update(str, "utf8").digest("hex");
 }
 
-function sha256File(filePath) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash("sha256");
-    const stream = fs.createReadStream(filePath, { highWaterMark: CHUNK_BYTES });
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("error", reject);
-    stream.on("end", () => resolve(hash.digest("hex")));
-  });
+async function sha256File(filePath, size, { signal, snapshot, session, start, end } = {}) {
+  const hash = crypto.createHash("sha256");
+  let read = 0;
+  // Inclusive end reads at most one extra byte to detect concurrent growth.
+  const source = fs.createReadStream(filePath, { highWaterMark: CHUNK_BYTES, signal, end: size });
+  for await (const chunk of source) {
+    const offset = read;
+    read += chunk.length;
+    if (read > size) throw new ToolError("source grew");
+    hash.update(chunk);
+    if (snapshot) {
+      // X-File-Sha256 covers the whole file. Only stage the requested bytes.
+      if (read > start && offset <= end) {
+        await snapshot.writeFile(chunk.subarray(Math.max(0, start - offset), end + 1 - offset));
+      }
+      session.lastActivityMs = Date.now();
+    }
+  }
+  if (read !== size) throw new ToolError("source shrank");
+  return hash.digest("hex");
 }
 
 export function parseRange(header, size) {
   if (!header) return null;
+  if (!size) throw new Error("range not satisfiable");
   const trimmed = String(header).trim();
   if (!trimmed.startsWith("bytes=")) {
     throw new Error("only bytes ranges are supported");
@@ -83,6 +98,7 @@ function formatContentDisposition(filePath) {
 }
 
 function sendJson(res, statusCode, body, extraHeaders = {}) {
+  if (res.destroyed || res.writableEnded) return;
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
@@ -111,15 +127,37 @@ function getFreeBytesBestEffort(targetPath) {
   return null;
 }
 
-function commitStagingFile(stagingPath, targetPath) {
+function pathKey(file) {
+  return process.platform === "win32" ? file.toLowerCase() : file;
+}
+
+// A canonical path alone cannot distinguish a replaced file at the same name.
+function targetVersion(file) {
+  const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!st) return null;
+  if (!st.isFile()) throw new ToolError("upload target is not a regular file");
+  return [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(":");
+}
+
+function discard(file) {
+  try { fs.unlinkSync(file); } catch { /* best effort */ }
+}
+
+function commitStagingFile(stagingPath, targetPath, revalidate) {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   try {
     fs.renameSync(stagingPath, targetPath);
   } catch (err) {
     if (err && err.code === "EXDEV") {
-      // Cross-device fallback (e.g. staging on C: and target on F:).
-      fs.copyFileSync(stagingPath, targetPath);
-      fs.unlinkSync(stagingPath);
+      // A cross-volume copy must never partially overwrite the destination.
+      const sibling = path.join(path.dirname(targetPath), crypto.randomUUID() + ".part");
+      fs.copyFileSync(stagingPath, sibling, fs.constants.COPYFILE_EXCL);
+      try {
+        revalidate();
+        fs.renameSync(sibling, targetPath);
+      } finally {
+        discard(sibling);
+      }
     } else {
       throw err;
     }
@@ -131,17 +169,31 @@ export class TransferStore {
     this.workspace = workspace;
     this.stagingRoot = path.resolve(stagingRoot);
     fs.mkdirSync(this.stagingRoot, { recursive: true });
-    const { uploadGuard = null, ...limitOverrides } = limits;
+    const { uploadGuard = workspace.guard, audit = null, ...limitOverrides } = limits;
+    this.audit = audit;
+    this.closed = false;
     this.uploadGuard = uploadGuard;
     this.limits = { ...DEFAULT_TRANSFER_LIMITS, ...limitOverrides };
     this._byToken = new Map(); // tokenHash -> session
     this._byId = new Map(); // sessionId -> session
+    this._uploads = new Set();
     this._timers = new Set();
     this._sweeper = setInterval(() => this._sweepOnce(), SWEEP_INTERVAL_MS);
     this._sweeper.unref();
   }
 
   close() {
+    this.closed = true;
+    for (const session of this._byId.values()) {
+      this._failSession(session, "closed");
+      this._destroy(session.sessionId);
+    }
+    // The HTTP server closes the board synchronously after this call. All
+    // commit gates are now closed, so settle before SQLite becomes unavailable.
+    for (const handle of this._uploads) {
+      this._uploads.delete(handle);
+      this.uploadGuard.finishInflight(handle, "failed");
+    }
     if (this._sweeper) {
       clearInterval(this._sweeper);
       this._sweeper = null;
@@ -168,6 +220,7 @@ export class TransferStore {
   }
 
   _failSession(session, reason) {
+    for (const controller of session.active) controller.abort();
     for (const grant of session.files.values()) {
       if (grant.status === "pending" || grant.status === "in_progress") {
         grant.status = "failed";
@@ -198,17 +251,15 @@ export class TransferStore {
   _destroy(sessionId) {
     const session = this._byId.get(sessionId);
     if (!session) return;
+    for (const controller of session.active) controller.abort();
     this._byId.delete(sessionId);
     this._byToken.delete(session.tokenHash);
-    const stagingDir = path.join(this.stagingRoot, `.transfer-${sessionId}`);
-    try {
-      fs.rmSync(stagingDir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup.
-    }
   }
 
-  async issue(op, files, family = null, { bindings = [] } = {}) {
+  async issue(op, files, family = null, { bindings = [], audit = null } = {}) {
+    if (this.closed) throw new ToolError("transfer store closed");
+    // MCP registration supplies the HTTP server's audit sink on first use.
+    this.audit ??= audit;
     if (op !== "download" && op !== "upload") {
       throw new ToolError("op must be 'download' or 'upload'");
     }
@@ -257,7 +308,7 @@ export class TransferStore {
         if (suppliedSha !== undefined && suppliedSha !== null && !isValidSha256(suppliedSha)) {
           throw new ToolError(`bad sha256 for ${rawPath}`);
         }
-        const actualSha = await sha256File(resolved);
+        const actualSha = await sha256File(resolved, size);
         if (suppliedSha && suppliedSha.toLowerCase() !== actualSha) {
           throw new ToolError(`sha256 mismatch for ${rawPath}`);
         }
@@ -283,7 +334,7 @@ export class TransferStore {
         }
       }
 
-      const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      const key = pathKey(resolved);
       if (seen.has(key)) {
         throw new ToolError(`duplicate path in manifest: ${rawPath}`);
       }
@@ -292,15 +343,21 @@ export class TransferStore {
 
       const binding = op === "upload" ? (bindings[entryIndex] ?? null) : null;
       if (binding) {
-        const boundKey =
-          process.platform === "win32"
-            ? path.resolve(binding.canonicalTarget).toLowerCase()
-            : path.resolve(binding.canonicalTarget);
-        if (boundKey !== key) {
-          throw new ToolError(`upload binding target mismatch for ${rawPath}`);
+        // Compare canonical forms on both sides: the guard's target and the
+        // workspace resolution can differ lexically (8.3 names, junctions)
+        // while naming the same file. Re-resolving also rejects a target
+        // redirected since authorization.
+        let bound;
+        try {
+          bound = this.workspace.resolve(binding.canonicalTarget, { mustExist: false, allowRoot: false });
+        } catch {
+          throw new ToolError("upload binding target mismatch");
         }
+        if (pathKey(bound) !== key) throw new ToolError("upload binding target mismatch");
       }
       grants.push({
+        rawPath,
+        targetVersion: op === "upload" ? targetVersion(resolved) : null,
         fileId: crypto.randomUUID().replace(/-/g, ""),
         path: resolved,
         binding,
@@ -320,6 +377,7 @@ export class TransferStore {
       );
     }
 
+    if (this.closed) throw new ToolError("transfer store closed");
     const ttlSeconds = computeTtl(totalBytes, this.limits);
     const now = Date.now();
     const expiresAtMs = now + ttlSeconds * 1000;
@@ -330,6 +388,7 @@ export class TransferStore {
 
     const fileMap = new Map(grants.map((g) => [g.fileId, g]));
     const session = {
+      active: new Set(),
       family,
       sessionId,
       tokenHash,
@@ -392,7 +451,7 @@ export class TransferStore {
       const verified = authStore.verifyBearer(token);
       if (verified) {
         const session = this._byId.get(transferId);
-        if (!session || session.family !== verified.family) return null;
+        if (!session?.family || session.family !== verified.family) return null;
         if (Date.now() >= session.expiresAtMs) {
           this._failSession(session, "expired");
           return null;
@@ -408,315 +467,255 @@ export class TransferStore {
     const match = pathname.match(/^\/transfer\/([^/]+)\/([^/]+)$/);
     if (!match) return false;
 
-    const transferId = decodeURIComponent(match[1]);
-    const fileId = decodeURIComponent(match[2]);
-
-    if (req.method === "GET") {
-      await this._handleDownload(req, res, transferId, fileId, authStore);
+    const start = Date.now();
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const onClose = () => {
+      // IncomingMessage closes on normal body completion too.
+      if (!req.complete && !req.readableEnded) abort();
+    };
+    const onResponseClose = () => { if (!res.writableFinished) abort(); };
+    req.once("aborted", abort);
+    req.once("error", abort);
+    req.once("close", onClose);
+    res.once("close", onResponseClose);
+    res.once("error", abort);
+    let session;
+    try {
+      if (req.aborted || res.destroyed || (req.destroyed && !req.complete)) {
+        abort();
+        return true;
+      }
+      let transferId, fileId;
+      try {
+        transferId = decodeURIComponent(match[1]);
+        fileId = decodeURIComponent(match[2]);
+      } catch {
+        sendJson(res, 400, { error: "invalid transfer path" });
+        return true;
+      }
+      if (req.method !== "GET" && req.method !== "POST") {
+        sendJson(res, 405, { error: "method_not_allowed" });
+        return true;
+      }
+      session = this._authenticate(req, transferId, authStore);
+      if (!session) {
+        sendJson(res, 401, { error: "unknown or expired transfer bearer" });
+        return true;
+      }
+      const grant = session.files.get(fileId);
+      if (session.sessionId !== transferId || !grant) {
+        sendJson(res, 404, { error: "unknown transfer or file" });
+        return true;
+      }
+      if (grant.op !== (req.method === "GET" ? "download" : "upload")) {
+        sendJson(res, 400, { error: "wrong transfer operation" });
+        return true;
+      }
+      if (grant.status === "failed") {
+        sendJson(res, 410, { error: "file failed" });
+        return true;
+      }
+      session.active.add(controller);
+      const context = { session, grant, authStore, signal: controller.signal };
+      if (req.method === "GET") await this._handleDownload(req, res, context);
+      else await this._handleUpload(req, res, context);
       return true;
+    } finally {
+      session?.active.delete(controller);
+      req.off("aborted", abort);
+      req.off("error", abort);
+      req.off("close", onClose);
+      res.off("close", onResponseClose);
+      res.off("error", abort);
+      // Exactly one fixed-shape event per request. No URL, token, filename,
+      // family, digest, or arbitrary error string crosses this boundary.
+      try {
+        this.audit?.log({
+          event: "transfer", method: ["GET", "POST"].includes(req.method) ? req.method : "other",
+          status: controller.signal.aborted ? 499 : res.headersSent ? res.statusCode : 500,
+          duration_ms: Date.now() - start,
+        });
+      } catch { /* audit failure must not change transfer outcome */ }
     }
-    if (req.method === "POST") {
-      await this._handleUpload(req, res, transferId, fileId, authStore);
-      return true;
-    }
-
-    sendJson(res, 405, { error: "method_not_allowed" });
-    return true;
   }
 
-  async _handleDownload(req, res, transferId, fileId, authStore) {
-    const session = this._authenticate(req, transferId, authStore);
-    if (!session) {
-      sendJson(res, 401, { error: "unknown or expired transfer bearer" });
-      return;
-    }
-    if (transferId !== session.sessionId) {
-      sendJson(res, 404, { error: "unknown transfer" });
-      return;
-    }
-    const grant = session.files.get(fileId);
-    if (!grant) {
-      sendJson(res, 404, { error: "unknown file" });
-      return;
-    }
-    if (grant.op !== "download") {
-      sendJson(res, 400, { error: "file is not a download" });
-      return;
-    }
-    if (grant.status === "failed") {
-      sendJson(res, 410, { error: "file failed", detail: grant.error });
-      return;
-    }
-
-    let size;
-    try {
-      size = fs.statSync(grant.path).size;
-    } catch {
-      sendJson(res, 500, { error: "file no longer available" });
-      return;
-    }
-    if (size !== grant.size) {
-      sendJson(res, 500, { error: "file changed since issue" });
-      return;
-    }
-
-    let span = null;
-    if (req.headers.range) {
-      try {
-        span = parseRange(req.headers.range, size);
-      } catch {
-        sendJson(res, 416, { error: "range not satisfiable" }, { "Content-Range": `bytes */${size}` });
-        return;
-      }
-    }
-
-    const start = span ? span[0] : 0;
-    const end = span ? span[1] : size - 1;
-    const length = size === 0 ? 0 : end - start + 1;
-    const full = size === 0 || (start === 0 && end === size - 1);
-
-    session.started = true;
-    session.lastActivityMs = Date.now();
-    grant.status = "in_progress";
-
-    const headers = {
-      "Content-Length": String(length),
-      "X-File-Sha256": grant.sha256,
-      "X-File-Size": String(size),
-      "Accept-Ranges": "bytes",
-      "Content-Type": "application/octet-stream",
-      "Content-Disposition": formatContentDisposition(grant.path),
-      "Cache-Control": "no-store",
-    };
-    if (span) {
-      headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
-    }
-
-    res.writeHead(span ? 206 : 200, headers);
-
-    if (length === 0) {
-      res.end();
-      grant.status = "done";
-      this._checkAllTerminal(session);
-      return;
-    }
-
-    let sent = 0;
-    await new Promise((resolve) => {
-      const stream = fs.createReadStream(grant.path, {
-        start,
-        end,
-        highWaterMark: CHUNK_BYTES,
-      });
-
-      stream.on("data", (chunk) => {
-        sent += chunk.length;
-        session.lastActivityMs = Date.now();
-        grant.bytesTransferred += chunk.length;
-      });
-
-      const finish = () => {
-        if (full && sent >= length && grant.status === "in_progress") {
-          grant.status = "done";
-          this._checkAllTerminal(session);
-        }
-        resolve();
-      };
-
-      stream.on("error", () => {
-        if (!res.writableEnded) res.destroy();
-        resolve();
-      });
-
-      res.on("close", finish);
-      res.on("finish", finish);
-      stream.pipe(res);
+  _resolveTarget(grant) {
+    const current = this.workspace.resolve(grant.rawPath, {
+      mustExist: grant.op === "download", allowRoot: false,
     });
+    if (pathKey(current) !== pathKey(grant.path)) throw new ToolError("target changed");
+    if (grant.op === "upload") {
+      if (targetVersion(current) !== grant.targetVersion) throw new ToolError("target replaced");
+      if (grant.binding) {
+        this.uploadGuard.revalidateUploadBinding(grant.binding, current);
+      } else {
+        // A previously ordinary path cannot acquire a task lease implicitly.
+        if (!this.uploadGuard?.authorizeUpload || this.uploadGuard !== this.workspace.guard) {
+          this.workspace.assertWriteAllowed(current, { tool: "transfer_commit" });
+        }
+        if (this.uploadGuard?.authorizeUpload?.(current)) {
+          throw new ToolError("binding required");
+        }
+      }
+    }
+    return current;
   }
 
-  async _handleUpload(req, res, transferId, fileId, authStore) {
-    const session = this._authenticate(req, transferId, authStore);
-    if (!session) {
-      sendJson(res, 401, { error: "unknown or expired transfer bearer" });
-      return;
+  _checkSession({ session, grant, authStore, signal }) {
+    signal.throwIfAborted();
+    if (this.closed || Date.now() >= session.expiresAtMs || grant.status === "failed" ||
+        (session.family && !authStore?.activeFamily(session.family))) {
+      throw new ToolError("transfer no longer active");
     }
-    if (transferId !== session.sessionId) {
-      sendJson(res, 404, { error: "unknown transfer" });
-      return;
-    }
-    const grant = session.files.get(fileId);
-    if (!grant) {
-      sendJson(res, 404, { error: "unknown file" });
-      return;
-    }
-    if (grant.op !== "upload") {
-      sendJson(res, 400, { error: "file is not an upload" });
-      return;
-    }
-    if (grant.status === "done") {
-      sendJson(res, 409, { error: "file already uploaded" });
-      return;
-    }
-    if (grant.status === "in_progress") {
-      sendJson(res, 409, { error: "file upload already in progress" });
-      return;
-    }
-    if (grant.status === "failed") {
-      sendJson(res, 410, { error: "file failed", detail: grant.error });
-      return;
-    }
+  }
 
-    // Task-worktree uploads are bound to task/owner/generation at issue time.
-    // Register in-flight before receiving the body so handoff/takeover are
-    // mutually exclusive with this upload, and fail closed without a guard.
-    let inflightHandle = null;
-    let inflightOutcome = "failed";
-    if (grant.binding) {
-      if (!this.uploadGuard) {
-        sendJson(res, 409, { error: "upload_guard_unavailable" });
-        return;
-      }
-      try {
-        this.uploadGuard.revalidateUploadBinding(grant.binding, grant.path);
-        inflightHandle = this.uploadGuard.beginUpload(grant.binding, grant.path);
-      } catch (err) {
-        this._failGrant(session, grant, `lease binding invalid: ${err.message}`);
-        sendJson(res, 409, { error: "lease_binding_invalid", detail: err.message });
-        return;
-      }
-    }
+  async _handleDownload(req, res, context) {
+    const { session, grant, signal } = context;
+    const size = grant.size;
+    let span;
     try {
-    const declared = grant.size;
-    if (req.headers["content-length"] !== undefined) {
-      const cl = Number(req.headers["content-length"]);
-      if (!Number.isInteger(cl) || cl < 0) {
-        sendJson(res, 400, { error: "bad Content-Length" });
-        return;
-      }
-      if (cl > declared) {
-        this._failGrant(session, grant, "over declared size");
-        sendJson(res, 413, { error: "upload exceeds declared size" });
-        return;
-      }
+      span = parseRange(req.headers.range, size);
+    } catch {
+      sendJson(res, 416, { error: "range not satisfiable" }, { "Content-Range": "bytes */" + size });
+      return;
     }
-
-    const stagingDir = path.join(this.stagingRoot, `.transfer-${session.sessionId}`);
-    fs.mkdirSync(stagingDir, { recursive: true });
-    const stagingPath = path.join(stagingDir, `${fileId}.part`);
-
+    const [start, end] = span ?? [0, size - 1];
+    const length = end - start + 1;
     session.started = true;
     session.lastActivityMs = Date.now();
-    grant.status = "in_progress";
-
-    const hash = crypto.createHash("sha256");
-    let written = 0;
-    let overSize = false;
-
-    const cleanupStaging = () => {
-      try {
-        if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
-      } catch {
-        // Ignore cleanup errors.
+    const temp = path.join(this.stagingRoot, crypto.randomUUID() + ".part");
+    let snapshot;
+    try {
+      const source = this._resolveTarget(grant);
+      const st = fs.statSync(source);
+      if (!st.isFile() || st.size !== size) throw new ToolError("source changed");
+      // Verify the entire file before headers (also for Range). Stream from
+      // this private descriptor so later writes to the source cannot race GET.
+      snapshot = await fs.promises.open(temp, "wx+", 0o600);
+      const digest = await sha256File(source, size, { signal, snapshot, session, start, end });
+      if (digest !== grant.sha256) throw new ToolError("source changed");
+      this._checkSession(context);
+      const headers = {
+        "Content-Length": String(length),
+        "X-File-Sha256": grant.sha256,
+        "X-File-Size": String(size),
+        "Accept-Ranges": "bytes",
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": formatContentDisposition(grant.path),
+        "Cache-Control": "no-store",
+      };
+      if (span) headers["Content-Range"] = "bytes " + start + "-" + end + "/" + size;
+      res.writeHead(span ? 206 : 200, headers);
+      if (length) {
+        const stream = snapshot.createReadStream({ start: 0, end: length - 1, highWaterMark: CHUNK_BYTES });
+        stream.on("data", chunk => {
+          session.lastActivityMs = Date.now();
+          grant.bytesTransferred += chunk.length;
+        });
+        await pipeline(stream, res, { signal });
+      } else {
+        res.end();
       }
-    };
+      if (length === size && !signal.aborted && grant.status !== "failed") {
+        grant.status = "done";
+        this._checkAllTerminal(session);
+      }
+    } catch {
+      if (!res.headersSent) sendJson(res, signal.aborted ? 408 : 409, { error: "download unavailable or changed" });
+      else if (!res.writableFinished) res.destroy();
+    } finally {
+      if (snapshot) {
+        await snapshot.close().catch(() => {});
+        discard(temp);
+      }
+    }
+  }
+
+  async _handleUpload(req, res, context) {
+    const { session, grant, signal } = context;
+    if (grant.status !== "pending") {
+      sendJson(res, 409, { error: "file already uploaded or in progress" });
+      return;
+    }
+    const declared = grant.size;
+    const contentLength = req.headers["content-length"];
+    if (contentLength !== undefined && Number(contentLength) !== declared) {
+      this._failGrant(session, grant, "size mismatch");
+      sendJson(res, Number(contentLength) > declared ? 413 : 400, { error: "size mismatch" });
+      return;
+    }
+
+    const stagingPath = path.join(this.stagingRoot, crypto.randomUUID() + ".part");
+    const input = new PassThrough();
+    let handle;
+    try {
+      this._resolveTarget(grant);
+      if (grant.binding) {
+        handle = this.uploadGuard.beginUpload(grant.binding, grant.path);
+        if (!handle) throw new ToolError("in-flight registration unavailable");
+        this._uploads.add(handle);
+      }
+    } catch {
+      this._failGrant(session, grant, "invalid target or lease");
+      sendJson(res, 409, { error: "lease_binding_invalid" });
+      return;
+    }
 
     try {
-      const ws = fs.createWriteStream(stagingPath);
-      await new Promise((resolve, reject) => {
-        req.on("data", (chunk) => {
-          if (overSize) return;
-          written += chunk.length;
-          if (written > declared) {
-            overSize = true;
-            ws.destroy();
-            req.resume();
-            resolve();
-            return;
-          }
+      session.started = true;
+      session.lastActivityMs = Date.now();
+      grant.status = "in_progress";
+      const hash = crypto.createHash("sha256");
+      const meter = new Transform({
+        transform(chunk, _encoding, callback) {
+          grant.bytesTransferred += chunk.length;
+          if (grant.bytesTransferred > declared) return callback(new Error("oversize"));
           hash.update(chunk);
           session.lastActivityMs = Date.now();
-          grant.bytesTransferred = written;
-          if (!ws.write(chunk)) {
-            req.pause();
-            ws.once("drain", () => req.resume());
-          }
-        });
-        req.on("end", () => {
-          if (!overSize) ws.end();
-        });
-        req.on("error", (err) => {
-          ws.destroy();
-          reject(err);
-        });
-        ws.on("finish", resolve);
-        ws.on("error", reject);
+          callback(null, chunk);
+        },
       });
-    } catch (err) {
-      cleanupStaging();
-      this._failGrant(session, grant, `upload interrupted: ${err.message}`);
-      sendJson(res, 500, { error: "upload interrupted" });
-      return;
-    }
-
-    if (overSize) {
-      cleanupStaging();
-      this._failGrant(session, grant, "over declared size");
-      sendJson(res, 413, { error: "upload exceeds declared size" });
-      return;
-    }
-
-    if (written !== declared) {
-      cleanupStaging();
-      this._failGrant(session, grant, `size mismatch: got ${written}, declared ${declared}`);
-      sendJson(res, 400, { error: "size mismatch", got: written, declared });
-      return;
-    }
-
-    const actualSha = hash.digest("hex");
-    if (actualSha !== grant.sha256) {
-      cleanupStaging();
-      this._failGrant(session, grant, "sha256 mismatch");
-      sendJson(res, 400, { error: "sha256 mismatch" });
-      return;
-    }
-
-    // Final commit gate, executed synchronously with the rename below (no
-    // await in between): session/family must still be valid and, for task
-    // worktrees, owner + active lease + exact generation + canonical target
-    // are revalidated. A stale generation can never overwrite newer results.
-    try {
-      if (Date.now() >= session.expiresAtMs || session.terminalAt !== null) {
-        throw new Error("transfer session expired before commit");
+      // Keep req out of pipeline's destroy-on-error set so a chunked upload
+      // over its limit can still receive a 413 instead of a socket reset.
+      try {
+        const output = fs.createWriteStream(stagingPath, { flags: "wx", mode: 0o600 });
+        await pipeline(req.pipe(input), meter, output, { signal });
+      } catch {
+        const oversize = grant.bytesTransferred > declared;
+        this._failGrant(session, grant, oversize ? "oversize" : "upload interrupted");
+        sendJson(res, oversize ? 413 : signal.aborted ? 408 : 500, { error: grant.error });
+        return;
       }
-      if (session.family && authStore && !authStore.activeFamily(session.family)) {
-        throw new Error("grant family no longer active");
+      if (grant.bytesTransferred !== declared || hash.digest("hex") !== grant.sha256) {
+        this._failGrant(session, grant, grant.bytesTransferred !== declared ? "size mismatch" : "sha256 mismatch");
+        sendJson(res, 400, { error: grant.error });
+        return;
       }
-      if (grant.status !== "in_progress") {
-        throw new Error(`upload no longer in progress (${grant.status})`);
-      }
-      if (grant.binding) {
-        this.uploadGuard.revalidateUploadBinding(grant.binding, grant.path);
-      }
-      commitStagingFile(stagingPath, grant.path);
-    } catch (err) {
-      cleanupStaging();
-      this._failGrant(session, grant, `commit denied: ${err.message}`);
-      sendJson(res, 409, { error: "commit_denied", detail: err.message });
-      return;
-    }
 
-    inflightOutcome = "finished";
-    grant.status = "done";
-    this._checkAllTerminal(session);
-    sendJson(res, 200, {
-      status: "ok",
-      file_id: fileId,
-      size: written,
-      sha256: actualSha,
-    });
+      // No await between fresh workspace, family and lease checks and rename.
+      const revalidate = () => {
+        this._checkSession(context);
+        if (session.terminalAt !== null || grant.status !== "in_progress") throw new ToolError("inactive upload");
+        this._resolveTarget(grant);
+      };
+      try {
+        revalidate();
+        commitStagingFile(stagingPath, grant.path, revalidate);
+      } catch {
+        this._failGrant(session, grant, "commit denied");
+        sendJson(res, 409, { error: "commit_denied" });
+        return;
+      }
+      grant.status = "done";
+      this._checkAllTerminal(session);
+      sendJson(res, 200, { status: "ok", file_id: grant.fileId, size: declared, sha256: grant.sha256 });
     } finally {
-      if (inflightHandle) {
-        this.uploadGuard?.finishInflight(inflightHandle, inflightOutcome);
+      req.unpipe(input);
+      if (!req.complete && !req.destroyed) req.resume();
+      discard(stagingPath);
+      if (this._uploads.delete(handle)) {
+        this.uploadGuard.finishInflight(handle, grant.status === "done" ? "finished" : "failed");
       }
     }
   }

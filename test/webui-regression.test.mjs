@@ -246,4 +246,27 @@ test("UI-FIX-03 regression: integrated backend+frontend handles real expired/leg
   const ovBad = await (await fetch(`${baseUrl}/api/overview`, { headers: auth })).json();
   assert.equal(ovBad.components.desktop.status, "disconnected");
   assert.equal(ovBad.ready, false);
+
+  // A legacy row can include credential-like values outside free-text fields.
+  const markers = ["client", "access", "refresh", "secret"].map(k => "amcp-" + k + "-SYNTHETIC9-");
+  const legacy = {
+    ...tNone, title: markers[0], target: markers[1],
+    spec: { ...tNone.spec, model: markers[2], description: "prefix_" + markers[3] },
+  };
+  server.board.db.prepare("UPDATE tasks SET body=? WHERE id=?").run(JSON.stringify(legacy), tNone.id);
+  for (const route of ["/api/board", "/api/board?q=" + markers[0], "/api/tasks/" + tNone.id]) {
+    const response = await fetch(baseUrl + route, { headers: auth });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.ok(!text.includes("SYNTHETIC9"));
+    assert.ok(text.includes("[REDACTED]"));
+  }
+
+  // Expiry is independent of the family deadline. No refresh or new scope.
+  authStore.db.exec("UPDATE tokens SET expires = 0 WHERE kind = 'access'");
+  for (const route of ["/api/board", "/api/overview", "/api/tasks/" + tRunning.id]) {
+    const expired = await fetch(baseUrl + route, { headers: auth });
+    assert.equal(expired.status, 401);
+    assert.ok(!(await expired.text()).includes(token));
+  }
 });

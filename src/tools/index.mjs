@@ -204,26 +204,25 @@ export function registerAllTools(
       if (!transferStore) {
         throw new Error("Transfer store is not initialized.");
       }
+      const auth = resolveCallAuth(extra);
       const bindings = [];
       if (args.op === "upload") {
-        const auth = resolveCallAuth(extra);
         for (const spec of args.files) {
           const resolved = workspace.resolve(spec.path, { mustExist: false, allowRoot: false });
+          const requested = spec.path.trim();
           // Bind task-worktree uploads to task/owner/generation/canonical
           // target; ordinary paths return null and stay fully compatible.
           bindings.push(
             writeGuard
               ? writeGuard.authorizeUpload(resolved, {
                   auth,
-                  requestedPath: path.isAbsolute(spec.path)
-                    ? spec.path
-                    : path.join(workspace.root, spec.path),
+                  requestedPath: /^~(?:[\\/]|$)/.test(requested) ? requested : path.resolve(workspace.root, requested),
                 })
               : (workspace.assertWriteAllowed(resolved, { tool: "transfer_issue", auth }), null),
           );
         }
       }
-      const grant = await transferStore.issue(args.op, args.files, authContext.family, { bindings });
+      const grant = await transferStore.issue(args.op, args.files, auth.family, { bindings, audit });
       return { content: [{ type: "text", text: JSON.stringify(grant) }] };
     },
   });

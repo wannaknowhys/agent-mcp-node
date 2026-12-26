@@ -233,12 +233,39 @@ export function createReadinessReporter({
     };
   }
 
-  function readyResponse() {
-    const snap = snapshot();
+  function publicReadiness(snap) {
+    // Restart-Mcp checks both identity fields against runtime-instance.json.
+    // Keep detailed workload counters in the internal snapshot only.
+    const components = {};
+    for (const [name, { enabled, ready, status }] of Object.entries(snap.components)) {
+      components[name] = { enabled, ready, status };
+    }
+    const browser = components.browser;
+    // Session/tab counts are operational capacity signals existing probes
+    // already consume; keep them, unlike workload and startup details.
+    for (const key of ["sessionCount", "tabCount"]) {
+      const value = snap.components.browser?.[key];
+      if (Number.isInteger(value) && value >= 0) browser[key] = value;
+    }
+    if (browser.enabled) {
+      const states = ["idle", "launching", "ready", "degraded", "closing", "draining"];
+      if (!states.includes(browser.status)) browser.status = "degraded";
+      browser.state = browser.status;
+    } else {
+      browser.state = "disabled";
+    }
     return {
       statusCode: snap.ready ? 200 : 503,
-      body: snap,
+      body: {
+        status: snap.status, ready: snap.ready, draining: snap.draining,
+        instance: { id: instanceId, pid },
+        components,
+      },
     };
+  }
+
+  function readyResponse() {
+    return publicReadiness(snapshot());
   }
 
   return {
@@ -255,8 +282,7 @@ export function createReadinessReporter({
     async probeReadyResponse() {
       if (typeof controllerManager?.probeReady !== "function") return readyResponse();
       const desktop = await probeDesktop({ force: true });
-      const snap = snapshot(desktop);
-      return { statusCode: snap.ready ? 200 : 503, body: snap };
+      return publicReadiness(snapshot(desktop));
     },
   };
 }

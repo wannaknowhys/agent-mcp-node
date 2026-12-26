@@ -66,7 +66,13 @@ export class AuthStore {
     }
   }
 
-  close() { this.db.close(); }
+  closed = false;
+
+  close() {
+    if (this.closed) return;
+    this.db.close();
+    this.closed = true;
+  }
 
   transaction(fn) {
     this.db.exec("BEGIN IMMEDIATE");
@@ -196,11 +202,13 @@ export class AuthStore {
   }
 
   activeFamily(family) {
+    if (this.closed) return false;
     const f = this.db.prepare("SELECT client FROM families WHERE id=? AND deadline>?").get(family, now());
     return Boolean(f && this.client(f.client));
   }
 
   verifyBearer(token) {
+    if (this.closed) return null;
     if (typeof token !== "string" || !token.startsWith("amcp-access-")) return null;
     const t = this.db.prepare(`SELECT f.client, t.family FROM tokens t JOIN families f ON t.family=f.id
       WHERE t.kind='access' AND t.hash=? AND t.expires>? AND f.deadline>?`).get(digest(token), now(), now());
