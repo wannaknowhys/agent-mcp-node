@@ -191,3 +191,62 @@ test("shutdown refuses to close if progress cannot be saved", async () => {
   assert.equal(blocked.progressSaved,false);
   assert.equal(closed,false);
 });
+
+test("Restart-Mcp.ps1 regression guards: build failure, freshness, rollback, lock, detach", () => {
+  const script = fs.readFileSync(path.join(repoRoot, "scripts", "Restart-Mcp.ps1"), "utf8");
+  // Build/promotion failure must be reported as failure, never SUCCESS.
+  assert.match(script, /PARTIAL\/build_failed/);
+  assert.match(script, /exit 8/);
+  assert.doesNotMatch(script, /WARNING: controller build failed/);
+  // Verified controllers are stopped; readiness requires startedAt freshness.
+  assert.match(script, /Stop-VerifiedControllers -Controllers \$targets\.Controllers/);
+  assert.match(script, /-StartedAfter \$launchAt/);
+  assert.match(script, /stale\/old instance/);
+  // Rollback recovers the service and re-verifies, with distinct exit codes.
+  assert.match(script, /Invoke-ControllerRollbackRecovery/);
+  assert.match(script, /exit 12/);
+  assert.match(script, /exit 13/);
+  // Cross-session lock + abandoned mutex + stale replacement recheck.
+  assert.match(script, /Global\\AgentMcpRestart-/);
+  assert.match(script, /AbandonedMutexException/);
+  assert.match(script, /lock_replaced/);
+  // Port listeners enumerated and filtered by address.
+  assert.match(script, /Resolve-PortListeners/);
+  assert.match(script, /PortOwnerPids/);
+  // Detach forwards timeouts; params are range-validated.
+  assert.match(script, /'-StopTimeoutSeconds', "\$StopTimeout"/);
+  assert.match(script, /'-ReadyTimeoutSeconds', "\$ReadyTimeout"/);
+  assert.match(script, /\[ValidateRange\(1, 3600\)\]\s*\[int\]\$StopTimeoutSeconds/);
+  // No hardcoded trial-host fallback; stop marker removed on blocked/timeout.
+  assert.doesNotMatch(script, /else \{ '192\.168\.1\.2' \}/);
+  assert.match(script, /Remove-StopMarker -MarkerPath \$marker/);
+});
+
+test("build-private.bat rollback regenerates hash when backup hash is missing", { skip: process.platform !== "win32" }, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-build-rb-"));
+  const outDir = path.join(tmp, "out");
+  const stageDir = path.join(tmp, "stage");
+  const buildBat = path.join(repoRoot, "computer-use", "build-private.bat");
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.mkdirSync(stageDir, { recursive: true });
+  const oldBytes = Buffer.from("MZOLD-CONTROLLER-BINARY");
+  const oldHash = crypto.hash("sha256", oldBytes).toUpperCase();
+  // Promoted (new) binary + its hash live; backup exe exists, backup hash does not.
+  fs.writeFileSync(path.join(outDir, "controller-admin.exe"), Buffer.from("MZNEW-CONTROLLER-BINARY"));
+  fs.writeFileSync(path.join(outDir, "controller-admin.exe.sha256"), `${"F".repeat(64)}\n`, "ascii");
+  fs.writeFileSync(path.join(outDir, "controller-admin.exe.bak"), oldBytes);
+  const env = {
+    ...process.env,
+    BUILD_PRIVATE_OUT_DIR: outDir,
+    BUILD_PRIVATE_STAGE_DIR: stageDir,
+    BUILD_PRIVATE_SKIP_VCVARS: "1",
+    BUILD_PRIVATE_SKIP_SOURCE_CHECK: "1",
+  };
+  try {
+    execFileSync("cmd.exe", ["/c", buildBat, "--rollback"], { env, encoding: "utf8", stdio: "pipe" });
+    assert.equal(fs.readFileSync(path.join(outDir, "controller-admin.exe")).toString(), oldBytes.toString());
+    assert.equal(fs.readFileSync(path.join(outDir, "controller-admin.exe.sha256"), "utf8").trim(), oldHash);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

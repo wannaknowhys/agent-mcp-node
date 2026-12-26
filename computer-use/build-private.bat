@@ -90,6 +90,10 @@ if /I "%~1"=="--stage-only" (
 )
 
 rem Backup existing binary and hash so we can rollback on promotion failure or startup failure.
+rem Clear stale backups first: a leftover .bak from an earlier cycle must
+rem never be mistaken for the binary that was live before this promotion.
+if exist "%BAK_EXE%" del /f /q "%BAK_EXE%" >nul 2>&1
+if exist "%BAK_HASH%" del /f /q "%BAK_HASH%" >nul 2>&1
 if exist "%EXE_PATH%" (
   copy /y "%EXE_PATH%" "%BAK_EXE%" >nul || (
     echo [build-private] ERROR: failed to back up existing controller-admin.exe.
@@ -145,7 +149,16 @@ if "%RB_ERR%"=="1" (
   echo [build-private] ERROR: rollback restore failed. Manual recovery required.
   exit /b 43
 )
-if exist "%BAK_EXE%" if exist "%BAK_HASH%" (
+if exist "%BAK_EXE%" if not exist "%BAK_HASH%" (
+  rem No backed-up hash (previous binary had none): regenerate it from the
+  rem restored binary instead of leaving the failed build's hash behind.
+  node -e "const fs=require('fs'),c=require('crypto');const [exe,hashFile]=process.argv.slice(1);fs.writeFileSync(hashFile,c.hash('sha256',fs.readFileSync(exe)).toUpperCase()+'\n','ascii');" "%EXE_PATH%" "%HASH_PATH%" || set "RB_ERR=1"
+)
+if "%RB_ERR%"=="1" (
+  echo [build-private] ERROR: rollback hash regeneration failed.
+  exit /b 43
+)
+if exist "%BAK_EXE%" if exist "%HASH_PATH%" (
   node -e "const fs=require('fs'),c=require('crypto');const [exe,hashFile]=process.argv.slice(1);const actual=c.hash('sha256',fs.readFileSync(exe)).toUpperCase();const expected=fs.readFileSync(hashFile,'utf8').trim().toUpperCase();if(actual!==expected)throw Error('rollback hash mismatch');" "%EXE_PATH%" "%HASH_PATH%"
   if errorlevel 1 (
     echo [build-private] ERROR: rollback checksum mismatch after promote failure.
@@ -170,7 +183,16 @@ if exist "%BAK_HASH%" (
     exit /b 52
   )
 )
-node -e "const fs=require('fs'),c=require('crypto');const [exe,hashFile]=process.argv.slice(1);if(!fs.existsSync(hashFile))process.exit(0);const actual=c.hash('sha256',fs.readFileSync(exe)).toUpperCase();const expected=fs.readFileSync(hashFile,'utf8').trim().toUpperCase();if(actual!==expected)throw Error('rollback hash mismatch');" "%EXE_PATH%" "%HASH_PATH%"
+if not exist "%BAK_HASH%" (
+  rem No backed-up hash: regenerate from the restored binary rather than
+  rem verifying against the promoted build's stale hash file.
+  node -e "const fs=require('fs'),c=require('crypto');const [exe,hashFile]=process.argv.slice(1);fs.writeFileSync(hashFile,c.hash('sha256',fs.readFileSync(exe)).toUpperCase()+'\n','ascii');" "%EXE_PATH%" "%HASH_PATH%"
+  if errorlevel 1 (
+    echo [build-private] ERROR: rollback hash regeneration failed.
+    exit /b 53
+  )
+)
+node -e "const fs=require('fs'),c=require('crypto');const [exe,hashFile]=process.argv.slice(1);const actual=c.hash('sha256',fs.readFileSync(exe)).toUpperCase();const expected=fs.readFileSync(hashFile,'utf8').trim().toUpperCase();if(actual!==expected)throw Error('rollback hash mismatch');" "%EXE_PATH%" "%HASH_PATH%"
 if errorlevel 1 (
   echo [build-private] ERROR: rollback checksum mismatch.
   exit /b 53

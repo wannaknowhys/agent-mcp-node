@@ -39,6 +39,7 @@
 [CmdletBinding()]
 param(
   [switch]$Detach,
+  [ValidateRange(0, 3600)]
   [int]$DelaySeconds = 5,
   [switch]$SkipBuild,
   [switch]$DryRun,
@@ -46,9 +47,13 @@ param(
   [string]$LogFile = '',
   # Optional overrides for isolated testing (defaults match production).
   [string]$RepoRootOverride = '',
+  [ValidatePattern('^$|^[A-Za-z0-9._-]+$')]
   [string]$HealthHost = '',
+  [ValidateRange(1, 65535)]
   [int]$Port = 8765,
+  [ValidateRange(1, 3600)]
   [int]$StopTimeoutSeconds = 30,
+  [ValidateRange(1, 3600)]
   [int]$ReadyTimeoutSeconds = 60,
   [switch]$SkipScheduledTask,
   [switch]$LibraryOnly
@@ -67,11 +72,22 @@ $LogDir    = Join-Path $DataDir 'logs'
 
 # Health endpoint: the launcher runs trial mode (--trial-host=<LAN IP>),
 # which binds port 8765 on that address (see src\http\trial.mjs).
-$TrialHost = if ($HealthHost) { $HealthHost } else { '192.168.1.2' }
-if (-not $HealthHost -and (Test-Path -LiteralPath $BatPath)) {
-  $m = Select-String -Path $BatPath -Pattern '--trial-host=([0-9.]+)' | Select-Object -First 1
-  if ($m) { $TrialHost = $m.Matches[0].Groups[1].Value }
+# Never fall back to a hardcoded address: if the launcher cannot be parsed
+# and no -HealthHost override was given, the main flow aborts before
+# touching anything instead of probing (or stopping) the wrong endpoint.
+function Resolve-TrialHost {
+  param(
+    [string]$HealthHostOverride = '',
+    [string]$LauncherBatPath = ''
+  )
+  if ($HealthHostOverride) { return $HealthHostOverride }
+  if ($LauncherBatPath -and (Test-Path -LiteralPath $LauncherBatPath)) {
+    $m = Select-String -Path $LauncherBatPath -Pattern '--trial-host=([A-Za-z0-9._-]+)' | Select-Object -First 1
+    if ($m) { return $m.Matches[0].Groups[1].Value }
+  }
+  return ''
 }
+$TrialHost = Resolve-TrialHost -HealthHostOverride $HealthHost -LauncherBatPath $BatPath
 $BaseUrl   = "http://${TrialHost}:${Port}"
 $HealthUrl = "${BaseUrl}/healthz"
 $ReadyUrl  = "${BaseUrl}/readyz"
@@ -81,16 +97,63 @@ if (-not $LogFile) {
   $LogFile = Join-Path $LogDir "restart-$stamp.log"
 }
 
+function Ensure-LogParent {
+  param([string]$PathValue = $LogFile)
+  if (-not $PathValue) { return }
+  $parent = Split-Path -Parent $PathValue
+  if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+  }
+}
+
 function Write-Log {
   param([string]$Message)
   $line = "[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
   Write-Host $line
   if (-not $DryRun -and -not $LibraryOnly) {
-    if (-not (Test-Path -LiteralPath $LogDir)) {
-      New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
-    }
+    Ensure-LogParent -PathValue $LogFile
     Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
   }
+}
+
+function Test-IsElevated {
+  try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch {
+    return $false
+  }
+}
+
+# Arguments forwarded to the detached child. Every behaviour-affecting
+# parameter must be listed here; dropping one silently changes the
+# detached run's semantics (timeouts included).
+function Get-DetachChildArguments {
+  param(
+    [string]$ScriptPath = $PSCommandPath,
+    [int]$Delay = $DelaySeconds,
+    [string]$Log = $LogFile,
+    [bool]$SkipBuildFlag = [bool]$SkipBuild,
+    [bool]$DryRunFlag = [bool]$DryRun,
+    [string]$RepoOverride = $RepoRootOverride,
+    [string]$HostOverride = $HealthHost,
+    [int]$PortValue = $Port,
+    [int]$StopTimeout = $StopTimeoutSeconds,
+    [int]$ReadyTimeout = $ReadyTimeoutSeconds,
+    [bool]$SkipTaskFlag = [bool]$SkipScheduledTask
+  )
+  $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$ScriptPath`"",
+                 '-DelaySeconds', "$Delay", '-LogFile', "`"$Log`"",
+                 '-Port', "$PortValue",
+                 '-StopTimeoutSeconds', "$StopTimeout",
+                 '-ReadyTimeoutSeconds', "$ReadyTimeout")
+  if ($SkipBuildFlag) { $childArgs += '-SkipBuild' }
+  if ($DryRunFlag)    { $childArgs += '-DryRun' }
+  if ($RepoOverride)  { $childArgs += @('-RepoRootOverride', "`"$RepoOverride`"") }
+  if ($HostOverride)  { $childArgs += @('-HealthHost', "`"$HostOverride`"") }
+  if ($SkipTaskFlag)  { $childArgs += '-SkipScheduledTask' }
+  return $childArgs
 }
 
 function Get-PathNormalized {
@@ -195,6 +258,7 @@ function Resolve-TargetProcesses {
   param(
     [array]$Processes,
     [Nullable[int]]$PortOwnerPid = $null,
+    [array]$PortOwnerPids = @(),
     [string]$ExpectedRepoRoot = $RepoRoot,
     [string]$ExpectedEntryPath = $EntryPath,
     [string]$ExpectedBatPath = $BatPath,
@@ -203,6 +267,12 @@ function Resolve-TargetProcesses {
   )
 
   $all = @($Processes | Where-Object { $null -ne $_ })
+  # All relevant listeners on the service address, not just the first one.
+  $ownerPidSet = @{}
+  if ($null -ne $PortOwnerPid) { $ownerPidSet[[int]$PortOwnerPid] = $true }
+  foreach ($ownerPid in @($PortOwnerPids)) {
+    if ($null -ne $ownerPid) { $ownerPidSet[[int]$ownerPid] = $true }
+  }
   $byId = @{}
   foreach ($p in $all) {
     $byId[[int]$p.ProcessId] = $p
@@ -225,7 +295,7 @@ function Resolve-TargetProcesses {
 
     $matchesEntry = Test-CommandLineMatchesEntry -CommandLine $cmdLine -ExpectedEntryPath $ExpectedEntryPath -ExpectedRepoRoot $ExpectedRepoRoot
     $matchesStatePid = ($null -ne $RuntimeState -and [int]$RuntimeState.pid -eq $procId)
-    $isPortOwner = ($null -ne $PortOwnerPid -and $procId -eq [int]$PortOwnerPid)
+    $isPortOwner = $ownerPidSet.ContainsKey($procId)
 
     if (-not $matchesEntry -and -not $matchesStatePid -and -not $isPortOwner) {
       continue
@@ -304,19 +374,21 @@ function Resolve-TargetProcesses {
     })
   }
 
-  # If port owner exists and was NOT matched as a node target or already recorded unverifiable
-  if ($null -ne $PortOwnerPid -and -not ($nodes | Where-Object { $_.ProcessId -eq [int]$PortOwnerPid })) {
-    $already = $unverifiable | Where-Object { $_.ProcessId -eq [int]$PortOwnerPid }
-    if (-not $already) {
-      $ownerProc = $byId[[int]$PortOwnerPid]
-      $ownerName = if ($ownerProc) { $ownerProc.Name } else { '(unknown)' }
-      [void]$unverifiable.Add([pscustomobject]@{
-        Role = 'port-owner'
-        ProcessId = [int]$PortOwnerPid
-        Name = $ownerName
-        Reason = "Port owner PID $PortOwnerPid ($ownerName) is not a verified instance of this repo"
-      })
-    }
+  # Every relevant port owner that is not the verified node target blocks
+  # a safe stop: a second listener (another process, another instance, or
+  # a PID missing from the process snapshot) must never be ignored.
+  foreach ($ownerPid in @($ownerPidSet.Keys)) {
+    if ($nodes | Where-Object { $_.ProcessId -eq [int]$ownerPid }) { continue }
+    $already = $unverifiable | Where-Object { $_.ProcessId -eq [int]$ownerPid }
+    if ($already) { continue }
+    $ownerProc = $byId[[int]$ownerPid]
+    $ownerName = if ($ownerProc) { $ownerProc.Name } else { '(unknown)' }
+    [void]$unverifiable.Add([pscustomobject]@{
+      Role = 'port-owner'
+      ProcessId = [int]$ownerPid
+      Name = $ownerName
+      Reason = "Port owner PID $ownerPid ($ownerName) is not a verified instance of this repo"
+    })
   }
 
   # Multiple verified node targets matching the same repo/entry is ambiguous
@@ -357,7 +429,14 @@ function Resolve-TargetProcesses {
       continue
     }
     if ($controllerPrefix -and $exePath.StartsWith($controllerPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-      [void]$controllers.Add($p)
+      [void]$controllers.Add([pscustomobject]@{
+        ProcessId = $procId
+        ParentProcessId = [int]$p.ParentProcessId
+        Name = $p.Name
+        ExecutablePath = $exePath
+        CommandLine = [string]$p.CommandLine
+        CreationDate = $p.CreationDate
+      })
     }
   }
 
@@ -368,18 +447,56 @@ function Resolve-TargetProcesses {
     Unverifiable = @($unverifiable)
     Ambiguous    = @($ambiguous)
     PortOwner    = $PortOwnerPid
+    PortOwners   = @($ownerPidSet.Keys)
     CanSafelyStop = ($unverifiable.Count -eq 0 -and $ambiguous.Count -eq 0)
   }
 }
 
+# Enumerate ALL listeners on the port and split them by address. Only
+# listeners on the service address (or a wildcard bind that covers it)
+# can be / block this service; a listener on some other specific address
+# coexists with our bind and must neither be stopped nor abort the run.
+function Resolve-PortListeners {
+  param(
+    [array]$Listeners,
+    [string]$ServiceAddress = $TrialHost
+  )
+  $relevant = New-Object System.Collections.ArrayList
+  $unrelated = New-Object System.Collections.ArrayList
+  foreach ($conn in @($Listeners | Where-Object { $null -ne $_ })) {
+    $addr = [string]$conn.LocalAddress
+    $isWildcard = ($addr -eq '0.0.0.0' -or $addr -eq '::' -or $addr -eq '*')
+    if ($isWildcard -or ($ServiceAddress -and $addr -ieq $ServiceAddress)) {
+      [void]$relevant.Add($conn)
+    } else {
+      [void]$unrelated.Add($conn)
+    }
+  }
+  $ownerPids = @($relevant | ForEach-Object { [int]$_.OwningProcess } | Select-Object -Unique)
+  return [pscustomobject]@{
+    Relevant = @($relevant)
+    Unrelated = @($unrelated)
+    OwnerPids = $ownerPids
+  }
+}
+
+function Get-PortListeners {
+  param(
+    [int]$PortValue = $Port,
+    [string]$ServiceAddress = $TrialHost
+  )
+  $conns = @(Get-NetTCPConnection -State Listen -LocalPort $PortValue -ErrorAction SilentlyContinue)
+  return Resolve-PortListeners -Listeners $conns -ServiceAddress $ServiceAddress
+}
+
 function Get-TargetProcesses {
   $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-  $portOwner = $null
-  $conn = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue |
-    Select-Object -First 1
-  if ($conn) { $portOwner = [int]$conn.OwningProcess }
+  $listeners = Get-PortListeners
+  $portOwner = if ($listeners.OwnerPids.Count -gt 0) { [int]$listeners.OwnerPids[0] } else { $null }
   $state = Read-RuntimeState -PathValue $StatePath
-  return Resolve-TargetProcesses -Processes $all -PortOwnerPid $portOwner -RuntimeState $state
+  $targets = Resolve-TargetProcesses -Processes $all -PortOwnerPid $portOwner -PortOwnerPids $listeners.OwnerPids -RuntimeState $state
+  $targets | Add-Member -NotePropertyName Listeners -NotePropertyValue $listeners -Force
+  return $targets
 }
 
 function Show-Targets {
@@ -403,7 +520,12 @@ function Show-Targets {
   foreach ($a in $Targets.Ambiguous) {
     Write-Log "  AMBIGUOUS    : $a"
   }
-  Write-Log "  port $Port owner PID: $($Targets.PortOwner)"
+  Write-Log "  port $Port owner PID(s) on service address: $(@($Targets.PortOwners) -join ', ')"
+  if ($Targets.Listeners -and $Targets.Listeners.Unrelated.Count -gt 0) {
+    foreach ($conn in $Targets.Listeners.Unrelated) {
+      Write-Log "  unrelated listener ignored: $($conn.LocalAddress):$Port PID $($conn.OwningProcess)"
+    }
+  }
 }
 
 function Get-RestartMutexName {
@@ -416,7 +538,37 @@ function Get-RestartMutexName {
   } finally {
     $sha.Dispose()
   }
-  return "Local\AgentMcpRestart-$hash"
+  # Global\ so the mutex is shared across logon sessions (a Local\ mutex
+  # only serializes within one session, letting a second session race the
+  # stale-lock cleanup below).
+  return "Global\AgentMcpRestart-$hash"
+}
+
+# WaitOne that treats an abandoned mutex as acquired: if the previous
+# owner died holding it, .NET throws AbandonedMutexException but DOES
+# grant ownership to the waiter. Returns $true when ownership is held.
+function Wait-RestartMutex {
+  param(
+    [System.Threading.Mutex]$Mutex,
+    [int]$TimeoutMs = 5000
+  )
+  try {
+    return [bool]$Mutex.WaitOne($TimeoutMs)
+  } catch [System.Threading.AbandonedMutexException] {
+    return $true
+  }
+}
+
+function New-RestartMutex {
+  param([string]$MutexName)
+  try {
+    return [System.Threading.Mutex]::new($false, $MutexName)
+  } catch [System.UnauthorizedAccessException] {
+    # No SeCreateGlobalPrivilege in this context: fall back to the
+    # session-local name. The CreateNew lock file plus the token
+    # recheck before stale deletion still guard the cross-session race.
+    return [System.Threading.Mutex]::new($false, ($MutexName -replace '^Global\\', 'Local\\'))
+  }
 }
 
 function Acquire-RestartLock {
@@ -432,10 +584,10 @@ function Acquire-RestartLock {
   }
 
   $mutexName = Get-RestartMutexName -LockFilePath $LockFilePath
-  $mutex = [System.Threading.Mutex]::new($false, $mutexName)
+  $mutex = New-RestartMutex -MutexName $mutexName
   $hasMutex = $false
   try {
-    $hasMutex = $mutex.WaitOne(5000)
+    $hasMutex = Wait-RestartMutex -Mutex $mutex -TimeoutMs 5000
     if (-not $hasMutex) {
       return [pscustomobject]@{ Acquired = $false; Reason = 'mutex_busy'; LockPid = 0; Token = $null }
     }
@@ -482,7 +634,13 @@ function Acquire-RestartLock {
           return [pscustomobject]@{ Acquired = $false; Reason = 'already_locked'; LockPid = $lockPid; Token = $null }
         }
 
-        # Stale lock (owner exited or PID reused). Remove under mutex and retry CreateNew once.
+        # Stale lock (owner exited or PID reused). Re-read and compare
+        # the exact payload before deleting: if another session replaced
+        # the lock after our first read, its lock must not be deleted.
+        $rawNow = Get-Content -LiteralPath $LockFilePath -Raw -ErrorAction SilentlyContinue
+        if ($rawNow -ne $raw) {
+          return [pscustomobject]@{ Acquired = $false; Reason = 'lock_replaced'; LockPid = $lockPid; Token = $null }
+        }
         Remove-Item -LiteralPath $LockFilePath -Force -ErrorAction SilentlyContinue
       }
     }
@@ -500,10 +658,10 @@ function Release-RestartLock {
   )
   if (-not $OwnerToken -or -not (Test-Path -LiteralPath $LockFilePath)) { return }
   $mutexName = Get-RestartMutexName -LockFilePath $LockFilePath
-  $mutex = [System.Threading.Mutex]::new($false, $mutexName)
+  $mutex = New-RestartMutex -MutexName $mutexName
   $hasMutex = $false
   try {
-    $hasMutex = $mutex.WaitOne(5000)
+    $hasMutex = Wait-RestartMutex -Mutex $mutex -TimeoutMs 5000
     if (-not $hasMutex) { return }
     $raw = Get-Content -LiteralPath $LockFilePath -Raw -ErrorAction SilentlyContinue
     if ($raw -match 'token=([0-9a-fA-F]+)' -and $Matches[1] -eq $OwnerToken) {
@@ -549,7 +707,12 @@ function Evaluate-Readiness {
   param(
     $Probe,
     [string]$OldInstanceId = '',
-    [string]$ExpectedInstanceId = ''
+    [string]$ExpectedInstanceId = '',
+    # When set, the responding instance must have started at/after this
+    # moment (small tolerance for clock/rounding). This is what stops an
+    # old instance whose ID was never captured from being reported as
+    # the newly launched one.
+    $StartedAfter = $null
   )
   if (-not $Probe -or -not $Probe.Reachable) {
     return [pscustomobject]@{ State = 'unreachable'; Ready = $false; Reason = 'Endpoint unreachable'; InstanceId = '' }
@@ -576,6 +739,21 @@ function Evaluate-Readiness {
 
   if ($ExpectedInstanceId -and $instId -ne $ExpectedInstanceId) {
     return [pscustomobject]@{ State = 'wrong_instance'; Ready = $false; Reason = "Expected instance $ExpectedInstanceId but got $instId"; InstanceId = $instId }
+  }
+
+  if ($null -ne $StartedAfter) {
+    $startedRaw = $null
+    if ($body.instance -and $body.instance.startedAt) { $startedRaw = $body.instance.startedAt }
+    elseif ($body.startedAt) { $startedRaw = $body.startedAt }
+    $startedTicks = ConvertTo-UtcTicks $startedRaw
+    $afterTicks = ConvertTo-UtcTicks $StartedAfter
+    if ($null -eq $startedTicks -or $null -eq $afterTicks) {
+      return [pscustomobject]@{ State = 'wrong_instance'; Ready = $false; Reason = 'Readiness response has no verifiable startedAt for freshness check'; InstanceId = $instId }
+    }
+    $toleranceTicks = 5 * [TimeSpan]::TicksPerSecond
+    if ($startedTicks -lt ($afterTicks - $toleranceTicks)) {
+      return [pscustomobject]@{ State = 'wrong_instance'; Ready = $false; Reason = "Instance $instId started before this restart launch (stale/old instance)"; InstanceId = $instId }
+    }
   }
 
   if ($body.draining -eq $true -or $body.status -eq 'draining') {
@@ -612,40 +790,56 @@ function Wait-Ready {
   param(
     [int]$TimeoutSeconds = 60,
     [string]$OldInstanceId = '',
-    [string]$ExpectedInstanceId = ''
+    [string]$ExpectedInstanceId = '',
+    $StartedAfter = $null,
+    # Injection points for fixture tests; production defaults probe the
+    # real endpoint / runtime file / process table.
+    [scriptblock]$ProbeProvider = $null,
+    [scriptblock]$RuntimeProvider = $null,
+    [scriptblock]$TargetsProvider = $null,
+    [int]$PollIntervalMs = 2000
   )
   $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
   $lastEval = [pscustomobject]@{ State = 'unreachable'; Ready = $false; Reason = 'Not polled yet'; InstanceId = '' }
-  while ((Get-Date) -lt $deadline) {
-    $probe = Get-ProbeResult -Url $ReadyUrl -TimeoutSec 3
-    $eval = Evaluate-Readiness -Probe $probe -OldInstanceId $OldInstanceId -ExpectedInstanceId $ExpectedInstanceId
+  while ($true) {
+    $probe = if ($ProbeProvider) { & $ProbeProvider } else { Get-ProbeResult -Url $ReadyUrl -TimeoutSec 3 }
+    $eval = Evaluate-Readiness -Probe $probe -OldInstanceId $OldInstanceId -ExpectedInstanceId $ExpectedInstanceId -StartedAfter $StartedAfter
     $lastEval = $eval
     if ($eval.State -eq 'ready') {
-      $runtime = Read-RuntimeState
+      $runtime = if ($RuntimeProvider) { & $RuntimeProvider } else { Read-RuntimeState }
       if ($runtime -and $runtime.instanceId -eq $eval.InstanceId -and
           [int]$runtime.pid -eq [int]$probe.Body.instance.pid -and [int]$runtime.port -eq $Port) {
-        $verified = Get-TargetProcesses
+        $verified = if ($TargetsProvider) { & $TargetsProvider } else { Get-TargetProcesses }
         if ($verified.CanSafelyStop -and $verified.Nodes.Count -eq 1 -and
             $verified.Nodes[0].InstanceId -eq $eval.InstanceId -and
             [int]$verified.Nodes[0].ProcessId -eq [int]$runtime.pid) { return $eval }
       }
       $lastEval = [pscustomobject]@{ State = 'wrong_instance'; Ready = $false; Reason = 'Readiness does not match verified runtime process'; InstanceId = $eval.InstanceId }
     }
-    if ($eval.State -eq 'degraded') {
-      # Keep checking briefly in case async desktop controller finishes starting right after HTTP listen.
-      Start-Sleep -Seconds 2
-      continue
-    }
-    Start-Sleep -Seconds 2
+    if ((Get-Date) -ge $deadline) { break }
+    # Degraded may just be the async desktop controller still starting;
+    # every non-ready state keeps polling until the deadline.
+    Start-Sleep -Milliseconds $PollIntervalMs
   }
   return $lastEval
+}
+
+function Remove-StopMarker {
+  param([string]$MarkerPath)
+  # A leftover marker would make the (still running) node stop itself
+  # later with nobody to relaunch it, so blocked/timeout paths must
+  # always clear the marker we wrote.
+  if ($MarkerPath -and (Test-Path -LiteralPath $MarkerPath)) {
+    Remove-Item -LiteralPath $MarkerPath -Force -ErrorAction SilentlyContinue
+  }
 }
 
 function Stop-NodeGracefully {
   param(
     $TargetNode,
     [string]$MarkerDir = $DataDir,
-    [int]$TimeoutSeconds = 30
+    [int]$TimeoutSeconds = 30,
+    [scriptblock]$GetProcessById = $null
   )
   if (-not $TargetNode -or [string]::IsNullOrWhiteSpace($TargetNode.InstanceId)) {
     return [pscustomobject]@{ Stopped = $false; State = 'missing_instance_id'; Reason = 'Cannot request graceful stop without verified instanceId' }
@@ -663,7 +857,7 @@ function Stop-NodeGracefully {
 
   $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
   $acknowledged = $false
-  while ((Get-Date) -lt $deadline) {
+  while ($true) {
     if (Test-Path -LiteralPath $statusFile) {
       try {
         $st = Get-Content -LiteralPath $statusFile -Raw | ConvertFrom-Json
@@ -671,6 +865,7 @@ function Stop-NodeGracefully {
           throw 'Stop status does not identify the target instance'
         }
         if ($st.state -eq 'blocked') {
+          Remove-StopMarker -MarkerPath $marker
           return [pscustomobject]@{ Stopped = $false; State = 'blocked'; Reason = [string]$st.reason }
         }
         $acknowledged = ($st.state -eq 'stopped' -and $st.ok -eq $true)
@@ -678,35 +873,209 @@ function Stop-NodeGracefully {
         # Status file may still be finalizing; keep waiting.
       }
     }
-    $proc = Get-Process -Id ([int]$TargetNode.ProcessId) -ErrorAction SilentlyContinue
+    $proc = if ($GetProcessById) { & $GetProcessById ([int]$TargetNode.ProcessId) } else { Get-Process -Id ([int]$TargetNode.ProcessId) -ErrorAction SilentlyContinue }
+    $exited = $false
     if (-not $proc) {
+      $exited = $true
+    } elseif ($TargetNode.CreationDate -and $proc.StartTime) {
+      # PID present but a different start time means the target exited
+      # and the PID was reused by an unrelated process: never wait on
+      # (or kill) that process.
+      if (-not (Test-StartTimeMatches -ProcessStartTime $proc.StartTime -RecordedStartTime $TargetNode.CreationDate)) {
+        $exited = $true
+      }
+    }
+    if ($exited) {
+      Remove-StopMarker -MarkerPath $marker
       if ($acknowledged) { return [pscustomobject]@{ Stopped = $true; State = 'stopped'; Reason = 'Graceful exit confirmed' } }
       return [pscustomobject]@{ Stopped = $false; State = 'unconfirmed_exit'; Reason = 'Process exited without successful drain acknowledgement; refusing automatic restart.' }
     }
+    if ((Get-Date) -ge $deadline) { break }
     Start-Sleep -Milliseconds 500
   }
 
+  Remove-StopMarker -MarkerPath $marker
   return [pscustomobject]@{
     Stopped = $false
     State = 'timeout'
-    Reason = "Graceful stop timed out after ${TimeoutSeconds}s for PID $($TargetNode.ProcessId); refusing force-kill."
+    Reason = "Graceful stop timed out after ${TimeoutSeconds}s for PID $($TargetNode.ProcessId); marker removed, refusing force-kill."
   }
+}
+
+# Stop verified desktop controllers (exact path under computer-use\)
+# after the node service is down, so the staged build can promote over
+# the exe. Identity is rechecked by PID + StartTime immediately before
+# stopping; a reused PID or a readable path outside computer-use\ is
+# never stopped.
+function Stop-VerifiedControllers {
+  param(
+    [array]$Controllers = @(),
+    [int]$TimeoutSeconds = 15,
+    [string]$ExpectedControllerDir = (Join-Path $RepoRoot 'computer-use'),
+    [scriptblock]$GetProcessById = $null,
+    [scriptblock]$StopProcessById = $null
+  )
+  $prefix = Get-NormalizedDirPrefix $ExpectedControllerDir
+  $remaining = New-Object System.Collections.ArrayList
+  $stopped = New-Object System.Collections.ArrayList
+  foreach ($ctrl in @($Controllers | Where-Object { $null -ne $_ })) {
+    $procId = [int]$ctrl.ProcessId
+    $proc = if ($GetProcessById) { & $GetProcessById $procId } else { Get-Process -Id $procId -ErrorAction SilentlyContinue }
+    if (-not $proc) { [void]$stopped.Add($procId); continue }
+    if ($ctrl.CreationDate -and $proc.StartTime -and
+        -not (Test-StartTimeMatches -ProcessStartTime $proc.StartTime -RecordedStartTime $ctrl.CreationDate)) {
+      # PID reused by an unrelated process; the controller is gone.
+      [void]$stopped.Add($procId); continue
+    }
+    $livePath = ''
+    try { $livePath = [string]$proc.Path } catch { $livePath = '' }
+    if ($livePath) {
+      $normLive = Get-PathNormalized $livePath
+      if (-not $prefix -or -not $normLive -or -not $normLive.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        [void]$remaining.Add([pscustomobject]@{ ProcessId = $procId; Reason = "live path '$livePath' is outside computer-use; refusing to stop" })
+        continue
+      }
+    }
+    try {
+      if ($StopProcessById) { & $StopProcessById $procId } else { Stop-Process -Id $procId -Force -ErrorAction Stop }
+    } catch {
+      [void]$remaining.Add([pscustomobject]@{ ProcessId = $procId; Reason = "stop failed: $($_.Exception.Message)" })
+      continue
+    }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $gone = $false
+    while ($true) {
+      $after = if ($GetProcessById) { & $GetProcessById $procId } else { Get-Process -Id $procId -ErrorAction SilentlyContinue }
+      if (-not $after) { $gone = $true; break }
+      if ($ctrl.CreationDate -and $after.StartTime -and
+          -not (Test-StartTimeMatches -ProcessStartTime $after.StartTime -RecordedStartTime $ctrl.CreationDate)) {
+        $gone = $true; break
+      }
+      if ((Get-Date) -ge $deadline) { break }
+      Start-Sleep -Milliseconds 250
+    }
+    if ($gone) { [void]$stopped.Add($procId) }
+    else { [void]$remaining.Add([pscustomobject]@{ ProcessId = $procId; Reason = 'controller still running after stop request' }) }
+  }
+  return [pscustomobject]@{
+    Stopped = ($remaining.Count -eq 0)
+    StoppedPids = @($stopped)
+    Remaining = @($remaining)
+  }
+}
+
+# Start the service once (scheduled task, else direct launcher) without
+# ever launching a duplicate over an existing relevant listener.
+function Start-ServiceInstance {
+  param(
+    [scriptblock]$StartTaskAction = $null,
+    [scriptblock]$StartDirectAction = $null,
+    [scriptblock]$ListenersProvider = $null
+  )
+  if (-not $SkipScheduledTask) {
+    Write-Log "Starting scheduled task '$TaskName'..."
+    try {
+      if ($StartTaskAction) { & $StartTaskAction } else { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
+      return [pscustomobject]@{ Started = $true; Method = 'scheduled_task'; Reason = '' }
+    } catch {
+      Write-Log "WARNING: Start-ScheduledTask failed: $($_.Exception.Message)"
+    }
+  }
+  $listeners = if ($ListenersProvider) { & $ListenersProvider } else { Get-PortListeners }
+  if ($listeners.OwnerPids.Count -gt 0) {
+    return [pscustomobject]@{ Started = $false; Method = 'none'; Reason = "port $Port already listening on service address (PID(s) $($listeners.OwnerPids -join ', ')); not launching duplicate" }
+  }
+  Write-Log 'Scheduled task unavailable; falling back to direct Start-Muse-Desktop.bat launch.'
+  try {
+    if ($StartDirectAction) { & $StartDirectAction }
+    else {
+      Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', "`"$BatPath`"") `
+        -WorkingDirectory $RepoRoot -WindowStyle Minimized
+    }
+    Write-Log 'Direct launch issued.'
+    return [pscustomobject]@{ Started = $true; Method = 'direct'; Reason = '' }
+  } catch {
+    return [pscustomobject]@{ Started = $false; Method = 'none'; Reason = "direct launch failed: $($_.Exception.Message)" }
+  }
+}
+
+# Roll back a promoted controller build after the new instance failed
+# readiness: stop the failed verified instance, restore the previous
+# binary, start the service again, and verify readiness of the
+# recovered instance. Every step is injectable for fixture tests.
+function Invoke-ControllerRollbackRecovery {
+  param(
+    [string]$FailedInstanceId = '',
+    [string]$OldInstanceId = '',
+    [scriptblock]$StopFailedAction = $null,
+    [scriptblock]$RollbackAction = $null,
+    [scriptblock]$StartAction = $null,
+    [scriptblock]$WaitReadyAction = $null
+  )
+  $steps = New-Object System.Collections.ArrayList
+  if ($StopFailedAction) {
+    $stopRes = & $StopFailedAction
+    [void]$steps.Add("stop_failed:$($stopRes.State)")
+    if (-not $stopRes.Stopped -and $stopRes.State -notin @('already_gone', 'not_verified')) {
+      return [pscustomobject]@{ State = 'rollback_failed'; Recovered = $false; Reason = "could not stop failed instance: $($stopRes.Reason)"; Steps = @($steps) }
+    }
+  }
+  $rbCode = if ($RollbackAction) { [int](& $RollbackAction) } else {
+    $rbOut = & cmd.exe /c "`"$BuildBat`" --rollback" 2>&1
+    foreach ($line in $rbOut) { Write-Log "  rollback: $line" }
+    [int]$LASTEXITCODE
+  }
+  [void]$steps.Add("rollback_exit:$rbCode")
+  if ($rbCode -ne 0) {
+    return [pscustomobject]@{ State = 'rollback_failed'; Recovered = $false; Reason = "controller rollback failed (exit $rbCode)"; Steps = @($steps) }
+  }
+  $launchAt = Get-Date
+  $startRes = if ($StartAction) { & $StartAction } else { Start-ServiceInstance }
+  [void]$steps.Add("start:$($startRes.Method)")
+  if (-not $startRes.Started) {
+    return [pscustomobject]@{ State = 'rollback_failed'; Recovered = $false; Reason = "service did not restart after rollback: $($startRes.Reason)"; Steps = @($steps) }
+  }
+  $eval = if ($WaitReadyAction) { & $WaitReadyAction $launchAt } else {
+    Wait-Ready -TimeoutSeconds $ReadyTimeoutSeconds -OldInstanceId $FailedInstanceId -StartedAfter $launchAt
+  }
+  [void]$steps.Add("wait_ready:$($eval.State)")
+  if ($eval.State -eq 'ready') {
+    return [pscustomobject]@{ State = 'recovered'; Recovered = $true; Reason = "service recovered on instance $($eval.InstanceId) after controller rollback"; InstanceId = $eval.InstanceId; Steps = @($steps) }
+  }
+  return [pscustomobject]@{ State = 'rollback_failed'; Recovered = $false; Reason = "service not ready after rollback ($($eval.State): $($eval.Reason))"; Steps = @($steps) }
 }
 
 if ($LibraryOnly) {
   return
 }
 
+# --- Preconditions: elevation + resolvable health host. ---
+# Checked before detaching/locking/stopping so a misconfigured run
+# fails loudly and touches nothing.
+$elevated = Test-IsElevated
+if (-not $DryRun) {
+  if (-not $TrialHost) {
+    Write-Log "ABORT: could not resolve trial host from $BatPath and no -HealthHost given; refusing to guess an endpoint. Nothing was stopped."
+    exit 9
+  }
+  if (-not $elevated -and $SkipScheduledTask) {
+    # Direct launch cannot start the requireAdministrator controller
+    # without elevation; fail loudly before touching anything.
+    Write-Log 'ABORT: not elevated and -SkipScheduledTask set: direct launch cannot start the admin controller. Re-run elevated or allow the scheduled task. Nothing was stopped.'
+    exit 9
+  }
+  if (-not $elevated) {
+    # The normal AI trigger runs unelevated by design: the scheduled
+    # task starts the service at highest privilege without UAC. Say so
+    # explicitly; controller stop/promotion may fail and will then be
+    # reported as build_failed/controller_residual, never SUCCESS.
+    Write-Log 'WARNING: not elevated. Service start relies on the scheduled task (highest privilege); stopping the admin controller or promoting the build may fail and will be reported as a partial failure, not success.'
+  }
+}
+
 # --- Detach: re-launch hidden/independent, return immediately. ---
 if ($Detach) {
-  $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
-                 '-DelaySeconds', "$DelaySeconds", '-LogFile', "`"$LogFile`"")
-  if ($SkipBuild) { $childArgs += '-SkipBuild' }
-  if ($DryRun)    { $childArgs += '-DryRun' }
-  if ($RepoRootOverride) { $childArgs += @('-RepoRootOverride', "`"$RepoRootOverride`"") }
-  if ($HealthHost) { $childArgs += @('-HealthHost', "`"$HealthHost`"") }
-  if ($Port -ne 8765) { $childArgs += @('-Port', "$Port") }
-  if ($SkipScheduledTask) { $childArgs += '-SkipScheduledTask' }
+  $childArgs = Get-DetachChildArguments
   $child = Start-Process -FilePath 'powershell.exe' -ArgumentList $childArgs `
              -WindowStyle Hidden -WorkingDirectory $RepoRoot -PassThru
   Write-Host "Restart detached as PID $($child.Id). Log: $LogFile"
@@ -714,27 +1083,31 @@ if ($Detach) {
   exit 0
 }
 
-Write-Log "Restart-Mcp starting (PID $PID, repo $RepoRoot, ready $ReadyUrl, DryRun=$DryRun, SkipBuild=$SkipBuild)"
+Write-Log "Restart-Mcp starting (PID $PID, repo $RepoRoot, ready $ReadyUrl, DryRun=$DryRun, SkipBuild=$SkipBuild, elevated=$elevated)"
 
 if ($DryRun) {
   Write-Log 'DRY RUN: nothing will be locked, stopped, built, or started.'
+  if (-not $TrialHost) { Write-Log 'WARNING: trial host could not be resolved from launcher; a real run would abort (exit 9).' }
+  if (-not $elevated) { Write-Log 'WARNING: not elevated; a real run relies on the scheduled task for service start and reports controller/build failures as partial (direct-launch mode would abort, exit 9).' }
   Write-Log 'Identified processes:'
   $targets = Get-TargetProcesses
   Show-Targets $targets
   Write-Log "CanSafelyStop: $($targets.CanSafelyStop)"
   Write-Log 'Planned steps:'
-  Write-Log "  1. acquire atomic lock $LockPath (OS mutex + CreateNew)"
+  Write-Log "  1. acquire atomic lock $LockPath (Global OS mutex + CreateNew, abandoned-mutex safe)"
   Write-Log "  2. wait ${DelaySeconds}s"
-  Write-Log '  3. verify target identity strictly; abort on unverifiable/ambiguous targets'
-  Write-Log '  4. write local stop marker to drain active requests/jobs; abort if blocked or timed out'
-  Write-Log "  5. wait for port $Port to be released (max 30s)"
+  Write-Log '  3. verify target identity strictly (PID+StartTime+instanceId); abort on unverifiable/ambiguous targets or extra relevant port listeners'
+  Write-Log '  4. write local stop marker to drain active requests/jobs; abort if blocked or timed out (marker removed on blocked/timeout)'
+  Write-Log '  5. stop verified desktop controllers (PID+StartTime rechecked) so promotion cannot be blocked by a residual exe lock'
+  Write-Log "  6. wait for port $Port on the service address to be released (max 30s; unrelated-address listeners ignored)"
   if ($SkipBuild) {
-    Write-Log '  6. build skipped (-SkipBuild)'
+    Write-Log '  7. build skipped (-SkipBuild)'
   } else {
-    Write-Log '  6. run staged computer-use\build-private.bat with verification & backup'
+    Write-Log '  7. run staged computer-use\build-private.bat with verification & backup; build/promotion failure is reported as failure (exit 8), never SUCCESS'
   }
-  Write-Log "  7. Start-ScheduledTask '$TaskName' (no duplicate start if a listener/process exists)"
-  Write-Log "  8. poll $ReadyUrl up to ${ReadyTimeoutSeconds}s and verify new instanceId + all enabled components"
+  Write-Log "  8. Start-ScheduledTask '$TaskName' (no duplicate start if a relevant listener/process exists)"
+  Write-Log "  9. poll $ReadyUrl up to ${ReadyTimeoutSeconds}s; require a new instanceId or startedAt at/after launch plus all enabled components"
+  Write-Log ' 10. on readiness failure after promoting a new build: stop failed instance, roll back controller, restart service, re-verify readiness'
   $probe = Get-ProbeResult -Url $ReadyUrl -TimeoutSec 3
   $eval = Evaluate-Readiness -Probe $probe
   Write-Log "Current readiness check: $($eval.State) - $($eval.Reason)"
@@ -749,6 +1122,9 @@ if (-not $lock.Acquired) {
 }
 
 $promotedNewBuild = $false
+$buildFailed = $false
+$buildExitCode = 0
+$controllerResidual = @()
 try {
   if ($DelaySeconds -gt 0) {
     Write-Log "Waiting ${DelaySeconds}s before stopping the service..."
@@ -788,19 +1164,31 @@ try {
     Write-Log 'No verified node service currently running.'
   }
 
-  # Wait for port release before starting anything new.
-  $portDeadline = (Get-Date).AddSeconds(30)
-  while ((Get-Date) -lt $portDeadline) {
-    $still = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue
-    if (-not $still) { break }
-    Start-Sleep -Seconds 1
+  # Stop verified controllers now that the node (their parent/manager)
+  # is down; a residual controller would lock the exe and silently
+  # turn promotion into a no-op.
+  if ($targets.Controllers.Count -gt 0) {
+    Write-Log "Stopping verified desktop controller(s): $(@($targets.Controllers | ForEach-Object { $_.ProcessId }) -join ', ')..."
+    $ctrlResult = Stop-VerifiedControllers -Controllers $targets.Controllers
+    foreach ($pidStopped in $ctrlResult.StoppedPids) { Write-Log "  controller PID $pidStopped stopped/gone." }
+    $controllerResidual = @($ctrlResult.Remaining)
+    foreach ($rem in $controllerResidual) {
+      Write-Log "  WARNING: controller PID $($rem.ProcessId) residual: $($rem.Reason)"
+    }
   }
-  $still = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue
-  if ($still) {
-    Write-Log "ABORT: port $Port still held by PID $($still[0].OwningProcess) after 30s. Not starting a second instance."
+
+  # Wait for the service-address port release before starting anything.
+  $portDeadline = (Get-Date).AddSeconds(30)
+  $listeners = Get-PortListeners
+  while ($listeners.OwnerPids.Count -gt 0 -and (Get-Date) -lt $portDeadline) {
+    Start-Sleep -Seconds 1
+    $listeners = Get-PortListeners
+  }
+  if ($listeners.OwnerPids.Count -gt 0) {
+    Write-Log "ABORT: port $Port on $TrialHost still held by PID(s) $($listeners.OwnerPids -join ', ') after 30s. Not starting a second instance."
     exit 5
   }
-  Write-Log "Port $Port released."
+  Write-Log "Port $Port on $TrialHost released."
 
   # Build controller into staging, verify, backup, and promote (unless -SkipBuild).
   if ($SkipBuild) {
@@ -808,49 +1196,73 @@ try {
   } else {
     Write-Log 'Rebuilding desktop controller via staged computer-use\build-private.bat...'
     $buildOut = & cmd.exe /c "`"$BuildBat`"" 2>&1
-    $buildCode = $LASTEXITCODE
+    $buildExitCode = $LASTEXITCODE
     foreach ($line in $buildOut) { Write-Log "  build: $line" }
-    if ($buildCode -ne 0) {
-      Write-Log "WARNING: controller build failed (exit $buildCode). Previous controller binary remains intact."
+    if ($buildExitCode -ne 0) {
+      # Never mask this as success: the service is still restarted on
+      # the previous binary for availability, but the run reports
+      # build_failed with a nonzero exit even if readiness passes.
+      $buildFailed = $true
+      Write-Log "ERROR: controller build/promotion failed (exit $buildExitCode). Previous controller binary remains in place; service will restart on it and this run will report build_failed."
     } else {
       $promotedNewBuild = $true
       Write-Log 'Controller staged build, verification, and promotion OK.'
     }
   }
 
-  # Start service via scheduled task (no duplicate fallback if listener/process exists).
-  $started = $false
-  if (-not $SkipScheduledTask) {
-    Write-Log "Starting scheduled task '$TaskName'..."
-    try {
-      Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-      $started = $true
-    } catch {
-      Write-Log "WARNING: Start-ScheduledTask failed: $($_.Exception.Message)"
-    }
+  $launchAt = Get-Date
+  $startRes = Start-ServiceInstance
+  if (-not $startRes.Started) {
+    Write-Log "ABORT: $($startRes.Reason)"
+    exit 5
   }
 
-  if (-not $started) {
-    $existingListener = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue
-    if ($existingListener) {
-      Write-Log "ABORT: scheduled task did not start, but port $Port is already listening (PID $($existingListener[0].OwningProcess)). Not launching duplicate."
-      exit 5
-    }
-    Write-Log 'Scheduled task unavailable; falling back to direct Start-Muse-Desktop.bat launch.'
-    try {
-      Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', "`"$BatPath`"") `
-        -WorkingDirectory $RepoRoot -WindowStyle Minimized
-      $started = $true
-      Write-Log 'Direct launch issued.'
-    } catch {
-      Write-Log "ERROR: direct launch failed: $($_.Exception.Message)"
-    }
-  }
-
-  $eval = Wait-Ready -TimeoutSeconds $ReadyTimeoutSeconds -OldInstanceId $oldInstanceId
+  $eval = Wait-Ready -TimeoutSeconds $ReadyTimeoutSeconds -OldInstanceId $oldInstanceId -StartedAfter $launchAt
   if ($eval.State -eq 'ready') {
+    if ($buildFailed) {
+      Write-Log "PARTIAL/build_failed: new instance $($eval.InstanceId) is ready on the PREVIOUS controller binary, but build/promotion failed (exit $buildExitCode). Not a successful restart."
+      exit 8
+    }
+    if ($controllerResidual.Count -gt 0) {
+      Write-Log "PARTIAL/controller_residual: new instance $($eval.InstanceId) is ready, but old controller(s) remained: $(@($controllerResidual | ForEach-Object { $_.ProcessId }) -join ', ')."
+      exit 10
+    }
     Write-Log "SUCCESS: new instance $($eval.InstanceId) is fully ready ($($eval.Reason))."
     exit 0
+  }
+
+  # Readiness failed. If we promoted a new controller build, roll it
+  # back and recover the service instead of just swapping the exe
+  # under a failed/degraded/wrong instance.
+  if ($promotedNewBuild) {
+    Write-Log "New instance failed readiness ($($eval.State): $($eval.Reason)); rolling back controller and recovering service..."
+    $failedId = [string]$eval.InstanceId
+    $recovery = Invoke-ControllerRollbackRecovery -FailedInstanceId $failedId -OldInstanceId $oldInstanceId -StopFailedAction {
+      $nowTargets = Get-TargetProcesses
+      if ($nowTargets.Nodes.Count -eq 0) {
+        return [pscustomobject]@{ Stopped = $true; State = 'already_gone'; Reason = 'no verified node running' }
+      }
+      if (-not $nowTargets.CanSafelyStop -or $nowTargets.Nodes.Count -ne 1) {
+        return [pscustomobject]@{ Stopped = $false; State = 'not_verified'; Reason = 'failed instance identity not verifiable; refusing to stop anything' }
+      }
+      $failedNode = $nowTargets.Nodes[0]
+      if ($failedId -and $failedNode.InstanceId -ne $failedId) {
+        return [pscustomobject]@{ Stopped = $false; State = 'not_verified'; Reason = "running node instance $($failedNode.InstanceId) is not the failed instance $failedId; refusing to stop it" }
+      }
+      $res = Stop-NodeGracefully -TargetNode $failedNode -MarkerDir $DataDir -TimeoutSeconds $StopTimeoutSeconds
+      if ($res.Stopped) {
+        $ctrl = Stop-VerifiedControllers -Controllers $nowTargets.Controllers
+        foreach ($rem in $ctrl.Remaining) { Write-Log "  WARNING: controller PID $($rem.ProcessId) residual during rollback: $($rem.Reason)" }
+      }
+      return $res
+    }
+    Write-Log "Rollback recovery: $($recovery.State) - $($recovery.Reason) [steps: $($recovery.Steps -join ' -> ')]"
+    if ($recovery.Recovered) {
+      Write-Log "RECOVERED: service is ready again on the previous controller build; the new build was rolled back. Original failure: $($eval.State)."
+      exit 12
+    }
+    Write-Log "FAILURE/rollback_failed: $($recovery.Reason)"
+    exit 13
   }
 
   if ($eval.State -eq 'degraded') {
@@ -859,17 +1271,8 @@ try {
   }
 
   if ($eval.State -in @('old_instance','wrong_instance')) {
-    Write-Log "FAILURE: $($eval.Reason). Refusing to report success, alter controller files, or launch a duplicate."
+    Write-Log "FAILURE: $($eval.Reason). Refusing to report success or launch a duplicate."
     exit 7
-  }
-
-  # New version failed to become healthy: rollback controller if we promoted a new build.
-  if ($promotedNewBuild) {
-    Write-Log 'New service failed readiness; attempting controller rollback via build-private.bat --rollback...'
-    $rbOut = & cmd.exe /c "`"$BuildBat`" --rollback" 2>&1
-    $rbCode = $LASTEXITCODE
-    foreach ($line in $rbOut) { Write-Log "  rollback: $line" }
-    Write-Log "Controller rollback exit code: $rbCode"
   }
 
   Write-Log "FAILURE: $ReadyUrl did not reach ready state ($($eval.State): $($eval.Reason))."
