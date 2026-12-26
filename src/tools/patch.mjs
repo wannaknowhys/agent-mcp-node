@@ -246,12 +246,21 @@ export function applyPatch(workspace, config, patchText, options = {}) {
   const staged = [];
   const diffs = [];
   const touchedPaths = [];
+  const seenTargets = new Set();
+  const trackTarget = (resolvedPath, displayPath) => {
+    const key = process.platform === "win32" ? resolvedPath.toLowerCase() : resolvedPath;
+    if (seenTargets.has(key)) {
+      throw new ToolError(`Duplicate patch target in the same patch: ${displayPath}`);
+    }
+    seenTargets.add(key);
+  };
 
   for (const op of ops) {
     if (op.type === "add") {
       const resolved = workspace.resolve(op.path, { mustExist: false, allowRoot: false });
       workspace.assertWriteAllowed(resolved, { tool: "patch", op: "add", auth });
       const disp = workspace.display(resolved);
+      trackTarget(resolved, disp);
       if (fs.existsSync(resolved)) {
         throw new ToolError(`Cannot add existing file: ${disp}`);
       }
@@ -271,6 +280,7 @@ export function applyPatch(workspace, config, patchText, options = {}) {
       const resolved = workspace.resolve(op.path, { mustExist: true, allowRoot: false });
       workspace.assertWriteAllowed(resolved, { tool: "patch", op: "delete", auth });
       const disp = workspace.display(resolved);
+      trackTarget(resolved, disp);
       const stat = fs.statSync(resolved);
       if (!stat.isFile()) {
         throw new ToolError(`Cannot delete non-file: ${disp}`);
@@ -291,11 +301,15 @@ export function applyPatch(workspace, config, patchText, options = {}) {
       const resolved = workspace.resolve(op.path, { mustExist: true, allowRoot: false });
       workspace.assertWriteAllowed(resolved, { tool: "patch", op: "update", auth });
       const disp = workspace.display(resolved);
+      trackTarget(resolved, disp);
       const raw = readBytes(resolved, maxBytes);
       if (looksBinary(raw)) {
         throw new ToolError(`Refusing to patch binary file: ${disp}`);
       }
       const decoded = decodeText(raw);
+      if (decoded.encoding === "latin1") {
+        throw new ToolError(`Refusing to patch non-UTF-8 file (could corrupt encoding): ${disp}`);
+      }
       const oldNorm = normalizeNewlines(decoded.text);
       const origLines = oldNorm === "" ? [] : oldNorm.split("\n");
       if (origLines.length > 0 && origLines[origLines.length - 1] === "") {
@@ -315,8 +329,11 @@ export function applyPatch(workspace, config, patchText, options = {}) {
         destResolved = workspace.resolve(op.moveTo, { mustExist: false, allowRoot: false });
         workspace.assertWriteAllowed(destResolved, { tool: "patch", op: "move", auth });
         destDisp = workspace.display(destResolved);
-        if (destResolved !== resolved && fs.existsSync(destResolved)) {
-          throw new ToolError(`Cannot move '${disp}' onto existing path '${destDisp}'.`);
+        if (destResolved !== resolved) {
+          trackTarget(destResolved, destDisp);
+          if (fs.existsSync(destResolved)) {
+            throw new ToolError(`Cannot move '${disp}' onto existing path '${destDisp}'.`);
+          }
         }
       }
 

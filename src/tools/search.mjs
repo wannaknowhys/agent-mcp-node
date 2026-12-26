@@ -176,6 +176,8 @@ function isHiddenName(name) {
   return name.startsWith(".") && name !== "." && name !== "..";
 }
 
+const MAX_GLOB_ENTRIES = 100_000;
+
 // Bound directory buffers by depth and close handles on early return.
 function* walkFiles(dir, state, hidden, rel = "") {
   let handle;
@@ -185,7 +187,7 @@ function* walkFiles(dir, state, hidden, rel = "") {
     return;
   }
   try {
-    while (!state.timedOut) {
+    while (!state.timedOut && !state.capped) {
       if (Date.now() >= state.deadline) {
         state.timedOut = true;
         return;
@@ -197,6 +199,10 @@ function* walkFiles(dir, state, hidden, rel = "") {
         return;
       }
       if (!entry) return;
+      if (state.maxEntries > 0 && ++state.scanned > state.maxEntries) {
+        state.capped = true;
+        return;
+      }
       if (entry.isSymbolicLink() || (!hidden && isHiddenName(entry.name))) continue;
       const fullPath = path.join(dir, entry.name);
       const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
@@ -218,7 +224,7 @@ function newestFirst(a, b) {
 /**
  * Find files matching a glob pattern, sorted newest-first by mtime.
  */
-export function globTool(workspace, { pattern, path: rawPath, hidden = false, limit }) {
+export function globTool(workspace, { pattern, path: rawPath, hidden = false, limit, maxEntries = MAX_GLOB_ENTRIES }) {
   if (typeof pattern !== "string" || pattern.trim() === "") {
     throw new ToolError("pattern must be a non-empty string.");
   }
@@ -243,7 +249,16 @@ export function globTool(workspace, { pattern, path: rawPath, hidden = false, li
 
   const matchers = compileGlobMatchers(relPattern);
   const cap = clampLimit(limit);
-  const state = { deadline: Date.now() + TIMEOUT_MS, timedOut: false };
+  const entryCap = Number.isFinite(Number(maxEntries)) && Number(maxEntries) > 0
+    ? Math.trunc(Number(maxEntries))
+    : MAX_GLOB_ENTRIES;
+  const state = {
+    deadline: Date.now() + TIMEOUT_MS,
+    timedOut: false,
+    maxEntries: entryCap,
+    scanned: 0,
+    capped: false,
+  };
   const matches = [];
   let total = 0;
   for (const { fullPath, entryRel } of walkFiles(searchRoot, state, hidden)) {
@@ -262,10 +277,14 @@ export function globTool(workspace, { pattern, path: rawPath, hidden = false, li
       matches.length = cap;
     }
   }
-  const { timedOut } = state;
+  const { timedOut, capped } = state;
 
   if (matches.length === 0) {
-    const suffix = timedOut ? " (search timed out)" : "";
+    const suffix = timedOut
+      ? " (search timed out)"
+      : capped
+        ? ` (scan capped at ${entryCap} entries)`
+        : "";
     return {
       content: [
         {
@@ -283,9 +302,11 @@ export function globTool(workspace, { pattern, path: rawPath, hidden = false, li
     ...shown.map((m) => m.display),
   ];
   if (total > cap) {
-    lines.push(`... [limited to ${cap}; ${total}${timedOut ? "+" : ""} matches]`);
+    lines.push(`... [limited to ${cap}; ${total}${timedOut || capped ? "+" : ""} matches]`);
   } else if (timedOut) {
     lines.push("... [search timed out before completing]");
+  } else if (capped) {
+    lines.push(`... [scan capped at ${entryCap} entries before completing]`);
   }
 
   return { content: [{ type: "text", text: lines.join("\n") }] };

@@ -29,6 +29,10 @@ export function verifyPkceS256(codeVerifier, codeChallenge) {
   if (codeVerifier.length < 43 || codeVerifier.length > 128) {
     return false;
   }
+  // RFC 7636 §4.1 unreserved character set: ALPHA / DIGIT / "-" / "." / "_" / "~"
+  if (!/^[A-Za-z0-9._~-]+$/.test(codeVerifier)) {
+    return false;
+  }
   const computed = crypto
     .createHash("sha256")
     .update(codeVerifier, "ascii")

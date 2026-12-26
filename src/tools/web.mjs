@@ -1,5 +1,6 @@
 // Web tools: webfetch (SSRF + DNS-pinned fetch + Defuddle Markdown extraction) and websearch (DuckDuckGo).
 
+import { Worker } from "node:worker_threads";
 import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import dns from "node:dns";
@@ -8,13 +9,31 @@ import https from "node:https";
 import net from "node:net";
 import zlib from "node:zlib";
 import { parseHTML } from "linkedom";
-import { Defuddle } from "defuddle/node";
 import { ToolError } from "./workspace.mjs";
 
 const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_HTML_PARSE_BYTES = 2 * 1024 * 1024; // 2 MiB parser guardrail (mitigates nested-HTML DoS)
+const HTML_WORKER_TIMEOUT_MS = 10_000;
+const HTML_WORKER_URL = new URL("./html-worker.mjs", import.meta.url);
 const MAX_REDIRECTS = 10;
 const MARKDOWN_PAGE_CHARS = 30_000;
 const MAX_RAW_OUTPUT_CHARS = 200_000;
+
+// Standard non-HTTP sensitive ports blocked by browsers/Fetch spec (plus common DB/admin ports).
+const BLOCKED_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 445, 465, 512, 513, 514, 515, 526, 530, 531,
+  532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720,
+  1723, 2049, 3306, 3389, 3659, 4045, 5060, 5061, 5432, 6000, 6379, 6566, 6665,
+  6666, 6667, 6668, 6669, 6697, 10080, 11211, 27017,
+]);
+
+export function isBlockedPort(port) {
+  const num = Number(port);
+  if (!Number.isInteger(num) || num < 1 || num > 65535) return true;
+  return BLOCKED_PORTS.has(num);
+}
 
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -352,6 +371,10 @@ async function followRedirects(rawUrl, { method, headers, body, allowPrivate, si
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new ToolError(`Unsupported URL scheme '${parsed.protocol}'; only http and https are allowed.`);
     }
+    const effectivePort = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+    if (!allowPrivate && isBlockedPort(effectivePort)) {
+      throw new ToolError(`Blocked request to restricted port ${effectivePort}.`);
+    }
 
     parsed.username = parsed.password = "";
     const pinned = await resolveAndVerifyHost(parsed.hostname, allowPrivate);
@@ -385,17 +408,61 @@ async function followRedirects(rawUrl, { method, headers, body, allowPrivate, si
 // HTML extraction & webfetch
 // ---------------------------------------------------------------------------
 
-function extractPlainText(html) {
-  const { document } = parseHTML(html || "<html><body></body></html>");
-  for (const el of document.querySelectorAll("script, style, noscript, template, svg, title")) {
-    el.remove();
+export function assertHtmlParseSize(rawText, maxBytes = MAX_HTML_PARSE_BYTES) {
+  const bytes = Buffer.byteLength(rawText || "", "utf8");
+  if (bytes > maxBytes) {
+    throw new ToolError(
+      `HTML response (${bytes} bytes) exceeds parser safety limit (${maxBytes} bytes); use format='html' to inspect raw source.`,
+    );
   }
-  const text = (document.body?.textContent ?? document.documentElement?.textContent ?? "")
-    .replace(/[ \t\f\v]+/g, " ")
-    .replace(/ *\n */g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  return text;
+}
+
+export function runHtmlWorker(workerData, timeoutMs = HTML_WORKER_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(HTML_WORKER_URL, {
+      workerData,
+      resourceLimits: { maxOldGenerationSizeMb: 128 },
+    });
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      worker.terminate().catch(() => {});
+      reject(new ToolError(`HTML parsing timed out after ${Math.round(timeoutMs / 1000)}s.`));
+    }, timeoutMs);
+    timer.unref();
+
+    worker.once("message", (msg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (msg?.ok) {
+        resolve(msg);
+      } else {
+        reject(new ToolError(msg?.error || "HTML worker failed."));
+      }
+    });
+
+    worker.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new ToolError(`HTML worker error: ${err?.message ?? String(err)}`));
+    });
+
+    worker.once("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new ToolError(`HTML worker exited unexpectedly with code ${code}.`));
+    });
+  });
+}
+
+async function extractPlainText(html, timeoutMs = HTML_WORKER_TIMEOUT_MS) {
+  assertHtmlParseSize(html);
+  const res = await runHtmlWorker({ mode: "text", html }, timeoutMs);
+  return res.text || "";
 }
 
 function paginateText(text, offset, pageSize = MARKDOWN_PAGE_CHARS) {
@@ -476,23 +543,14 @@ export async function webfetchTool(
       ct === "application/xhtml+xml" ||
       ((ct === "" || ct === "text/plain") && rawText.trimStart().startsWith("<"))
     ) {
-      const { document } = parseHTML(rawText);
-      const parsed = await Defuddle(document, response.finalUrl, {
-        markdown: true,
-        useAsync: false,
-      });
-
-      const headerLines = [];
-      if (parsed?.title) headerLines.push(`# ${parsed.title.trim()}`);
-      const meta = [];
-      if (parsed?.author) meta.push(`Author: ${parsed.author.trim()}`);
-      if (parsed?.site) meta.push(`Site: ${parsed.site.trim()}`);
-      if (parsed?.published) meta.push(`Published: ${parsed.published.trim()}`);
-      meta.push(`URL: ${response.finalUrl}`);
-      headerLines.push(meta.join(" | "));
-
-      const bodyMd = (parsed?.content || "").trim() || extractPlainText(rawText);
-      markdown = `${headerLines.join("\n")}\n\n${bodyMd}`.trim();
+      assertHtmlParseSize(rawText);
+      const parseTimeout = Math.min(timeoutMs, HTML_WORKER_TIMEOUT_MS);
+      const parsed = await runHtmlWorker(
+        { mode: "markdown", html: rawText, url: response.finalUrl },
+        parseTimeout,
+      );
+      const bodyMd = parsed.bodyMd || (await extractPlainText(rawText, parseTimeout));
+      markdown = `${parsed.header}\n\n${bodyMd}`.trim();
     } else {
       markdown = rawText.trim();
     }
@@ -523,7 +581,13 @@ export async function webfetchTool(
     ct === "application/xhtml+xml" ||
     ((ct === "" || ct === "text/plain") && rawText.trimStart().startsWith("<"));
 
-  let output = format === "html" ? rawText : isHtml ? extractPlainText(rawText) : rawText;
+  const parseTimeout = Math.min(timeoutMs, HTML_WORKER_TIMEOUT_MS);
+  let output =
+    format === "html"
+      ? rawText
+      : isHtml
+        ? await extractPlainText(rawText, parseTimeout)
+        : rawText;
   if (output.length > MAX_RAW_OUTPUT_CHARS) {
     output = `${output.slice(0, MAX_RAW_OUTPUT_CHARS)}\n... [output truncated at ${MAX_RAW_OUTPUT_CHARS} chars]`;
   }

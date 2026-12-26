@@ -76,7 +76,8 @@ export class Workspace {
   }
 
   isWithin(targetPath) {
-    const cmp = normalizeForCompare(targetPath);
+    const resolved = resolveRealPathWithMissingTail(targetPath);
+    const cmp = normalizeForCompare(resolved);
     if (cmp === this._rootCmp) return true;
     const rel = path.relative(this._rootCmp, cmp);
     return rel !== "" && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
