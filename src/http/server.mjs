@@ -11,6 +11,8 @@ import { SERVER_NAME, SERVER_VERSION } from "../version.mjs";
 import { Workspace } from "../tools/workspace.mjs";
 import { TransferStore } from "../tools/transfer.mjs";
 import { ControllerManager } from "../tools/computer.mjs";
+import { createReadinessReporter } from "../readiness.mjs";
+import { createShutdownCoordinator } from "../shutdown.mjs";
 
 function buildAllowedHosts(config) {
   const hosts = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -95,7 +97,16 @@ function sendJson(res, statusCode, body, extraHeaders = {}) {
 /**
  * Create the native HTTP server (not yet listening).
  */
-export function createHttpServer({ config, authStore, audit, controllerManager = undefined }) {
+export function createHttpServer({
+  config,
+  authStore,
+  audit,
+  controllerManager = undefined,
+  readiness = undefined,
+  shutdown = undefined,
+  instanceId = undefined,
+  adminDesktopExpected = false,
+}) {
   const allowedHosts = buildAllowedHosts(config);
   // Shared across stateless transports, scoped to this HTTP server.
   if (!config.public_url || config.public_url !== authStore.issuer) throw new Error("Invalid OAuth issuer");
@@ -131,6 +142,25 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
     try { transferStore?.close(); } finally { board?.close(); }
     throw error;
   }
+
+  const activeShutdown =
+    shutdown ??
+    createShutdownCoordinator({
+      getActiveJobs: () => (board?.jobs instanceof Map ? board.jobs.size : 0),
+    });
+
+  const activeReadiness =
+    readiness ??
+    createReadinessReporter({
+      ...(instanceId ? { instanceId } : {}),
+      config,
+      authStore,
+      board,
+      controllerManager: activeController,
+      adminDesktopExpected,
+      isDraining: () => activeShutdown.isDraining(),
+      inFlightCount: () => activeShutdown.inFlightCount(),
+    });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -174,13 +204,15 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
 
       const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
 
-      // 3. Unauthenticated liveness probe (never exposes secrets).
+      // 3. Unauthenticated liveness & readiness probes (never expose secrets).
       if (req.method === "GET" && url.pathname === "/healthz") {
-        sendJson(res, 200, {
-          status: "ok",
-          server: SERVER_NAME,
-          version: SERVER_VERSION,
-        });
+        const { statusCode, body } = activeReadiness.healthResponse();
+        sendJson(res, statusCode, body);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/readyz") {
+        const { statusCode, body } = activeReadiness.readyResponse();
+        sendJson(res, statusCode, body);
         return;
       }
 
@@ -190,14 +222,30 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
 
       // 5. Streamed binary transfer routes (/transfer/:tid/:fid).
       if (url.pathname.startsWith("/transfer/")) {
-        const handledTransfer = await transferStore.handleHttpRequest(req, res, url.pathname, {
-          authStore,
-        });
-        if (handledTransfer) return;
+        const releaseTransfer = activeShutdown.beginRequest();
+        if (!releaseTransfer) {
+          sendJson(res, 503, { error: "server_draining", message: "Server is draining for restart." });
+          return;
+        }
+        try {
+          const handledTransfer = await transferStore.handleHttpRequest(req, res, url.pathname, {
+            authStore,
+          });
+          if (handledTransfer) return;
+        } finally {
+          releaseTransfer();
+        }
       }
 
       // 6. Protected MCP Streamable HTTP endpoint (/mcp).
       if (url.pathname === "/mcp") {
+        const releaseMcp = activeShutdown.beginRequest();
+        if (!releaseMcp) {
+          sendJson(res, 503, { error: "server_draining", message: "Server is draining for restart." });
+          return;
+        }
+        res.once("close", releaseMcp);
+        res.once("finish", releaseMcp);
         const rawToken = extractBearerToken(req);
         const verified = rawToken ? authStore.verifyBearer(rawToken) : null;
 
@@ -277,6 +325,10 @@ export function createHttpServer({ config, authStore, audit, controllerManager =
       }
     }
   });
+
+  server.readiness = activeReadiness;
+  server.shutdown = activeShutdown;
+  server.board = board;
 
   // The listening event is synchronous before any request can be processed.
   // Keep this hook ahead of callers' listen callbacks.

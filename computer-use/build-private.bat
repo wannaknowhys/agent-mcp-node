@@ -1,17 +1,147 @@
 @echo off
-setlocal
-cd /d "%~dp0" || exit /b 1
-node -e "const fs=require('fs');for (const [file,h] of Object.entries(require('./sources.json').sha256)) if(require('crypto').hash('sha256',fs.readFileSync('upstream-v0.1.0/'+file))!==h.toLowerCase())throw Error(file)" || exit /b 1
-if not exist "..\temp\desktop-build" mkdir "..\temp\desktop-build"
-cd /d "..\temp\desktop-build" || exit /b 1
-if not defined VSCMD_VER call "C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul
-if errorlevel 1 exit /b 1
-set "src=%~dp0upstream-v0.1.0"
+setlocal EnableExtensions
+
+set "SCRIPT_DIR=%~dp0"
+if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
+
+if not defined BUILD_PRIVATE_OUT_DIR (
+  set "OUT_DIR=%SCRIPT_DIR%"
+) else (
+  set "OUT_DIR=%BUILD_PRIVATE_OUT_DIR%"
+)
+
+set "EXE_PATH=%OUT_DIR%\controller-admin.exe"
+set "HASH_PATH=%OUT_DIR%\controller-admin.exe.sha256"
+set "BAK_EXE=%OUT_DIR%\controller-admin.exe.bak"
+set "BAK_HASH=%OUT_DIR%\controller-admin.exe.sha256.bak"
+
+if /I "%~1"=="--rollback" goto :rollback
+
+if not defined BUILD_PRIVATE_STAGE_DIR (
+  set "STAGE_DIR=%SCRIPT_DIR%\..\temp\desktop-build\staging"
+) else (
+  set "STAGE_DIR=%BUILD_PRIVATE_STAGE_DIR%"
+)
+
+set "STAGE_PING=%STAGE_DIR%\ping-test.exe"
+set "STAGE_EXE=%STAGE_DIR%\controller-admin.exe"
+set "STAGE_HASH=%STAGE_DIR%\controller-admin.exe.sha256"
+
+cd /d "%SCRIPT_DIR%" || exit /b 1
+
+if not defined BUILD_PRIVATE_SKIP_SOURCE_CHECK (
+  node -e "const fs=require('fs'),c=require('crypto'),s=require('./sources.json').sha256;for(const [f,h] of Object.entries(s)){if(c.hash('sha256',fs.readFileSync('upstream-v0.1.0/'+f))!==h.toLowerCase())throw Error('source hash mismatch: '+f)}" || (
+    echo [build-private] ERROR: upstream source verification failed.
+    exit /b 10
+  )
+)
+
+if not exist "%STAGE_DIR%" mkdir "%STAGE_DIR%" || exit /b 1
+if not exist "%OUT_DIR%" mkdir "%OUT_DIR%" || exit /b 1
+
+rem Clean previous staged outputs so stale artifacts can never pass validation.
+if exist "%STAGE_PING%" del /f /q "%STAGE_PING%" >nul 2>&1
+if exist "%STAGE_EXE%" del /f /q "%STAGE_EXE%" >nul 2>&1
+if exist "%STAGE_HASH%" del /f /q "%STAGE_HASH%" >nul 2>&1
+
+cd /d "%STAGE_DIR%" || exit /b 1
+
+if not defined BUILD_PRIVATE_SKIP_VCVARS (
+  if not defined VSCMD_VER call "C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul
+  if errorlevel 1 (
+    echo [build-private] ERROR: failed to initialize MSVC environment.
+    exit /b 11
+  )
+)
+
+if not defined BUILD_PRIVATE_CL (
+  set "CL_CMD=cl.exe"
+) else (
+  set "CL_CMD=%BUILD_PRIVATE_CL%"
+)
+
+set "src=%SCRIPT_DIR%\upstream-v0.1.0"
 set "flags=/nologo /O2 /W3 /MT /utf-8 /EHsc /D_CRT_SECURE_NO_WARNINGS /guard:cf"
 set "linkopts=/link /guard:cf /manifest:embed /DYNAMICBASE /NXCOMPAT user32.lib gdi32.lib ole32.lib oleaut32.lib UIAutomationCore.lib windowscodecs.lib advapi32.lib"
-set "sources="%~dp0private-main.c" "%~dp0uia.cpp" "%src%\json.c" "%src%\ops.c" "%src%\rpc.c" "%src%\input.c" "%src%\win.c" "%src%\capture.c""
-cl.exe %flags% /DMCP_PING_TEST /Fe:ping-test.exe %sources% %linkopts% /manifestuac:"level='asInvoker' uiAccess='false'" || exit /b 1
-cl.exe %flags% /Fe:"%~dp0controller-admin.exe" %sources% %linkopts% /manifestuac:"level='requireAdministrator' uiAccess='false'" || exit /b 1
-cd /d "%~dp0"
-node -e "const fs=require('fs');fs.writeFileSync('controller-admin.exe.sha256',require('crypto').hash('sha256',fs.readFileSync('controller-admin.exe'))+'\n')"
-exit /b %errorlevel%
+set "sources="%SCRIPT_DIR%\private-main.c" "%SCRIPT_DIR%\uia.cpp" "%src%\json.c" "%src%\ops.c" "%src%\rpc.c" "%src%\input.c" "%src%\win.c" "%src%\capture.c""
+
+call %CL_CMD% %flags% /DMCP_PING_TEST /Fe:"%STAGE_PING%" %sources% %linkopts% /manifestuac:"level='asInvoker' uiAccess='false'"
+if errorlevel 1 (
+  echo [build-private] ERROR: ping-test.exe compilation failed. Existing binary untouched.
+  exit /b 20
+)
+
+call %CL_CMD% %flags% /Fe:"%STAGE_EXE%" %sources% %linkopts% /manifestuac:"level='requireAdministrator' uiAccess='false'"
+if errorlevel 1 (
+  echo [build-private] ERROR: controller-admin.exe compilation failed. Existing binary untouched.
+  exit /b 21
+)
+
+rem Verify staged artifacts (existence, non-empty size, MZ header) and write uppercase SHA-256.
+node -e "const fs=require('fs'),c=require('crypto');const [ping,exe,hashFile]=process.argv.slice(1);for(const p of [ping,exe]){const b=fs.readFileSync(p);if(b.length<2||b[0]!==0x4d||b[1]!==0x5a)throw Error('invalid PE artifact: '+p);}const h=c.hash('sha256',fs.readFileSync(exe)).toUpperCase();fs.writeFileSync(hashFile,h+'\n','ascii');" "%STAGE_PING%" "%STAGE_EXE%" "%STAGE_HASH%"
+if errorlevel 1 (
+  echo [build-private] ERROR: staged artifact verification failed. Existing binary untouched.
+  exit /b 30
+)
+
+if /I "%~1"=="--stage-only" (
+  echo [build-private] STAGE OK: %STAGE_EXE%
+  exit /b 0
+)
+
+rem Backup existing binary and hash so we can rollback on promotion failure or startup failure.
+if exist "%EXE_PATH%" (
+  copy /y "%EXE_PATH%" "%BAK_EXE%" >nul || (
+    echo [build-private] ERROR: failed to back up existing controller-admin.exe.
+    exit /b 40
+  )
+)
+if exist "%HASH_PATH%" (
+  copy /y "%HASH_PATH%" "%BAK_HASH%" >nul || (
+    echo [build-private] ERROR: failed to back up existing controller-admin.exe.sha256.
+    exit /b 41
+  )
+)
+
+rem Promote staged binary and hash into target directory.
+copy /y "%STAGE_EXE%" "%EXE_PATH%" >nul
+if errorlevel 1 goto :promote_fail
+copy /y "%STAGE_HASH%" "%HASH_PATH%" >nul
+if errorlevel 1 goto :promote_fail
+
+rem Post-promotion hash check.
+node -e "const fs=require('fs'),c=require('crypto');const [exe,hashFile]=process.argv.slice(1);const actual=c.hash('sha256',fs.readFileSync(exe)).toUpperCase();const expected=fs.readFileSync(hashFile,'utf8').trim().toUpperCase();if(actual!==expected)throw Error('post-promotion hash mismatch');" "%EXE_PATH%" "%HASH_PATH%"
+if errorlevel 1 goto :promote_fail
+
+echo [build-private] BUILD AND PROMOTE OK: %EXE_PATH%
+exit /b 0
+
+:promote_fail
+echo [build-private] ERROR: promotion or post-check failed; attempting rollback...
+if exist "%BAK_EXE%" copy /y "%BAK_EXE%" "%EXE_PATH%" >nul
+if exist "%BAK_HASH%" copy /y "%BAK_HASH%" "%HASH_PATH%" >nul
+echo [build-private] Rollback attempted. Verify previous binary before restart.
+exit /b 42
+
+:rollback
+if not exist "%BAK_EXE%" (
+  echo [build-private] ERROR: no backup found at %BAK_EXE%.
+  exit /b 50
+)
+copy /y "%BAK_EXE%" "%EXE_PATH%" >nul || (
+  echo [build-private] ERROR: failed to restore %EXE_PATH% from backup.
+  exit /b 51
+)
+if exist "%BAK_HASH%" (
+  copy /y "%BAK_HASH%" "%HASH_PATH%" >nul || (
+    echo [build-private] ERROR: failed to restore %HASH_PATH% from backup.
+    exit /b 52
+  )
+)
+node -e "const fs=require('fs'),c=require('crypto');const [exe,hashFile]=process.argv.slice(1);if(!fs.existsSync(hashFile))process.exit(0);const actual=c.hash('sha256',fs.readFileSync(exe)).toUpperCase();const expected=fs.readFileSync(hashFile,'utf8').trim().toUpperCase();if(actual!==expected)throw Error('rollback hash mismatch');" "%EXE_PATH%" "%HASH_PATH%"
+if errorlevel 1 (
+  echo [build-private] ERROR: rollback checksum mismatch.
+  exit /b 53
+)
+echo [build-private] ROLLBACK OK: %EXE_PATH%
+exit /b 0

@@ -9,6 +9,13 @@ import { AuditLogger } from "./audit.mjs";
 import { AuthStore } from "./auth/store.mjs";
 import { createHttpServer } from "./http/server.mjs";
 import { SERVER_NAME, SERVER_VERSION } from "./mcp/server.mjs";
+import { resolveInstanceId } from "./readiness.mjs";
+import {
+  createShutdownCoordinator,
+  removeInstanceMetadataIfOwned,
+  writeInstanceMetadata,
+  writeJsonAtomic,
+} from "./shutdown.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultRootDir = path.resolve(__dirname, "..");
@@ -45,7 +52,43 @@ async function main() {
   const controllerManager = adminDesktop
     ? new (await import("./tools/admin-controller.mjs")).AdminController()
     : undefined;
-  const httpServer = createHttpServer({ config, authStore, audit, controllerManager });
+  const instanceId = resolveInstanceId(process.argv.slice(2), process.env);
+  const entryPath = fileURLToPath(import.meta.url);
+  const runtimeStatePath = path.join(config.dataDir, "runtime-instance.json");
+  const stopMarker = path.join(config.dataDir, "muse-stop-" + instanceId);
+  const stopStatusPath = `${stopMarker}.status.json`;
+
+  let httpServer;
+  const shutdownCoordinator = createShutdownCoordinator({
+    drainTimeoutMs: Number(process.env.MCP_DRAIN_TIMEOUT_MS) || 15000,
+    getActiveJobs: () => (httpServer?.board?.jobs instanceof Map ? httpServer.board.jobs.size : 0),
+    onSaveProgress: async ({ signal, activeJobs, inFlight }) => {
+      audit.log({ event: "server_drain_start", signal, activeJobs, inFlight, instanceId });
+    },
+    onCloseServer: () =>
+      new Promise((resolve, reject) => {
+        if (!httpServer) return resolve();
+        httpServer.close((err) => (err ? reject(err) : resolve()));
+      }),
+    onCloseResources: () => {
+      controllerManager?.close();
+      authStore.close();
+      removeInstanceMetadataIfOwned(runtimeStatePath, instanceId);
+    },
+    onStatus: (status) => {
+      writeJsonAtomic(stopStatusPath, { instanceId, pid: process.pid, ...status });
+    },
+  });
+
+  httpServer = createHttpServer({
+    config,
+    authStore,
+    audit,
+    controllerManager,
+    shutdown: shutdownCoordinator,
+    instanceId,
+    adminDesktopExpected: Boolean(adminDesktop),
+  });
   if (controllerManager) httpServer.once("close", () => controllerManager.close());
 
   await new Promise((resolve, reject) => {
@@ -54,6 +97,18 @@ async function main() {
       httpServer.off("error", reject);
       resolve();
     });
+  });
+
+  const startedAt = httpServer.readiness?.startedAt || new Date().toISOString();
+  writeInstanceMetadata(runtimeStatePath, {
+    instanceId,
+    pid: process.pid,
+    startedAt,
+    host: config.host,
+    port: config.port,
+    rootDir: defaultRootDir,
+    entryPath,
+    stopMarker,
   });
 
   if (verifyMuse) {
@@ -94,14 +149,19 @@ async function main() {
     static_bearer_count: 0,
   });
 
-  const shutdown = (signal) => {
-    controllerManager?.close();
-    audit.log({ event: "server_stop", signal });
-    httpServer.close(() => {
-      authStore.close();
-      process.exit(0);
+  const shutdown = async (signal) => {
+    const result = await shutdownCoordinator.shutdown(signal);
+    audit.log({
+      event: "server_stop",
+      signal,
+      state: result.state,
+      ok: result.ok,
+      instanceId,
     });
-    setTimeout(() => process.exit(1), 5000).unref();
+    if (result.state === "stopped" || result.state === "forced") {
+      process.exit(result.ok ? 0 : 1);
+    }
+    // If blocked by active work, do NOT force-exit; status file reports the reason.
   };
 
   if (trial) {
@@ -115,14 +175,17 @@ async function main() {
   }
 
   // A per-launch local stop marker keeps the helper independent of WMI and admin rights.
-  const instance = process.argv.slice(2).find(arg => /^--muse-instance=[0-9a-f]{32}$/.test(arg));
-  if (verifyMuse && instance) {
-    const marker = path.join(config.dataDir, "muse-stop-" + instance.split("=")[1]);
+  if (verifyMuse || trial) {
     const timer = setInterval(() => {
-      if (!fs.existsSync(marker)) return;
+      if (!fs.existsSync(stopMarker)) return;
+      try {
+        fs.unlinkSync(stopMarker);
+      } catch {
+        // Ignore race if marker was already removed.
+      }
       clearInterval(timer);
-      fs.unlink(marker, () => shutdown("local-stop"));
-    }, 1000);
+      shutdown("local-stop");
+    }, 500);
     timer.unref();
   }
   process.on("SIGINT", () => shutdown("SIGINT"));
