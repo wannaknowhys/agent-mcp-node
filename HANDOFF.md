@@ -1,5 +1,11 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25 | 部署协作新版并关闭危险命令确认
+
+- 用户决定关闭危险命令二次确认（电脑上没有重要资料、没时间审核）：`config/server.json`（gitignored 本地配置）设置 `dangerous_confirm: false`、`dangerous_confirm_popup: false`，确认代码保留，改回 true 即可恢复。
+- 主分支 `feature/google-owner-oauth` 已包含全部协作任务与三项修复（HEAD `f91851d`，npm test 104/104），本次重启服务部署上线，预期工具数 18 → 25。
+- push 尝试失败：remote `wannaknowhys/agent-mcp-node` 拒绝当前 GitHub 凭据 `swaggyp7`（403），需仓库所有者加协作者或改推用户自己的仓库。
+
 ## 2026-12-26 | 统一共享记录脱敏与自动检查点恢复修复（任务 bbbd1c86）
 
 - **基线与分支说明**：
