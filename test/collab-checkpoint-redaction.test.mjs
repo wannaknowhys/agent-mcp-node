@@ -418,10 +418,18 @@ test("comprehensive OAuth multi-client HTTP /mcp loopback regression across all 
   board.close();
   const auditLogs = [];
   const { config, authStore } = fixture(repo.rootDir, base);
+  let quotaCalls = 0;
   const server = createHttpServer({
     config: { ...config, rootDir: repo.rootDir, collaboration: true },
     authStore,
     audit: { log(entry) { auditLogs.push(entry); } },
+    collaborationOptions: {
+      getCliStatus: async () => "available",
+      getQuotaObservation: async () => {
+        quotaCalls += 1;
+        return { accountKey: undefined, usage: null, reason: "quota_observation_unavailable" };
+      },
+    },
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const url = "http://127.0.0.1:" + server.address().port;
@@ -523,6 +531,9 @@ test("comprehensive OAuth multi-client HTTP /mcp loopback regression across all 
     assert.equal(queueList.capacity, 3);
     const usage = await callOk(tokenA, "collab_usage", {});
     assert.equal(usage.status, "unknown");
+    assert.equal(usage.accountVerified, false);
+    assert.equal(usage.reason, "quota_observation_unavailable");
+    assert.equal(quotaCalls, 1);
 
     // 6. Complete task cleanly and verify audit logs never leaked dummy secrets
     const done = await callOk(tokenA, "collab_update", {

@@ -17,6 +17,23 @@ function makeTempDir(prefix = "agent-mcp-node-p2-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+// The background shell child holds its cwd and log handle until it exits;
+// deleting the workspace before then is the parallel-run EPERM flake.
+// Wait for the exact reported PID to disappear (never kill it).
+async function waitForPidExit(pid, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if (err.code === "ESRCH") return true;
+      if (err.code !== "EPERM") throw err;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
 async function startTestServer(rootDir, workDir) {
   const { config, authStore } = ownerFixture(rootDir, workDir);
   const audit = new AuditLogger(config.audit_log_path);
@@ -64,6 +81,7 @@ test("Phase 2 core tools: read, write, edit, patch, glob, grep, shell over /mcp"
   const workDir = makeTempDir("agent-mcp-p2-ws-");
   const outsideDir = makeTempDir("agent-mcp-p2-out-");
   const env = await startTestServer(rootDir, workDir);
+  let bgPid = null;
 
   try {
     // 1. tools/list contains all Phase 1 + Phase 2 tools.
@@ -280,7 +298,9 @@ test("Phase 2 core tools: read, write, edit, patch, glob, grep, shell over /mcp"
     });
     assert.ok(!shBg.isError);
     const bgText = shBg.content[0].text;
-    assert.match(bgText, /Started background command \(PID \d+\)\./);
+    const bgPidMatch = bgText.match(/Started background command \(PID (\d+)\)\./);
+    assert.ok(bgPidMatch, `Missing background PID in: ${bgText}`);
+    bgPid = Number(bgPidMatch[1]);
     const logMatch = bgText.match(/^Log:\s*(.+)$/m);
     assert.ok(logMatch, `Missing Log line in: ${bgText}`);
     const logRelPath = logMatch[1].trim();
@@ -296,10 +316,16 @@ test("Phase 2 core tools: read, write, edit, patch, glob, grep, shell over /mcp"
       }
     }
     assert.match(logContent, /bg-output-marker/);
+
+    // Marker in the log does not mean the child exited or released the
+    // workspace cwd/log handle; cleanup must wait for actual exit.
+    assert.equal(await waitForPidExit(bgPid), true, `background child ${bgPid} did not exit`);
+    bgPid = null;
   } finally {
     await env.close();
-    fs.rmSync(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    if (bgPid !== null) await waitForPidExit(bgPid);
+    fs.rmSync(rootDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+    fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+    fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   }
 });

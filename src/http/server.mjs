@@ -125,6 +125,10 @@ export function createHttpServer({
   instanceId = undefined,
   adminDesktopExpected = false,
   browserRuntime = undefined,
+  // Internal/test injection seam forwarded to attachIntegration (e.g. a
+  // deterministic getQuotaObservation). Production callers omit it, so the
+  // real Codex quota provider is used; it is never populated from requests.
+  collaborationOptions = undefined,
 }) {
   const allowedHosts = buildAllowedHosts(config);
   if (!config.public_url || config.public_url !== authStore.issuer) throw new Error("Invalid OAuth issuer");
@@ -401,7 +405,7 @@ export function createHttpServer({
     server.off("error", onBindError);
     if (!board) return;
     try {
-      const integration = attachIntegration(board);
+      const integration = attachIntegration(board, collaborationOptions ?? {});
       board.recoverStartup({ inspector: integration.tracker.inspector });
       server.collaborationReady = true;
     } catch (error) {

@@ -49,10 +49,18 @@ test("end-to-end HTTP /mcp discovers all 13 collab tools, enforces OAuth ownersh
   const { base, board, config: repo } = setup(t);
   board.close();
   const { config, authStore } = fixture(repo.rootDir, base);
+  let quotaCalls = 0;
   const server = createHttpServer({
     config: { ...config, rootDir: repo.rootDir, collaboration: true },
     authStore,
-    audit: { log() {} }
+    audit: { log() {} },
+    collaborationOptions: {
+      getCliStatus: async () => "available",
+      getQuotaObservation: async () => {
+        quotaCalls += 1;
+        return { accountKey: undefined, usage: null, reason: "quota_observation_unavailable" };
+      },
+    },
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const url = "http://127.0.0.1:" + server.address().port;
@@ -170,9 +178,13 @@ test("end-to-end HTTP /mcp discovers all 13 collab tools, enforces OAuth ownersh
     assert.equal(q.capacity, 3);
     assert.deepEqual(q.entries, []);
 
-    // 7. collab_usage (returns unknown when no authoritative quota source exists)
+    // 7. collab_usage (deterministic injected observation: unknown, and the
+    // HTTP path must not spawn a real Codex app-server / read the account)
     const usage = await callOk(tokenX, "collab_usage");
     assert.equal(usage.status, "unknown");
+    assert.equal(usage.accountVerified, false);
+    assert.equal(usage.reason, "quota_observation_unavailable");
+    assert.equal(quotaCalls, 1);
     assert.equal(usage.maxConcurrentJobs, 3);
   } finally {
     await new Promise(resolve => server.close(resolve));
@@ -226,11 +238,14 @@ test("auto-checkpointing covers Web AI updates, Codex CLI events/activity heartb
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(capturedHooks, "runner hooks should be wired");
 
-  // Genuine Codex activity past minBeatInterval renews lease
+  // Genuine Codex activity past minBeatInterval renews lease. R2-01 gates
+  // renewal on a locally spawned live child, and the real runner always
+  // reports onSpawn before JSONL activity, so the fixture must do the same.
+  capturedHooks.onSpawn({ pid: process.pid });
   now += 500;
   capturedHooks.onActivity({ type: "item.completed", at: now });
   const afterBeat = board.get(c2.id);
-  assert.ok(afterBeat.rev > r2.rev, "activity should advance rev via heartbeat");
+  assert.equal(afterBeat.rev, r2.rev + 1, "activity should advance rev via heartbeat");
   assert.equal(afterBeat.lease.expiresAt, now + 1000);
 
   // Codex turn.completed event auto-saves checkpoint

@@ -436,10 +436,18 @@ test("OAuth multi-client HTTP /mcp loopback enforces poll prompt check, reconcil
   const { base, board, config: repo } = setup(t);
   board.close();
   const { config, authStore } = fixture(repo.rootDir, base);
+  let quotaCalls = 0;
   const server = createHttpServer({
     config: { ...config, rootDir: repo.rootDir, collaboration: true },
     authStore,
-    audit: { log() {} }
+    audit: { log() {} },
+    collaborationOptions: {
+      getCliStatus: async () => "available",
+      getQuotaObservation: async () => {
+        quotaCalls += 1;
+        return { accountKey: undefined, usage: null, reason: "quota_observation_unavailable" };
+      },
+    },
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const url = "http://127.0.0.1:" + server.address().port;
@@ -479,10 +487,13 @@ test("OAuth multi-client HTTP /mcp loopback enforces poll prompt check, reconcil
     const otherPoll = await callRaw(tokenY, "collab_queue", { action: "poll", id: claimed.id, rev: claimed.rev, prompt: "hijack" });
     assert.ok(otherPoll.error || otherPoll.result?.isError);
 
-    // Usage endpoint returns explicit unknown status and accountVerified boolean
+    // Usage endpoint returns the injected deterministic unknown observation;
+    // no real Codex app-server is spawned and no account is read.
     const usage = await callOk(tokenX, "collab_usage");
     assert.equal(usage.status, "unknown");
-    assert.equal(typeof usage.accountVerified, "boolean");
+    assert.equal(usage.accountVerified, false);
+    assert.equal(usage.reason, "quota_observation_unavailable");
+    assert.equal(quotaCalls, 1);
   } finally {
     await new Promise(resolve => server.close(resolve));
     authStore.close();
