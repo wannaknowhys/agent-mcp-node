@@ -1,5 +1,12 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25 | Lease 内部接口（f18ff457）
+
+- Board 领取时持久化 lease.generation、heartbeatAt、expiresAt（Unix 毫秒），默认 10 分钟，可用构造选项 leaseMs 调整。list/inspect 返回 leaseState，过期不释放目录。重启按原期限判断，旧版已领取任务首次启动补一次租约并推进 rev，running 转 interrupted，禁止直接重跑。
+- 集成时从 OAuth clientId 派生 who。Board.heartbeat(who,{id,rev}) 需要当前持有人和有效租约，返回新 rev。网页与 CLI 需要定期报告真实活动，不能仅凭进程存在续租。过期后停止写入，先核实状态。运行中的取消仍可用于停止作业。
+- await Board.takeover(who,{id,rev}) 仅接受过期且无本地运行作业的任务。集成方在服务端注入 verifyStopped(task) 回调，按任务 ID、rev、generation 和目录核实原执行者及其进程树均已停止，返回 {executorStopped:true,processTreeStopped:true}。不得从请求透传证明。默认拒绝，异常或证据不全也拒绝。成功后复用原工作树，换代并清空路由，先检查 git status、diff 及未跟踪文件。旧 shell/write 不受协作锁隔离。
+- 未注册 MCP 工具，留给集成任务。隔离测试使用临时 Git 仓库、可控时钟和模拟执行器及停工证明。npm test 共 63 项，60 通过，0 失败，3 项原生 ping-only 控制器用例跳过。6 项租约测试覆盖续租、过期竞态、并发接管、脏目录、重启恢复及旧任务迁移。
+
 ## 2026-12-25 | 统一启动入口
 
 - 用户已手动启动新版 8765 服务，清理开始时监听 PID 43924。只保留根目录 `Start-Muse-Desktop.bat`，它仍是现有 `McpLin Node Autostart` 提权计划任务的目标。未改动计划任务、配置、数据或 FRP。已运行的服务不需要为本次清理重启。
