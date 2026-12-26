@@ -83,3 +83,95 @@ If CDP is unavailable or fails to connect, native `persistent`/`ephemeral`
 browser modes keep working normally. Verified locally with Chrome
 `159.0.8154.113` (Edge `159.0.4402.78` installed; managed Chromium not
 installed).
+
+## Tools, dependencies, and legacy templates
+
+Tool count depends on configuration: `health` + 11 base tools
+(`read`/`write`/`edit`/`patch`/`glob`/`grep`/`shell`/`transfer_issue`/
+`computer`/`webfetch`/`websearch`) + `browser` = 13; with collaboration
+enabled the 13 `collab_*` tools bring the total to **26** (verified against
+the live service by `list-tools`, 2026-12-26; `browser_enabled=false` keeps
+the tool registered but returns `BROWSER_DISABLED`). All authorized clients
+keep full permissions; there is no per-client tiering and dangerous-command
+confirmation is off by default (`dangerous_confirm` /
+`dangerous_confirm_popup` both `false` in code defaults and the example).
+
+Dependencies are locked: `@modelcontextprotocol/node` **2.1.3** and
+`@modelcontextprotocol/server` **2.6.0** are pinned exactly in
+`package.json` and `package-lock.json` (no `latest`); `playwright` is pinned
+to 1.66.1. Install reproducibly with `npm ci --ignore-scripts`; upgrade the
+SDK only by an explicit commit that updates both files together.
+
+`secrets/auth.example.json` and `secrets/oauth-clients.example.json` are
+**void legacy templates** (static bearer / admin password / static OAuth
+clients). The server never reads them; do not fill them in. The only secret
+material is the Google-owner `owner_file` (prefer
+`web.client_secret_dpapi`, Windows CurrentUser DPAPI; a plaintext
+`web.client_secret` still loads with a startup warning and should be
+migrated to DPAPI, after which the plaintext value must be removed — DPAPI
+is authoritative and never downgrades to plaintext) plus the SQLite stores
+under `data/`.
+
+## Operations notes (R2-10 / R2-11)
+
+- **Board pagination/retention:** `collab_board` pages 25 by default
+  (`limit` 1-100, `state` filter incl. `active`=claimed+running) and returns
+  `total`/`hasMore`/`nextOffset`/`nextCursor`; following `nextCursor` walks a
+  frozen id snapshot (bounded, 10-minute TTL) so updates/new tasks do not
+  drift the scan, while task fields stay live; an expired cursor fails
+  explicitly — restart from page one. Retention (startup prune, best-effort)
+  deletes only proven-terminal records older than 90 days, keeping the newest
+  10 checkpoints / 20 events per terminal task and the latest valid
+  checkpoint, max 1000 deletions per table; tasks, active and unverified
+  records are never pruned. Policy is a Board option, not a config key.
+- **OAuth lifecycle CLI (local only, no HTTP route):**
+  `node src/auth/manage.mjs status|list|revoke-client <client_id>|revoke-family <family_id>|cleanup [--dry-run] [--older-than-days N] [--json]`
+  (options `--database`/`--owner-file`/`--public-url`). Metadata only — never
+  prints secrets or token hashes; `client_name` is self-reported and
+  unverified, always revoke by exact id. Revocation takes effect immediately
+  without restart; sibling clients/families survive. Cleanup removes only
+  registrations with no live family (never-used after 1 day, used after
+  `--older-than-days`, default 30, since last grant). WebUI session cookies
+  are separate in-memory state and survive client/family revocation (the
+  session still gets 401 on `/mcp`).
+- **Refresh-token recovery:** there is deliberately no grace pair/window —
+  a network retry is indistinguishable from replay, so reuse of a spent
+  refresh token revokes the whole family (fail-closed, audited as
+  `refresh_replay_family_revoked`). Recovery is a fresh Google-owner
+  authorization in that client; if leakage is suspected, also run
+  `revoke-client` for the exact `client_id`.
+- **JWKS stale grace:** Google signing keys are cached per `Cache-Control`
+  max-age (clamped 30s-1h, default 300s, single-flight with 15s retry
+  throttle). On fetch failure/malformed response the cache is used only for a
+  known `kid` within a 15-minute stale grace past fresh expiry; unknown
+  `kid` or older cache fails closed. A successful fetch replaces the key set;
+  claim validation is unchanged.
+
+## Pre-release checklist (do not skip; deployment is a user decision)
+
+1. Confirm branch/HEAD and what is actually running (`health` +
+   `list-tools`); a merged-but-not-restarted service still runs old code.
+2. `npm ci --ignore-scripts` from the committed lockfile, then full
+   `npm test` with `DANGEROUS_CONFIRM=false DANGEROUS_CONFIRM_POPUP=false`.
+3. Browser: decide channel vs managed Chromium (`browser_channel` empty =
+   managed; run `node scripts/install-browser.mjs --check`, install only via
+   `--install` or set `chrome`/`msedge`), headed vs headless
+   (`browser_headless`, default headed), and the dedicated profile/data dir
+   (`browser_profile`/`browser_data_dir`) — never the user's own profile;
+   ordinary tabs stay shared across clients, task-bound tabs keep lease
+   checks. CDP attach stays opt-in loopback-only with a dedicated
+   non-default `--user-data-dir`.
+4. Review `config/server.json` against `config/server.example.json`
+   (unknown keys now fail startup); keep dangerous confirmation off unless
+   the owner explicitly re-enables it.
+5. Restart only via `scripts/Restart-Mcp.ps1` (`-DryRun` first, then
+   `-Detach`); on failure read `data/logs/restart-*.log` and roll back by
+   restoring the previous commit/config and restarting the same way — never
+   kill unrelated processes or start a second instance.
+6. After restart, refresh each client's tool list (reconnect / re-list in
+   Muse, Gemini, ChatGPT) and verify with real clients: `health`, tool
+   count, a `browser` launch/snapshot on the dedicated profile, screenshot
+   rendering, and one collaboration claim/heartbeat.
+7. Record what remains unverified (e.g. managed-Chromium launch, headed CDP,
+   real Google outage, live client rendering) instead of assuming it works.
+

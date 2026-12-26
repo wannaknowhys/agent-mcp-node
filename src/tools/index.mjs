@@ -1,4 +1,6 @@
-// Tool registration for all Phase 2 + Phase 3 MCP tools (11 tools total + health).
+// Tool registration: 11 base tools here + browser (registered below) +
+// health (registered by the MCP server) = 13; with collaboration enabled
+// the 13 collab_* tools bring the total to 26 (verified by list-tools).
 
 import path from "node:path";
 import { z } from "zod";

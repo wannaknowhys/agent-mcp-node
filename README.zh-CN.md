@@ -74,3 +74,82 @@ lease/in-flight 守卫，绝不覆盖已有目标文件。
 `chrome.exe --remote-debugging-port=9222 --user-data-dir=C:\temp\cdp-profile`。
 CDP 不可用或连接失败时，原生 `persistent`/`ephemeral` 模式仍正常工作。本机已验证
 Chrome `159.0.8154.113`（Edge `159.0.4402.78` 已安装；托管 Chromium 未安装）。
+
+## 工具数、依赖锁定与旧模板
+
+工具数随配置变化：`health` + 11 个基础工具
+（`read`/`write`/`edit`/`patch`/`glob`/`grep`/`shell`/`transfer_issue`/
+`computer`/`webfetch`/`websearch`）+ `browser` = 13；开启协作后 13 个
+`collab_*` 工具使总数为 **26**（2026-12-26 已对在线服务 `list-tools`
+实测；`browser_enabled=false` 时工具仍注册但返回 `BROWSER_DISABLED`）。
+所有获准客户端保持完整权限，无客户端分级；危险命令确认默认关闭
+（代码默认值与示例中 `dangerous_confirm`/`dangerous_confirm_popup` 均为
+`false`）。
+
+依赖已锁定：`@modelcontextprotocol/node` **2.1.3** 与
+`@modelcontextprotocol/server` **2.6.0** 在 `package.json` 与
+`package-lock.json` 中精确锁定（不再用 `latest`）；`playwright` 锁定
+1.66.1。用 `npm ci --ignore-scripts` 可复现安装；升级 SDK 只能通过同时
+更新两个文件的显式提交。
+
+`secrets/auth.example.json` 与 `secrets/oauth-clients.example.json` 是
+**已作废的旧模板**（静态 Bearer/管理员密码/静态 OAuth 客户端），服务从不
+读取，不要填写。真正的密钥材料只有 Google owner 的 `owner_file`（优先
+`web.client_secret_dpapi`，Windows CurrentUser DPAPI；明文
+`web.client_secret` 仍可加载但启动时警告，应迁到 DPAPI 后删除明文——
+DPAPI 为权威值，绝不降级到明文）以及 `data/` 下的 SQLite 库。
+
+## 运维说明（R2-10 / R2-11）
+
+- **看板分页/保留：** `collab_board` 默认每页 25（`limit` 1-100，`state`
+  过滤含 `active`=claimed+running），返回
+  `total`/`hasMore`/`nextOffset`/`nextCursor`；跟随 `nextCursor` 走冻结的
+  id 快照（有界、10 分钟 TTL），更新/新任务不使扫描漂移，任务字段仍为
+  实时值；cursor 过期明确报错，从第一页重来。保留策略（启动时清理、
+  尽力而为）只删 90 天前已证实终结的记录，每终结任务保留最新 10 个
+  checkpoint / 20 个 event 及最新有效 checkpoint，每表最多删 1000 条；
+  任务本身、活跃与未证实记录永不清理。该策略是 Board 选项，不是配置键。
+- **OAuth 生命周期 CLI（仅本地，无 HTTP 路由）：**
+  `node src/auth/manage.mjs status|list|revoke-client <client_id>|revoke-family <family_id>|cleanup [--dry-run] [--older-than-days N] [--json]`
+  （选项 `--database`/`--owner-file`/`--public-url`）。只输出元数据，永不
+  打印密钥或令牌哈希；`client_name` 为自报、未经验证，撤销必须按精确 id。
+  撤销立即生效、无需重启，其他 client/family 不受影响。cleanup 只删无
+  活跃 family 的登记（从未使用 1 天后、已使用按 `--older-than-days`，
+  默认 30 天，自最后授权起）。WebUI session cookie 是独立内存状态，
+  client/family 撤销后仍存在（但访问 `/mcp` 仍 401）。
+- **Refresh 恢复：** 故意不设宽限 pair/窗口——网络重试与重放无法区分，
+  已花费 refresh token 再用即撤销整个 family（fail-closed，审计记
+  `refresh_replay_family_revoked`）。恢复方式是在该客户端重新走
+  Google-owner 授权；疑似泄露时另对精确 `client_id` 执行
+  `revoke-client`。
+- **JWKS stale grace：** Google 签名密钥按 `Cache-Control` max-age 缓存
+  （钳制 30s-1h，默认 300s，single-flight、15s 重试节流）。抓取失败/响应
+  畸形时，仅当 `kid` 已知且在新鲜期过期后 15 分钟 stale grace 内才用
+  缓存；未知 `kid` 或缓存更旧则 fail-closed。抓取成功即替换密钥集，
+  claim 校验不变。
+
+## 发布前清单（部署须用户确认，勿跳过）
+
+1. 确认分支/HEAD 与实际运行进程（`health` + `list-tools`）；已合并未
+   重启的服务仍跑旧代码。
+2. 按提交的 lockfile `npm ci --ignore-scripts`，再以
+   `DANGEROUS_CONFIRM=false DANGEROUS_CONFIRM_POPUP=false` 跑全量
+   `npm test`。
+3. 浏览器：决定 channel 还是托管 Chromium（`browser_channel` 为空=托管；
+   先 `node scripts/install-browser.mjs --check`，只经 `--install` 安装或
+   设 `chrome`/`msedge`）、headed/headless（`browser_headless`，默认
+   headed）、专用 profile/数据目录（`browser_profile`/`browser_data_dir`）
+   ——绝不用用户自己的 profile；普通 tab 仍跨客户端共享，任务绑定 tab
+   保持租约校验。CDP 连接保持 opt-in、仅 loopback、专用非默认
+   `--user-data-dir`。
+4. 对照 `config/server.example.json` 检查 `config/server.json`（未知键
+   现在会使启动失败）；除非 owner 明确要求，危险确认保持关闭。
+5. 只用 `scripts/Restart-Mcp.ps1` 重启（先 `-DryRun`，再 `-Detach`）；
+   失败看 `data/logs/restart-*.log`，回滚为恢复上一提交/配置后同法重启
+   ——不要杀无关进程、不要起第二实例。
+6. 重启后刷新各客户端工具列表（Muse、Gemini、ChatGPT 重连/重新列举），
+   并用真实客户端验证：`health`、工具数、专用 profile 上 `browser`
+   launch/snapshot、截图渲染、一次协作 claim/heartbeat。
+7. 明确记录未验证项（如托管 Chromium 启动、headed CDP、真实 Google
+   故障、真实客户端渲染），不要假定可用。
+

@@ -1,6 +1,43 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-26 | 当前状态（R2-12 文档/依赖/发布前清单，task 6c45ea6b）
+
+> 本节为当前权威状态；下方各节是历史记录，其中“未合并/未部署/尚未实现/
+> 默认开”等说法以本节及各节的“已被取代”标注为准，不要按旧节行动。
+
+- 主分支 `feature/google-owner-oauth` HEAD `28a5d44`（UI-03），领先
+  `origin/feature/google-owner-oauth` 3 个提交（PW-05 `59150c6`、
+  `8c3ee18`、UI-03 `28a5d44`），工作区干净；未 push（本任务不 push）。
+- 本任务 worktree 基线即 `28a5d44`；前置 R2-10（`4c21187`）与 R2-11
+  （`460df21`，其分支已含 R2-10 的 cherry-pick `cee1e70`）未纳入基线，
+  已在 worktree 内 cherry-pick 为 `1120e30`（R2-10）+ `0ffdea8`（R2-11），
+  未合并主分支、未部署、未重启在线服务、未操作真实浏览器/profile。
+- 在线服务实测（2026-12-26，health/list-tools 只读）：`agent-mcp-node`
+  0.3.0、OAuth、**26 个工具含 `browser`**（browser enabled、idle、0
+  session/tab），即浏览器工具已在在线进程中；REV-20 的“在线 25 工具、
+  browser 未部署”前提已被取代。在线进程具体对应哪个提交无法由 health
+  证明，可能早于 R2-10/R2-11/UI-03/PW-05 代码，重启后须重新核对
+  tool-list 与行为，不要假定新代码已生效。
+- 工具数口径（按配置）：health + 11 基础 + browser = 13，开启协作加
+  13 个 `collab_*` = 26。所有获准客户端完整权限、无分级；危险命令确认
+  默认关（代码与 example 均为 false）；普通浏览器 tab 跨客户端共享，
+  任务绑定 tab 走租约校验；专用 Playwright profile，绝不用用户 profile。
+- 看板 open 任务仅 UI-04（WebUI 受控写操作）+ 本任务 claimed；PW-05、
+  UI-03 已完成并在主分支，R2-01..R2-11 已完成（R2-10/11 待集成进主分支，
+  见上 cherry-pick）。
+- 依赖锁定：MCP SDK `@modelcontextprotocol/node` 2.1.3 /
+  `@modelcontextprotocol/server` 2.6.0 精确锁定（原 `latest` 已去除），
+  playwright 1.66.1；`npm ci --ignore-scripts` 可复现。旧模板
+  `secrets/auth.example.json`、`secrets/oauth-clients.example.json` 已
+  作废标注，服务不读、不要填写。
+- 发布前清单与 R2-10/R2-11 运维说明见 README.md / README.zh-CN.md
+  “Operations notes / Pre-release checklist”及本文件末尾 R2-12 节；
+  是否合并、push、重启部署、浏览器 channel/managed Chromium、
+  headed/headless 均为需用户确认的部署决策，本任务只成文。
+
 ## 2026-12-26 | Optional CDP attach PW-05 (task 64df50fe)
+
+> 历史记录：本节“not merged”已被取代——PW-05 已以 `59150c6`+`8c3ee18` 进入 `feature/google-owner-oauth`；是否已随在线进程部署未证实，见顶部当前状态。
 
 - Baseline fast-forwarded inside isolated worktree `collab/64df50fe-4091-4d63-b740-0ff4cd6f3fc3` from `b48301b` to `33b4748` (`feature/google-owner-oauth`, includes PW-01..04 and R2-01..09). Not merged to `feature/google-owner-oauth` or `main`, not pushed, not deployed, live service not restarted, user's real browser/profile untouched.
 - Added `src/browser/cdp.mjs` exporting `connectConfiguredChromium(endpoint, options)`, `resolveCdpEndpointConfig`, `validateLoopbackCdpUrl`, `validateCdpEndpointId`, `isLoopbackHostname`, and `sanitizeCdpUrl`. Enforces explicit loopback-only URLs (`127.0.0.1`, `localhost`, `::1`), rejects embedded credentials and non-loopback hosts, redacts `/devtools/browser/<guid>` and query/hash tokens, bounds connection timeouts, and returns an idempotent `disconnect()` that never closes external contexts or terminates external browser processes.
@@ -12,6 +49,8 @@
 - Unverified: Edge CDP live fixture (Edge `159.0.4402.78` installed but not launched in tests), managed Chromium (not installed), headed CDP attach on interactive desktop.
 
 ## 2026-12-26 | Playwright browser integration PW-04 (task 34d4e653)
+
+> 历史记录：本节“not merged / connect UNSUPPORTED”已被取代——PW-01..04 已合入 `feature/google-owner-oauth`（见文末 Playwright merge 节），CDP `connect` 已由 PW-05 实现，在线已暴露 26 工具含 browser；部署版本对应关系见顶部当前状态。
 
 - Integrated PW-01/02/03 into this isolated worktree by cherry-pick (base 202befb, design v1.0): PW-01 8c2ee1c -> dc104d2 (BrowserManager/session/tab-registry/lifecycle, playwright@1.66.1, install script), PW-02 73ade87 -> 564da42 (actions/snapshot/locator/refs/batch), PW-03 683bbcf -> 7e63d06 (artifacts/diagnostic/download/evaluate/trace). No conflicts. PW-04 integration commit is this branch's HEAD after those three; not merged to feature/google-owner-oauth, not pushed, not deployed, live service not restarted, user's real browser/profile untouched.
 - Single `browser` MCP tool (`src/tools/browser.mjs`, Zod op/params): lifecycle via `dispatchLifecycle`, page ops via `dispatchPageAction` inside `manager.withTab` (explicit tabId, per-tab serial queue), artifact ops via `dispatchArtifactAction` with injected services. Structured `{ok,op,sessionId?,tabId?,generation?,result,durationMs}` / `{ok:false,code,message,retryable}` + media content; `connect` returns structured UNSUPPORTED (P1 CDP is PW-05). Gemini UA (`google`) screenshots reuse the computer tool's 1280px JPEG converter and return an embedded resource; other clients get PNG image blocks.
@@ -382,8 +421,8 @@ npm test
 - [ ] 用户在 Gemini 端实测 OAuth 接入、工具列表、health、截图可见性和坐标点击；之后再实测 ChatGPT 端。
 - [ ] 按授权范围实测中文输入、拖拽、剪贴板和窗口操作。控制器 ping 与截图已实测。
 - [ ] 实际调用后检查工具日志是否只保留参数数量，避免命令、文本、路径或剪贴板内容落盘。工作目录独立，限制文件路径不能代替对 shell 的操作系统权限控制；当前 Node 整体管理员运行，权限范围需在后续权限分级时收紧。
-- [ ] 权限分级尚未实现：目前所有获准客户端共享管理员 shell、文件和桌面能力，没有按 Muse/Gemini/ChatGPT 分 scope。危险操作二次确认已实现（见下）。
-- [ ] UI Automation、Playwright 浏览器和专用系统状态监控工具尚未实现；当前桌面控制以截图/键鼠/窗口操作为主，系统状态只有 health。
+- [x] 权限分级：按 owner 决定不做——所有获准客户端保持完整权限，不按 Muse/Gemini/ChatGPT 分 scope（已被取代，勿再推进分级）。危险操作二次确认曾实现，现默认关闭（见顶部与 Dangerous confirmation 节）。
+- [x] UI Automation 与 Playwright 浏览器均已实现并合入（已被取代）；专用系统状态监控仍只有 health，未单独实现。
 
 - 2026-12-25 Gemini 端实测通过：OAuth 授权（中转页）、health、截图（1280x720 JPEG、坐标缩放 2 倍、画面清晰）、screen-info、foreground、shell echo、文件路径隔离均正常。ChatGPT/Claude 待测。
 
@@ -391,7 +430,7 @@ npm test
 - 2026-12-25 用户决定打开 allow_outside_root：config/server.json 已设 true，verify/trial/preflight 校验不再要求其为 false；文件工具全盘可达，与 shell 管理员权限一致，不再做工作区路径隔离。
 
 
-- 2026-12-25 危险操作二次确认已实现（用户选「两种都要」）：shell 工具新增 `src/tools/confirm.mjs` 守卫。危险命令（删除、格式化/磁盘、关机重启、注册表、杀进程、计划任务、用户/权限、git 破坏性、编码/下载执行、服务、防火墙等类别，按命令位置匹配并剥离引号内容降低误报）第一次调用不执行，返回一次性确认码（绑定 client_id+命令哈希，5 分钟过期，AI 须先向用户展示摘要取得批准再带 `confirm_code` 重调，批准只执行一次）；同时桌面弹 WinForms 置顶确认框（是/否，120 秒超时自动否），弹窗批准后重调同一命令（可不带码）执行，否/超时作废记录。任一渠道批准即可。审计只记类别与 client_id，不记命令原文。配置开关 `dangerous_confirm` / `dangerous_confirm_popup`（默认开，见 server.example.json）。注意：守卫在进程内存中，服务重启后待确认记录失效。
+- 2026-12-25 危险操作二次确认已实现（用户选「两种都要」）：shell 工具新增 `src/tools/confirm.mjs` 守卫。危险命令（删除、格式化/磁盘、关机重启、注册表、杀进程、计划任务、用户/权限、git 破坏性、编码/下载执行、服务、防火墙等类别，按命令位置匹配并剥离引号内容降低误报）第一次调用不执行，返回一次性确认码（绑定 client_id+命令哈希，5 分钟过期，AI 须先向用户展示摘要取得批准再带 `confirm_code` 重调，批准只执行一次）；同时桌面弹 WinForms 置顶确认框（是/否，120 秒超时自动否），弹窗批准后重调同一命令（可不带码）执行，否/超时作废记录。任一渠道批准即可。审计只记类别与 client_id，不记命令原文。配置开关 `dangerous_confirm` / `dangerous_confirm_popup`（默认开，见 server.example.json）。注意：守卫在进程内存中，服务重启后待确认记录失效。（历史记录：其中“默认开”已被取代，现代码与 example 默认均为 false，见顶部当前状态。）
 
 - 2026-12-25 危险确认改进：用户口头批准（确认码路径执行）后自动关闭桌面确认弹窗。弹窗启动时记录 PID/启动时间到待确认记录，确认码批准、错误码作废、记录过期时只终止自己启动的那个弹窗进程（child 身份校验，不按进程名杀）；弹窗点「是」批准后确认码立即作废。测试 47/47。
 
@@ -410,6 +449,53 @@ npm test
 - Key fixes: R2-04 strict config validation (NaN/range/bool/unknown keys, no value echo) and dangerous-command confirmation fully off by default with per-instance policy and tool descriptions generated from real config; R2-06 restart build/promotion failures never report SUCCESS, instance freshness verification, rollback recovery, no killing unrelated processes; R2-08 transfer same-family binding, content/hash verification at commit, bounded audit, bare amcp credential redaction across board/audit/WebUI, full permissions unchanged (no read-only scope); R2-09 quota HTTP tests inject deterministic observation (no real Codex spawn), phase2 cleanup and heartbeat fixture fixed without loosening assertions.
 - Full npm test after integration: 316 tests, 313 pass / 0 fail / 3 skipped (native ping-only controller). Restart PowerShell suite and node restart tests pass; isolated browser e2e passes.
 - Deployment state at merge time: live service exposes 26 tools including browser (measured via list-tools); this merge was not deployed or restarted as part of the merge/push step, so the running process may predate the R2-02/03/06/07/08/09 code until the next restart. Verify tool list and behavior after any restart.
-- Remaining open board tasks: R2-10 board long-term maintenance, R2-11 OAuth lifecycle/ops, R2-12 docs/dependency/release checklist, PW-05 optional CDP, UI-03 WebUI board enhancements, UI-04 WebUI controlled write actions.
+- Remaining open board tasks at that time: R2-10, R2-11, R2-12, PW-05, UI-03, UI-04. (Superseded: PW-05/UI-03 done and on the branch, R2-10/R2-11 done pending integration, R2-12 is this task; only UI-04 remains open — see top current-status section.)
+
+## 2026-12-26 | R2-12 文档、依赖锁定与发布前清单（task 6c45ea6b，不部署）
+
+- 范围：只改 fileScope 内文档/依赖（HANDOFF、README 双语、package.json、
+  package-lock.json、secrets/*.example.json、src/tools/index.mjs 注释）；
+  config/server.example.json 经核对与 src/config.mjs 默认值一致
+  （browser_*、dangerous_confirm=false、collaboration=false 为通用安装
+  默认），无需改动。未合并主分支、未 push、未部署、未重启、未操作真实
+  浏览器/profile；example 只用占位符，无真实凭据。
+- 工具数：health+11 基础+browser=13，协作开启 +13 collab_* =26，在线
+  list-tools 实测 26。SDK 精确锁定 node 2.1.3 / server 2.6.0（去 latest），
+  playwright 1.66.1，npm ci --ignore-scripts 隔离验证。旧 secrets 模板
+  作废标注，服务不读。
+- R2-10 运维：collab_board 分页 limit 1-100 默认 25、state 过滤、
+  total/hasMore/nextOffset/nextCursor，cursor 走冻结 id 快照（有界、
+  10 分钟 TTL，字段实时，过期明确报错重扫）；retention 启动清理只删
+  90 天前已证实终结记录，保留每终结任务最新 10 checkpoint/20 event 与
+  最新有效 checkpoint，每表上限 1000，任务/活跃/未证实永不删（Board
+  选项，非配置键）。
+- R2-11 运维：本地 CLI `node src/auth/manage.mjs
+  status|list|revoke-client <id>|revoke-family <id>|cleanup
+  [--dry-run] [--older-than-days N] [--json]`（--database/--owner-file/
+  --public-url），仅元数据、client_name 自报未验证、按精确 id 撤销、
+  立即生效无需重启、cleanup 只删无活跃 family 登记（从未用 1 天/已用
+  默认 30 天），WebUI cookie 独立内存状态。Refresh 无宽限 pair/窗口，
+  重用已花费 token 撤销整个 family，恢复=重新 Google-owner 授权，
+  疑似泄露另 revoke-client。JWKS max-age 钳制 30s-1h 默认 300s，
+  失败仅已知 kid 且 15 分钟 stale grace 内用缓存，未知 kid/更旧
+  fail-closed。owner_file 明文 client_secret 迁 DPAPI：
+  web.client_secret_dpapi（CurrentUser）为权威、绝不降级，明文仍加载
+  但警告，迁移后必须删除明文。
+- 发布前清单（部署决策需用户确认）：①确认 HEAD 与在线进程对应关系
+  （health/list-tools；合并未重启=旧代码）；②npm ci + 全量 npm test
+  （DANGEROUS_CONFIRM=false POPUP=false）；③浏览器 channel
+  （chrome/msedge）vs 托管 Chromium（install-browser --check/--install，
+  本机托管未装、Chrome 已验证）、headed（默认）vs headless、专用
+  profile/data_dir（绝不用用户 profile，普通 tab 共享不变，CDP 仅
+  loopback+专用 user-data-dir）；④config/server.json 对照 example
+  （未知键启动失败）、危险确认保持关；⑤只用 Restart-Mcp.ps1
+  （-DryRun 后 -Detach），失败看 data/logs/restart-*.log，回滚=恢复
+  上一提交/配置同法重启，不杀无关进程、不起第二实例；⑥重启后各
+  客户端刷新 tool-list（重连/重新列举）并真实验证 health、工具数、
+  browser launch/snapshot、截图、协作 claim/heartbeat；⑦记录未验证项。
+- 未验证：托管 Chromium 启动、headed CDP、Edge CDP 实机、真实 Google
+  故障下 JWKS、真实 DPAPI 迁移、真实客户端（Gemini/ChatGPT/Muse）
+  重连渲染、在线进程与提交的对应关系。以上均需用户批准部署后验证。
+
 
 
