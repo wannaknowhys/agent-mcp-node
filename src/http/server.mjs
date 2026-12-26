@@ -12,6 +12,7 @@ import { TransferStore } from "../tools/transfer.mjs";
 import { ControllerManager } from "../tools/computer.mjs";
 import { createReadinessReporter } from "../readiness.mjs";
 import { createShutdownCoordinator } from "../shutdown.mjs";
+import { handleWebUiRequest } from "../webui/routes.mjs";
 
 function buildAllowedHosts(config) {
   const hosts = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -310,6 +311,18 @@ export function createHttpServer({
           return;
         } finally { releaseMcp(); }
       }
+
+      // 7. Read-only WebUI (/ui, /api/board, /api/tasks/:id, /api/overview).
+      const handledWebUi = await handleWebUiRequest(req, res, url, {
+        config,
+        authStore,
+        board,
+        audit,
+        readiness: activeReadiness,
+        shutdown: activeShutdown,
+        sendJson,
+      });
+      if (handledWebUi) return;
 
       sendJson(res, 404, { error: "not_found", message: `Unknown route: ${url.pathname}` });
     } catch (err) {

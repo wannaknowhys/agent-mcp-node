@@ -1,0 +1,429 @@
+// Read-only WebUI static asset server and sanitized collaboration board API routes.
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { actor } from "../collab/board.mjs";
+import { redactSecrets } from "../collab/checkpoint.mjs";
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.resolve(MODULE_DIR, "public");
+const REAL_PUBLIC_DIR = fs.existsSync(PUBLIC_DIR) ? fs.realpathSync(PUBLIC_DIR) : PUBLIC_DIR;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_STATES = new Set([
+  "open",
+  "claimed",
+  "running",
+  "review",
+  "failed",
+  "interrupted",
+  "stopped",
+  "done",
+  "cancelled",
+]);
+const VALID_PRIORITIES = new Set(["urgent", "high", "normal", "low"]);
+
+const MIME_TYPES = Object.freeze({
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+});
+
+const UI_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'none'",
+].join("; ");
+
+const SECURITY_HEADERS = Object.freeze({
+  "Content-Security-Policy": UI_CSP,
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "same-origin",
+  "Cache-Control": "no-store",
+});
+
+function extractBearerToken(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== "string") return null;
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
+}
+
+/**
+ * Scrub secrets and local absolute filesystem paths from user-facing strings.
+ * Relative repo paths (e.g. src/webui/routes.mjs) are preserved.
+ */
+export function sanitizeText(value) {
+  if (typeof value !== "string") return value;
+  let out = redactSecrets(value);
+  // Redact Windows absolute paths (e.g. C:\Users\..., D:/Coding/...)
+  out = out.replace(/\b[A-Za-z]:[\\/][^\s"'`<>|*?()[\]{},;]+/g, "[REDACTED_PATH]");
+  // Redact common POSIX home/system absolute paths while leaving API routes like /api/board alone.
+  out = out.replace(/(^|[\s"'`(])\/(?:Users|home|root|var|etc|tmp|opt|mnt)\/[^\s"'`<>|*?()[\]{},;]+/g, "$1[REDACTED_PATH]");
+  return out;
+}
+
+function sanitizeTaskSummary(task) {
+  return {
+    id: task.id,
+    rev: task.rev,
+    title: sanitizeText(task.title ?? ""),
+    state: task.state ?? "open",
+    priority: task.priority ?? "normal",
+    execution: task.execution ?? "auto",
+    owner: task.owner ?? null,
+    target: task.target ?? null,
+    leaseState: task.leaseState ?? null,
+    blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy.filter((x) => typeof x === "string") : [],
+    fileScope: Array.isArray(task.fileScope) ? task.fileScope.map((x) => sanitizeText(String(x))) : [],
+    fileCount: Number.isInteger(task.fileCount) ? task.fileCount : (Array.isArray(task.fileScope) ? task.fileScope.length : 0),
+    updated: task.updated ?? null,
+  };
+}
+
+function sanitizeTaskDetail(inspected) {
+  const spec = inspected.spec ?? {};
+  const fileScope = Array.isArray(spec.fileScope) ? spec.fileScope.map((x) => sanitizeText(String(x))) : [];
+  const acceptanceCriteria = Array.isArray(spec.acceptanceCriteria)
+    ? spec.acceptanceCriteria.map((x) => sanitizeText(String(x)))
+    : [];
+  const dependencies = Array.isArray(spec.dependencies)
+    ? spec.dependencies.filter((x) => typeof x === "string")
+    : [];
+  const history = Array.isArray(inspected.history)
+    ? inspected.history.map((row) => ({
+        rev: row.rev,
+        who: row.who ?? null,
+        action: row.action ?? null,
+        note: sanitizeText(row.note ?? ""),
+        at: row.at ?? null,
+      }))
+    : [];
+
+  return {
+    id: inspected.id,
+    project: inspected.project ?? "agent-mcp-node",
+    title: sanitizeText(inspected.title ?? ""),
+    state: inspected.state ?? "open",
+    rev: inspected.rev,
+    priority: spec.priority ?? "normal",
+    execution: spec.execution ?? "auto",
+    model: spec.model ?? "auto",
+    reasoningEffort: spec.reasoningEffort ?? "auto",
+    route: inspected.route ?? null,
+    owner: inspected.owner ?? null,
+    target: inspected.target ?? null,
+    leaseState: inspected.leaseState ?? null,
+    blockedBy: Array.isArray(inspected.blockedBy) ? inspected.blockedBy.filter((x) => typeof x === "string") : [],
+    dependencies,
+    fileScope,
+    fileCount: fileScope.length,
+    updated: inspected.updated ?? null,
+    summary: {
+      description: sanitizeText(spec.description ?? ""),
+      acceptanceCriteria,
+      result: typeof inspected.result === "string" ? sanitizeText(inspected.result) : null,
+    },
+    history,
+  };
+}
+
+function loadAllBoardTasks(board, who) {
+  const all = [];
+  const pageSize = 25;
+  let offset = 0;
+  while (true) {
+    const page = board.list(who, offset);
+    const items = Array.isArray(page?.tasks) ? page.tasks : [];
+    for (const item of items) all.push(sanitizeTaskSummary(item));
+    if (items.length < pageSize) break;
+    offset += items.length;
+    if (offset >= 1000) break;
+  }
+  return all;
+}
+
+function buildSummary(tasks) {
+  const byState = {
+    open: 0,
+    claimed: 0,
+    running: 0,
+    review: 0,
+    failed: 0,
+    interrupted: 0,
+    stopped: 0,
+    done: 0,
+    cancelled: 0,
+  };
+  const byPriority = {
+    urgent: 0,
+    high: 0,
+    normal: 0,
+    low: 0,
+  };
+  let blockedCount = 0;
+  for (const t of tasks) {
+    if (Object.hasOwn(byState, t.state)) byState[t.state] += 1;
+    else byState[t.state] = 1;
+    if (Object.hasOwn(byPriority, t.priority)) byPriority[t.priority] += 1;
+    else byPriority[t.priority] = 1;
+    if (Array.isArray(t.blockedBy) && t.blockedBy.length > 0) blockedCount += 1;
+  }
+  return {
+    total: tasks.length,
+    byState,
+    byPriority,
+    blockedCount,
+  };
+}
+
+function resolveStaticAsset(rawSubPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawSubPath);
+  } catch {
+    return { status: 400, error: "invalid_path" };
+  }
+  if (!decoded || decoded.includes("\0") || decoded.includes("\\")) {
+    return { status: 400, error: "invalid_path" };
+  }
+  const relative = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
+  if (!relative) return { status: 404, error: "not_found" };
+
+  const segments = relative.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) {
+      return { status: 403, error: "forbidden_path" };
+    }
+  }
+
+  const ext = path.extname(relative).toLowerCase();
+  const contentType = MIME_TYPES[ext];
+  if (!contentType) {
+    return { status: 404, error: "not_found" };
+  }
+
+  const candidate = path.resolve(PUBLIC_DIR, ...segments);
+  if (!candidate.startsWith(PUBLIC_DIR + path.sep)) {
+    return { status: 403, error: "forbidden_path" };
+  }
+
+  let stat;
+  try {
+    stat = fs.lstatSync(candidate);
+  } catch {
+    return { status: 404, error: "not_found" };
+  }
+  if (!stat.isFile()) {
+    return { status: 404, error: "not_found" };
+  }
+
+  let realCandidate;
+  try {
+    realCandidate = fs.realpathSync(candidate);
+  } catch {
+    return { status: 404, error: "not_found" };
+  }
+  if (!realCandidate.startsWith(REAL_PUBLIC_DIR + path.sep)) {
+    return { status: 403, error: "forbidden_path" };
+  }
+
+  return { status: 200, filePath: realCandidate, contentType };
+}
+
+function requireBearerAuth(req, res, { config, authStore, audit, sendJson, pathname }) {
+  const rawToken = extractBearerToken(req);
+  const verified = rawToken ? authStore.verifyBearer(rawToken) : null;
+  if (!verified) {
+    const resourceMetadataUrl = `${config.public_url}/.well-known/oauth-protected-resource`;
+    audit?.log?.({
+      event: "webui_api_auth_failed",
+      method: req.method,
+      path: pathname,
+      reason: rawToken ? "invalid_token" : "missing_token",
+    });
+    sendJson(
+      res,
+      401,
+      {
+        error: "unauthorized",
+        error_description: "Google owner OAuth access token required.",
+      },
+      {
+        ...SECURITY_HEADERS,
+        "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}"`,
+      },
+    );
+    return null;
+  }
+  return verified;
+}
+
+function methodNotAllowed(res, sendJson) {
+  sendJson(
+    res,
+    405,
+    { error: "method_not_allowed", message: "WebUI endpoints are read-only (GET/HEAD only)." },
+    { ...SECURITY_HEADERS, Allow: "GET, HEAD" },
+  );
+}
+
+/**
+ * Handle read-only WebUI static routes (/ui, /ui/*) and API routes (/api/board, /api/tasks/:id).
+ * Returns true if the request was handled by this module.
+ */
+export async function handleWebUiRequest(req, res, url, { config, authStore, board, audit, sendJson }) {
+  const pathname = url.pathname;
+
+  const isUiRoute = pathname === "/ui" || pathname.startsWith("/ui/");
+  const isBoardApi = pathname === "/api/board";
+  const isTaskApi = pathname.startsWith("/api/tasks/");
+
+  if (!isUiRoute && !isBoardApi && !isTaskApi) {
+    return false;
+  }
+
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    methodNotAllowed(res, sendJson);
+    return true;
+  }
+
+  // 1. Static read-only WebUI assets (/ui, /ui/, /ui/<file>)
+  if (isUiRoute) {
+    const rawSubPath = pathname === "/ui" ? "/" : pathname.slice("/ui".length);
+    const resolved = resolveStaticAsset(rawSubPath);
+    if (resolved.status !== 200) {
+      sendJson(res, resolved.status, { error: resolved.error }, SECURITY_HEADERS);
+      return true;
+    }
+    const body = fs.readFileSync(resolved.filePath);
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      "Content-Type": resolved.contentType,
+      "Content-Length": body.byteLength,
+    });
+    if (req.method === "HEAD") {
+      res.end();
+    } else {
+      res.end(body);
+    }
+    return true;
+  }
+
+  // 2. Read-only authenticated API routes (/api/board, /api/tasks/:id)
+  const verified = requireBearerAuth(req, res, { config, authStore, audit, sendJson, pathname });
+  if (!verified) return true;
+
+  if (!board) {
+    sendJson(
+      res,
+      503,
+      { error: "collaboration_disabled", message: "Collaboration board is not enabled." },
+      SECURITY_HEADERS,
+    );
+    return true;
+  }
+
+  let who;
+  try {
+    who = actor(verified.clientId);
+  } catch {
+    who = null;
+  }
+
+  if (isBoardApi) {
+    const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+    const stateFilter = (url.searchParams.get("state") ?? "").trim().toLowerCase();
+    const priorityFilter = (url.searchParams.get("priority") ?? "").trim().toLowerCase();
+
+    const allTasks = loadAllBoardTasks(board, who);
+    const summary = buildSummary(allTasks);
+
+    const filtered = allTasks.filter((task) => {
+      if (stateFilter && VALID_STATES.has(stateFilter) && task.state !== stateFilter) return false;
+      if (priorityFilter && VALID_PRIORITIES.has(priorityFilter) && task.priority !== priorityFilter) return false;
+      if (q) {
+        const haystack = [
+          task.id,
+          task.title,
+          task.owner ?? "",
+          task.state,
+          task.priority,
+          ...(task.fileScope ?? []),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+
+    sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        readOnly: true,
+        generatedAt: new Date().toISOString(),
+        you: who,
+        summary,
+        filters: {
+          q: q ? sanitizeText(url.searchParams.get("q").trim()) : "",
+          state: stateFilter && VALID_STATES.has(stateFilter) ? stateFilter : "",
+          priority: priorityFilter && VALID_PRIORITIES.has(priorityFilter) ? priorityFilter : "",
+        },
+        tasks: filtered,
+      },
+      SECURITY_HEADERS,
+    );
+    return true;
+  }
+
+  // GET /api/tasks/:id
+  const rawId = pathname.slice("/api/tasks/".length);
+  let taskId;
+  try {
+    taskId = decodeURIComponent(rawId);
+  } catch {
+    sendJson(res, 400, { error: "invalid_task_id", message: "Malformed task ID." }, SECURITY_HEADERS);
+    return true;
+  }
+  if (!UUID_RE.test(taskId)) {
+    sendJson(res, 400, { error: "invalid_task_id", message: "Task ID must be a valid UUID." }, SECURITY_HEADERS);
+    return true;
+  }
+
+  try {
+    const inspected = board.inspect(taskId);
+    sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        readOnly: true,
+        task: sanitizeTaskDetail(inspected),
+      },
+      SECURITY_HEADERS,
+    );
+  } catch (err) {
+    if (err?.message === "Task not found") {
+      sendJson(res, 404, { error: "task_not_found", message: "Task not found." }, SECURITY_HEADERS);
+      return true;
+    }
+    throw err;
+  }
+  return true;
+}
