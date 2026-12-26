@@ -12,7 +12,7 @@ import {
   verifyProcessRecordStopped,
 } from "./lease-guard.mjs";
 import { routeOptions } from "./spec.mjs";
-import { quotaStatus } from "./usage.mjs";
+import { detectCodexAccountKey, quotaStatus } from "./usage.mjs";
 
 export class ProcessTracker {
   constructor({ store = null, inspector = null, clock = Date.now } = {}) {
@@ -195,7 +195,7 @@ export class CollabIntegration {
     });
     this.getUsage = options.getUsage ?? (() => null);
     this.getCliStatus = options.getCliStatus ?? defaultCliStatus;
-    this.getAccountKey = options.getAccountKey ?? (() => "local-codex");
+    this.getAccountKey = options.getAccountKey ?? (() => detectCodexAccountKey());
 
     // Wire lifecycle hooks onto the Board instance
     board.checkpointHooks = this.checkpointHooks;
@@ -222,7 +222,8 @@ export class CollabIntegration {
 
   async _runtimeContext() {
     const cli = await this.getCliStatus();
-    const accountKey = cli === "available" ? await this.getAccountKey() : undefined;
+    const rawAccount = cli === "available" ? await this.getAccountKey() : undefined;
+    const accountKey = typeof rawAccount === "string" && rawAccount.trim() ? rawAccount.trim() : undefined;
     let models = [];
     if (cli === "available") {
       try {
@@ -490,7 +491,11 @@ export class CollabIntegration {
         };
       });
       const activeCount = this.board.db.prepare(
-        "SELECT count(*) AS count FROM fallback_queue WHERE state IN ('running', 'blocked')"
+        `SELECT count(*) AS count FROM fallback_queue q
+         JOIN tasks t ON t.id = q.task
+         WHERE q.state IN ('running', 'blocked')
+           AND json_extract(t.body, '$.owner') = q.owner
+           AND json_extract(t.body, '$.state') NOT IN ('done', 'cancelled', 'open')`
       ).get().count;
       return {
         you: who,
@@ -519,13 +524,32 @@ export class CollabIntegration {
         id: args.id,
         rev: args.rev,
         executionStopped: args.executionStopped === true,
-        worktreeReviewed: args.worktreeReviewed === true
+        worktreeReviewed: args.worktreeReviewed === true,
+        ...(args.nextAction !== undefined ? { nextAction: args.nextAction } : {})
       });
     }
     if (action === "poll") {
+      const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+      if (!prompt) {
+        const current = this.fallback.status(auth, { id: args.id, rev: args.rev });
+        return {
+          dispatched: false,
+          promptRequired: true,
+          reason: "prompt_required_for_dispatch",
+          fallback: current
+        };
+      }
       const context = await this._runtimeContext();
+      if (context.cli === "available" && !context.accountKey) {
+        const current = this.fallback.status(auth, { id: args.id, rev: args.rev });
+        return {
+          dispatched: false,
+          reason: "cli_account_unverifiable",
+          fallback: { ...current, accountStatus: "unknown" }
+        };
+      }
       const decision = this.fallback.poll(auth, { id: args.id, rev: args.rev }, context);
-      if (decision.dispatch && args.prompt?.trim()) {
+      if (decision.dispatch) {
         try {
           const routed = await this.board.route(who, {
             id: args.id,
@@ -534,7 +558,7 @@ export class CollabIntegration {
             model: decision.dispatch.model,
             effort: decision.dispatch.effort,
             reason: args.reason ?? "Fallback retry dispatch",
-            prompt: args.prompt,
+            prompt,
             _fallback: { auth, lease: decision.dispatch.lease, fallback: this.fallback }
           });
           return { ...routed, dispatched: true, fallback: decision };
@@ -552,7 +576,7 @@ export class CollabIntegration {
           throw err;
         }
       }
-      return { dispatched: Boolean(decision.dispatch), fallback: decision };
+      return { dispatched: false, fallback: decision };
     }
 
     throw Error("Invalid queue action");
@@ -562,16 +586,21 @@ export class CollabIntegration {
     actorFromAuth(authOrClientId);
     const now = this.board.clock();
     const cli = await this.getCliStatus();
-    const accountKey = cli === "available" ? await this.getAccountKey() : null;
+    const rawAccount = cli === "available" ? await this.getAccountKey() : null;
+    const accountKey = typeof rawAccount === "string" && rawAccount.trim() ? rawAccount.trim() : null;
     const rawObservation = accountKey ? await this.getUsage(accountKey) : null;
     const quota = quotaStatus(rawObservation, accountKey, now);
     const counts = this.board.db.prepare(`SELECT
-      SUM(CASE WHEN state='waiting' THEN 1 ELSE 0 END) AS waiting,
-      SUM(CASE WHEN state='blocked' THEN 1 ELSE 0 END) AS blocked,
-      SUM(CASE WHEN state='running' THEN 1 ELSE 0 END) AS running
-      FROM fallback_queue`).get();
+      SUM(CASE WHEN q.state='waiting' THEN 1 ELSE 0 END) AS waiting,
+      SUM(CASE WHEN q.state='blocked' THEN 1 ELSE 0 END) AS blocked,
+      SUM(CASE WHEN q.state='running' THEN 1 ELSE 0 END) AS running
+      FROM fallback_queue q
+      JOIN tasks t ON t.id = q.task
+      WHERE json_extract(t.body, '$.owner') = q.owner
+        AND json_extract(t.body, '$.state') NOT IN ('done', 'cancelled', 'open')`).get();
     return {
       status: quota.status,
+      accountVerified: Boolean(accountKey),
       quota,
       cli,
       activeJobs: this.board.jobs.size,
@@ -603,6 +632,18 @@ export class CollabIntegration {
     // Complex Codex route goes through restricted Fallback to prevent duplicate execution
     // and handle quota exhaustion / unavailable CLI / unavailable model safely.
     const context = await this._runtimeContext();
+    if (context.cli === "available" && !context.accountKey) {
+      return {
+        id: task.id,
+        rev: task.rev,
+        state: task.state,
+        dispatched: false,
+        fallback: {
+          state: "unknown",
+          reason: "cli_account_unverifiable"
+        }
+      };
+    }
     const difficulty = deriveDifficulty(effort, args.difficulty);
     const decision = this.fallback.start(auth, {
       id: args.id,

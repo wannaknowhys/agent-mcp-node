@@ -139,6 +139,7 @@ export function registerCollaboration(board, server, register, audit, authContex
       limit: z.number().int().min(1).max(100).optional(),
       executionStopped: z.boolean().optional(),
       worktreeReviewed: z.boolean().optional(),
+      nextAction: z.enum(["stop", "wait", "evaluate_mcp"]).optional(),
       prompt: z.string().max(24000).optional(),
       reason: z.string().trim().min(1).max(500).optional()
     },

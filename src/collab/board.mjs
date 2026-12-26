@@ -99,6 +99,11 @@ export class Board {
           });
         }
       }
+      if (action === "handoff" || action === "complete" || action === "cancel" || action === "takeover") {
+        try {
+          this.db.prepare("DELETE FROM fallback_queue WHERE task=?").run(next.id.toLowerCase());
+        } catch { /* fallback_queue table may not be initialized yet */ }
+      }
       this.db.exec("COMMIT");
       return next;
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
@@ -202,7 +207,7 @@ export class Board {
     }
     if (t.owner!==who) throw Error("Only the current assignee can change this task");
     if (action==="cancel" && t.state==="running") {
-      this.jobs.get(id)?.abort();
+      this.jobs.get(id)?.abort(new ExecutionFailure("cancelled", { notStarted: false }));
       this.checkpointHooks?.onInterrupt?.({ task: t, reason: "cancelled_by_owner" });
       return {id,state:"stopping"};
     }
@@ -255,7 +260,11 @@ export class Board {
     const controller=new AbortController();
     const next=this.save(t,who,"delegate",{state:"running",route,model,effort,result:null},reason);
     this.jobs.set(id,controller);
-    const timer=setTimeout(()=>controller.abort(),this.timeout);
+    let timedOut = false;
+    const timer=setTimeout(()=>{
+      timedOut = true;
+      controller.abort(new ExecutionFailure("timeout", { notStarted: false }));
+    },this.timeout);
     controller.signal.addEventListener("abort",()=>clearTimeout(timer),{once:true});
     let lastHeartbeatAt = this.clock();
     const minBeatInterval = Math.min(30000, Math.max(1, Math.floor(this.leaseMs / 4)));
@@ -359,8 +368,18 @@ export class Board {
         ? this.run(payload, controller.signal, undefined, undefined, runnerHooks)
         : this.run(payload, controller.signal, runnerHooks);
     })
-      .then(result=>controller.signal.aborted ? finish("stopped",null) : finish("review",result),
-        err=>finish(controller.signal.aborted?"stopped":"failed","Inspect worktree. Check sandbox, login, quota and model. No automatic retry.",err))
+      .then(
+        result => timedOut
+          ? finish("failed", "Execution timed out. Inspect worktree before retry.", new ExecutionFailure("timeout", { notStarted: false }))
+          : controller.signal.aborted
+            ? finish("stopped", null, new ExecutionFailure("cancelled", { notStarted: false }))
+            : finish("review", result),
+        err => timedOut
+          ? finish("failed", "Execution timed out. Inspect worktree before retry.", new ExecutionFailure("timeout", { notStarted: false }))
+          : controller.signal.aborted
+            ? finish("stopped", null, new ExecutionFailure("cancelled", { notStarted: false }))
+            : finish("failed", "Inspect worktree. Check sandbox, login, quota and model. No automatic retry.", err)
+      )
       .catch(()=>console.error("Collaboration board failed to persist task outcome",id));
     return next;
   }

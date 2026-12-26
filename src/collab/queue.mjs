@@ -21,12 +21,21 @@ export class FallbackQueue {
     this.write = db.prepare(`INSERT INTO fallback_queue VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(task) DO UPDATE SET owner=excluded.owner, state=excluded.state,
       due=excluded.due, body=excluded.body`);
-    this.active = db.prepare("SELECT count(*) AS count FROM fallback_queue WHERE state IN ('running', 'blocked')");
+    this.active = db.prepare(`SELECT count(*) AS count
+      FROM fallback_queue q JOIN tasks t ON t.id=q.task
+      WHERE q.state IN ('running', 'blocked')
+        AND json_extract(t.body,'$.owner')=q.owner
+        AND json_extract(t.body,'$.state') IN ('claimed','running','failed','stopped','interrupted','review')`);
     this.waiting = db.prepare(`SELECT q.task AS id, t.rev, q.due AS retryAt
       FROM fallback_queue q JOIN tasks t ON t.id=q.task
       WHERE q.owner=? AND json_extract(t.body,'$.owner')=q.owner
         AND json_extract(t.body,'$.state') IN ('claimed','running','failed','stopped','interrupted','review')
         AND q.state='waiting' AND q.due<=? ORDER BY q.due, q.task LIMIT ?`);
+  }
+
+  deleteForTask(id) {
+    if (typeof id !== "string" || !taskIdPattern.test(id)) return 0;
+    return this.db.prepare("DELETE FROM fallback_queue WHERE task=?").run(id.toLowerCase()).changes;
   }
 
   forTask(auth, {id, rev}, change) {

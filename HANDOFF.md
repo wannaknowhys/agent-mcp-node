@@ -1,5 +1,22 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-26 | Fallback 队列一致性与额度故障恢复修复（任务 c6a99982）
+
+- **基线与分支说明**：
+  - 在独立任务 Worktree `collab/c6a99982-680d-4e09-8c87-8ae351f0747a` 内开发，基于包含 `acd29f5` 与前置任务 1 修复（`150f9db`）的基线直接通过 MCP 完成开发、测试与提交（未走本地 Codex）。仅修改 `fileScope` 内文件，未自动合并至主分支、未推送、未部署或重启在线服务。
+- **审查问题复现与修复证据**：
+  - **无 prompt 轮询幽灵派发**：原 `src/collab/integration.mjs` 的 `queue(action="poll")` 先调用 `fallback.poll()` 将队列占位推进为 `running`，再判断 `args.prompt?.trim()`，导致无有效 prompt 时仍返回 `dispatched: true`、队列占满 `running` 槽位而实际 `board.jobs.size === 0`。修复后在调用 `fallback.poll()` 前先校验非空 `prompt`，无有效 prompt 直接返回 `{ dispatched: false, promptRequired: true, reason: "prompt_required_for_dispatch", fallback }`，不修改队列状态、不占用并发名额；仅在 `board.route()` 真实启动成功后返回 `dispatched: true`，启动失败自动以 `notStarted: true` 回收；若发生 `poll` 与 `route` 之间的进程崩溃导致孤儿 `running` 项，重启后可通过 `reconcile` 安全回收。
+  - **已启动 CLI 额度耗尽恢复闭环**：原实现中真实已启动 CLI 遇到额度耗尽进入 `blocked` 后，`reconcile` 只能转 `stopped`，缺少受控恢复路径。修复后在 `src/collab/fallback.mjs` 与 `src/collab/tools.mjs` 中保留 `blocked` 时的 `retryAt`，并为 `collab_queue(action="reconcile")` 增加可选参数 `nextAction`（`"stop" | "wait" | "evaluate_mcp"`，默认 `"stop"` 保持向后兼容）：在确认停工（`executionStopped: true`）且检查工作树（`worktreeReviewed: true`）后，可重试类别（`quota`/`model_unavailable`/`timeout`/`network`）支持转入有界退避 `waiting`（等待权威新额度观测后经显式带 `prompt` 的 `poll` 恢复执行，绝不重复派发）或转 `evaluate_mcp`（严格遵守用户固定的 `execution`/`model`/`reasoningEffort` 限制，固定 `codex` 时回退 `stopped` + `user_restrictions`）。
+  - **超时与用户取消分类分离**：原 `src/collab/board.mjs` 仅以 `controller.signal.aborted` 判定 `stopped`，导致运行超时被误判为 `cancelled`/`stopped`。修复后独立追踪 `timedOut` 标志并传递 `ExecutionFailure("timeout", { notStarted: false })`，超时统一落盘为任务状态 `failed` + 队列分类 `timeout`；用户主动取消运行任务传递 `ExecutionFailure("cancelled", { notStarted: false })`，明确区分 `timeout`、`cancelled`、`cli_unavailable`、`quota`、`model_unavailable`、`network`、`execution_failed` 七类异常。
+  - **可验证 CLI 账号身份与真实额度绑定**：在 `src/collab/usage.mjs` 新增 `detectCodexAccountKey()`，从 `$CODEX_HOME/auth.json` 或 `~/.codex/auth.json` 中提取非敏感账号标识声明（`chatgpt_account_id`/`account_id`/`sub`/`email`）并生成确定性 SHA-256 指纹（`codex_acct_<24-hex>`），不暴露原始令牌或邮箱；缺失或不可核验时返回 `null`。移除 `integration.mjs` 中硬编码的 `"local-codex"`，无法核验账号时 `collab_usage` 明确返回 `status: "unknown", accountVerified: false`，复杂路由返回 `dispatched: false, fallback: { state: "unknown", reason: "cli_account_unverifiable" }`；不从模型目录伪造额度，发现账号变化直接拒绝且不自动切换账户。
+  - **过期队列清理与并发名额一致性**：`src/collab/queue.mjs` 的 `active` 计数与 `integration.mjs` 的 `queue(list)`/`usage()` 统计均关联 `tasks` 表仅计入当前 `owner` 且非终态（`done`/`cancelled`/`open`）的活跃占位；`Board.save` 在 `complete`/`handoff`/`takeover`/`cancel` 事务内原子清理该任务的过期 `fallback_queue` 记录，防止已结束或已移交任务永久占用 3 个并发名额。
+- **风险与边界说明**：
+  - 本地 Codex CLI 无公开稳定的实时剩余额度查询接口时，`collab_usage` 与 `fallback` 严格保持 `unknown`，需由可信观测源写入 60 秒内同账号权威额度观测后方可恢复额度等待队列；不引入后台静默重跑或自动换号。
+- **测试证据**：
+  - 新增 `test/collab-fallback-recovery.test.mjs` 7 项专项测试全部通过，覆盖无 prompt 轮询不占位、并发轮询唯一派发、崩溃重启孤儿 `running` 协调、已启动 CLI 额度耗尽经 `reconcile(wait)` + 有界退避 + 权威新额度 `poll` 恢复、固定策略尊重、超时与取消精确分类、可验证 CLI 账号指纹与防自动换号、`complete`/`handoff`/`takeover`/`cancel` 自动清理并发槽位，以及双 OAuth 客户端 HTTP `/mcp` 回环验证。
+  - 完整 `npm test` 结果：**共 99 项，96 通过、0 失败、3 跳过**（3 项跳过为 `test/admin-controller.test.mjs` 既有 native ping-only 控制器构建用例，因 Worktree 未构建原生二进制）。
+  - 本修复提交见本分支最新提交（`git log -1 --oneline`）。
+
 ## 2026-12-26 | Lease 安全接管与任务目录写入保护修复（任务 5a10babf）
 
 - **基线与分支说明**：

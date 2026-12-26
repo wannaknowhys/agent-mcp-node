@@ -160,7 +160,7 @@ export class Fallback {
       if (outcome === "success") return transition(entry, {state: "succeeded", kind: undefined});
       const {kind, notStarted, retryAt} = classifyExecutionFailure(error);
       const spec = taskSpec(task);
-      if (!notStarted) return transition(entry, {state: "blocked", kind, reason: "execution_unknown"});
+      if (!notStarted) return transition(entry, {state: "blocked", kind, retryAt, reason: "execution_unknown"});
       if (kind === "cli_unavailable") return cliUnavailable(entry, spec);
       if (kind === "cancelled" || kind === "execution_failed") return transition(entry, {state: "stopped", kind});
       if (kind === "model_unavailable" && spec.model !== "auto") {
@@ -230,16 +230,53 @@ export class Fallback {
   }
 
   // Operations staff must verify the original execution stopped and the
-  // assignee reviewed the worktree. This releases capacity without replay.
+  // assignee reviewed the worktree. Releases capacity without duplicate replay,
+  // and optionally transitions retryable failures to bounded waiting or MCP evaluation.
   reconcile(auth, request) {
-    fields(request, ["id", "rev", "executionStopped", "worktreeReviewed"]);
+    fields(request, ["id", "rev", "executionStopped", "worktreeReviewed", "nextAction"]);
     if (request.executionStopped !== true || request.worktreeReviewed !== true) {
       throw Error("Confirm execution stopped and worktree reviewed");
     }
+    const nextAction = request.nextAction ?? "stop";
+    if (!["stop", "wait", "evaluate_mcp"].includes(nextAction)) {
+      throw Error("Invalid reconcile nextAction");
+    }
     return this.queue.forTask(auth, request, (task, entry) => {
-      const interrupted = ["interrupted", "failed", "stopped", "review"].includes(task.state);
-      if (entry?.state !== "blocked" && !(entry?.state === "running" && interrupted)) {
+      const recoverable = ["claimed", "interrupted", "failed", "stopped", "review"].includes(task.state);
+      if (entry?.state !== "blocked" && !(entry?.state === "running" && recoverable)) {
         throw Error("Task has no recoverable execution");
+      }
+      const spec = taskSpec(task);
+      if (nextAction === "evaluate_mcp") {
+        return cliUnavailable(entry, spec);
+      }
+      if (nextAction === "wait") {
+        const kind = entry.kind ?? "execution_failed";
+        if (spec.execution === "mcp") {
+          return cliUnavailable(entry, spec);
+        }
+        if (kind === "cli_unavailable") {
+          return cliUnavailable(entry, spec);
+        }
+        if (kind === "cancelled" || kind === "execution_failed") {
+          return transition(entry, {state: "stopped", kind, reason: "manually_reconciled"});
+        }
+        if (kind === "model_unavailable" && spec.model !== "auto") {
+          return transition(entry, {state: "stopped", kind, reason: "user_restrictions"});
+        }
+        if (entry.attempt > this.maxRetries) {
+          return transition(entry, {state: "stopped", kind, reason: "retry_limit"});
+        }
+        const delay = Math.min(this.maxDelayMs, this.baseDelayMs * 2 ** Math.max(0, entry.attempt - 1));
+        const now = this.time();
+        return transition(entry, {
+          state: "waiting",
+          kind,
+          reason: "reconciled_for_retry",
+          retryAt: Math.max(now + delay, entry.retryAt ?? 0),
+          quotaSince: kind === "quota" ? now : entry.quotaSince,
+          excluded: kind === "model_unavailable" ? [...entry.excluded, entry.model] : entry.excluded,
+        });
       }
       return transition(entry, {state: "stopped", reason: "manually_reconciled"});
     });
