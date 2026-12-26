@@ -56,14 +56,31 @@ health/readyz 也绝不启动浏览器，按需启动。
 
 配置（`config/server.json`，见 `config/server.example.json`）：
 `browser_enabled`（默认 true）、`browser_mode`
-（`persistent`|`ephemeral`）、`browser_channel`（空 = 托管 Chromium）、
-`browser_headless`、`browser_profile`、`browser_data_dir`（空 =
-`<dataDir>/browser`，含 `profiles/`、`downloads/`、`sessions/`、`traces/`、
-`staging/`）、会话/tab/在途上限与超时、`browser_max_download_bytes`
+（`persistent`|`ephemeral`，默认 `persistent`）、`browser_channel`（空 = 托管
+Chromium；设为 `chrome`/`msedge` 使用已安装浏览器）、`browser_headless`
+（默认 `false`）、`browser_profile`（默认 `default`）、`browser_data_dir`
+（空 = `<dataDir>/browser`，含 `profiles/`、`downloads/`、`sessions/`、
+`traces/`、`staging/`）、会话/tab/在途上限与超时、`browser_max_download_bytes`
 （0 = 继承 `transfer_max_file_bytes`）。上传/下载经工作区与协作
 lease/in-flight 守卫，绝不覆盖已有目标文件。
 
-可选 CDP 连接（`browser` `op="connect"`，PW-05）：在 `config/server.json` 中通过
+已登录账号复用流程（默认推荐——原生 `persistent` 模式）：
+1. 运行 `node scripts/install-browser.mjs --check` 查看可用浏览器；可将
+   `browser_channel` 设为 `chrome`/`msedge`，或显式运行
+   `node scripts/install-browser.mjs --install` 安装托管 Chromium。
+2. 运行一次性 headed 登录辅助脚本：
+   `node scripts/browser-login.mjs --profile default --url https://example.com`
+   （支持 `--channel`、`--config`、`--data-dir`、`--dry-run`；绝不触碰用户
+   自己的默认浏览器 profile）。在弹出的窗口中完成登录，然后干净关闭窗口
+   （或按 Ctrl+C）以释放 profile 锁。
+3. 后续由 MCP 通过 `browser` `op="launch"`（`mode="persistent"`）按需启动并
+   复用该专用 profile。调用 `browser` `op="status"` 可查看非敏感元数据
+   （`defaultProfile`、`profilesDir` 及磁盘已有 `profiles` 名称列表，不读取
+   cookie 或浏览器数据）。若登录窗口或残留进程仍占用该 profile，`launch`
+   会返回结构化 `SESSION_CONFLICT` 错误并提示关闭占用进程。
+
+可选 CDP 连接兼容方案（`browser` `op="connect"`，PW-05——仅在确有外部
+loopback 调试会话时使用）：在 `config/server.json` 中通过
 `browser_cdp_endpoints`（例如 `{"dev-chrome": "http://127.0.0.1:9222"}`）和
 `browser_cdp_timeout_ms`（默认 `10000`）显式配置本机 loopback 调试端点。仅接受
 `127.0.0.1`、`localhost` 或 `::1` 且不含内嵌凭据的 URL。服务绝不自动开启调试端口，

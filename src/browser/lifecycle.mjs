@@ -40,6 +40,7 @@ export const DEFAULT_BROWSER_LIMITS = Object.freeze({
 });
 
 const PROFILE_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const PROFILE_LOCK_RE = /SingletonLock|ProcessSingleton|profile\b.{0,24}\bin use|user data directory\b.{0,24}\bin use|locked by another|Opening in existing browser session|already running.*user.?data/i;
 const ALLOWED_MODES = new Set(["persistent", "ephemeral"]);
 const ALLOWED_CHANNELS = new Set(["chrome", "msedge"]);
 const SENSITIVE_QUERY_KEYS = new Set([
@@ -185,6 +186,48 @@ export function sanitizeProfileName(value, fallback) {
     );
   }
   return str;
+}
+
+/**
+ * Returns true when an error from Playwright/Chromium indicates a persistent
+ * profile directory is already locked by another browser process.
+ */
+export function isProfileLockError(err) {
+  if (!err) return false;
+  const msg = String(err?.message ?? err);
+  return PROFILE_LOCK_RE.test(msg);
+}
+
+/**
+ * Lists valid persistent profile directory names without reading any files
+ * (cookies, history, storage) inside them.
+ */
+export function listPersistentProfiles(profilesDir, { fs = nodeFs } = {}) {
+  if (!profilesDir || typeof profilesDir !== "string") return [];
+  try {
+    if (!fs.existsSync(profilesDir)) return [];
+    const entries = fs.readdirSync(profilesDir, { withFileTypes: true });
+    const names = [];
+    for (const entry of entries) {
+      const name = typeof entry === "string" ? entry : entry?.name;
+      if (!name || !PROFILE_NAME_RE.test(name) || name === "." || name === ".." || name.includes("..")) {
+        continue;
+      }
+      const isDir = typeof entry?.isDirectory === "function"
+        ? entry.isDirectory()
+        : (() => {
+            try {
+              return fs.statSync(path.join(profilesDir, name)).isDirectory();
+            } catch {
+              return false;
+            }
+          })();
+      if (isDir) names.push(name);
+    }
+    return names.sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
 }
 
 export function normalizeLaunchOptions(params = {}, cfg) {

@@ -283,6 +283,52 @@ test("BrowserManager rejects new ops while draining and recovers crash metadata 
   }
 });
 
+test("BrowserManager maps external persistent profile lock errors to SESSION_CONFLICT and exposes profile metadata in status()", async () => {
+  const tmpDir = makeTempDir("pw06-lock-");
+  const profilesDir = path.join(tmpDir, "data", "browser", "profiles");
+  fs.mkdirSync(path.join(profilesDir, "saved-b"), { recursive: true });
+  fs.mkdirSync(path.join(profilesDir, "saved-a"), { recursive: true });
+  fs.writeFileSync(path.join(profilesDir, "not-a-dir.txt"), "ignored", "utf8");
+
+  const lockPlaywright = {
+    version: "1.66.1-fake",
+    chromium: {
+      executablePath: () => process.execPath,
+      launchPersistentContext: async () => {
+        throw new Error("Failed to create a ProcessSingleton for your profile directory (SingletonLock).");
+      },
+    },
+  };
+
+  const manager = new BrowserManager({
+    config: { work_dir: tmpDir, browser: { defaultProfile: "saved-a" } },
+    playwright: lockPlaywright,
+  });
+
+  try {
+    const st = manager.status();
+    assert.equal(st.defaultProfile, "saved-a");
+    assert.equal(st.profilesDir, profilesDir);
+    assert.deepEqual(st.profiles, ["saved-a", "saved-b"]);
+
+    await assert.rejects(
+      () => manager.dispatchLifecycle("launch", { mode: "persistent", profile: "saved-a", headless: true }),
+      (err) => {
+        assert.equal(err.code, ERROR_CODES.SESSION_CONFLICT);
+        assert.equal(err.retryable, false);
+        assert.match(err.message, /saved-a/);
+        assert.match(err.message, /Close the process/i);
+        return true;
+      },
+    );
+
+    // Reservation must be released after lock failure so manager returns to IDLE.
+    assert.equal(manager.status().state, BROWSER_STATES.IDLE);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("Real isolated browser smoke test (headless channel fallback if managed Chromium unavailable)", async (t) => {
   const tmpDir = makeTempDir("pw01-real-");
   const manager = new BrowserManager({

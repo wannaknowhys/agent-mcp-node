@@ -9,6 +9,8 @@ import {
   createOperationGuard,
   createRecoveryMetadataStore,
   detectBrowserCapabilities,
+  isProfileLockError,
+  listPersistentProfiles,
   normalizeLaunchOptions,
   normalizeTimeoutMs,
   resolveBrowserConfig,
@@ -423,11 +425,15 @@ export class BrowserManager {
     }
 
     const tabs = this.tabRegistry.list(sessionId ? { sessionId } : {}).map((t) => this._enrichTabSummary(t));
+    const profiles = listPersistentProfiles(this.config.profilesDir, { fs: this.fs });
     return {
       state: this.state,
       enabled: this.config.enabled,
       draining: this.draining,
       defaultMode: this.config.defaultMode,
+      defaultProfile: this.config.defaultProfile,
+      profilesDir: this.config.profilesDir,
+      profiles,
       defaultHeadless: this.config.defaultHeadless,
       version: this.playwrightModule?.version ?? null,
       capabilities: {
@@ -522,7 +528,18 @@ export class BrowserManager {
           if (!this.fs.existsSync(opts.profileDir)) {
             this.fs.mkdirSync(opts.profileDir, { recursive: true });
           }
-          context = await playwright.chromium.launchPersistentContext(opts.profileDir, launchArgs);
+          try {
+            context = await playwright.chromium.launchPersistentContext(opts.profileDir, launchArgs);
+          } catch (err) {
+            if (isProfileLockError(err)) {
+              throw new BrowserError(
+                ERROR_CODES.SESSION_CONFLICT,
+                `Persistent profile "${opts.profile}" is locked or already in use by another browser process (for example, an open login helper window or stray browser process). Close the process using this profile and retry.`,
+                { retryable: false, cause: err },
+              );
+            }
+            throw err;
+          }
         } else {
           browser = await playwright.chromium.launch(launchArgs);
           context = await browser.newContext();

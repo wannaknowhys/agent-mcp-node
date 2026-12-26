@@ -59,15 +59,34 @@ health/readyz; launch is on demand.
 
 Configuration (`config/server.json`, see `config/server.example.json`):
 `browser_enabled` (default true), `browser_mode`
-(`persistent`|`ephemeral`), `browser_channel` (empty = managed Chromium),
-`browser_headless`, `browser_profile`, `browser_data_dir` (empty =
-`<dataDir>/browser`, holding `profiles/`, `downloads/`, `sessions/`,
-`traces/`, `staging/`), session/tab/in-flight limits and timeouts, and
-`browser_max_download_bytes` (0 = inherit `transfer_max_file_bytes`).
-Downloads/uploads go through the workspace and collaboration lease/in-flight
-guards and never overwrite an existing destination.
+(`persistent`|`ephemeral`, default `persistent`), `browser_channel` (empty =
+managed Chromium; set `chrome` or `msedge` to use an installed browser),
+`browser_headless` (default `false`), `browser_profile` (default `default`),
+`browser_data_dir` (empty = `<dataDir>/browser`, holding `profiles/`,
+`downloads/`, `sessions/`, `traces/`, `staging/`), session/tab/in-flight limits
+and timeouts, and `browser_max_download_bytes` (0 = inherit
+`transfer_max_file_bytes`). Downloads/uploads go through the workspace and
+collaboration lease/in-flight guards and never overwrite an existing
+destination.
 
-Optional CDP attach (`browser` `op="connect"`, PW-05): configure explicit
+Saved-account workflow (recommended default — native `persistent` mode):
+1. Check usable browsers with `node scripts/install-browser.mjs --check`, and
+   either set `browser_channel` to `chrome`/`msedge` or install managed Chromium
+   explicitly via `node scripts/install-browser.mjs --install`.
+2. Run the one-time headed login helper against a dedicated profile:
+   `node scripts/browser-login.mjs --profile default --url https://example.com`
+   (supports `--channel`, `--config`, `--data-dir`, and `--dry-run`; never
+   touches your own browser profile). Sign in, then close the window cleanly
+   (or press Ctrl+C) so the profile lock is released.
+3. Let MCP launch and reuse that profile on demand via `browser`
+   `op="launch"` with `mode="persistent"`. Use `browser` `op="status"` to
+   inspect non-sensitive metadata (`defaultProfile`, `profilesDir`, and
+   existing `profiles` names; cookie/browser data is never read). If another
+   process or open login window still holds the profile lock, `launch` returns
+   a structured `SESSION_CONFLICT` error telling you which profile to close.
+
+Optional CDP attach fallback (`browser` `op="connect"`, PW-05 — only for an
+already-running external loopback debugging session): configure explicit
 loopback-only debugging endpoints in `config/server.json` via
 `browser_cdp_endpoints` (e.g. `{"dev-chrome": "http://127.0.0.1:9222"}`) and
 `browser_cdp_timeout_ms` (default `10000`). Only `127.0.0.1`, `localhost`, or

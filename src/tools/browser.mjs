@@ -590,9 +590,10 @@ export function registerBrowserTool(server, registerAuditedTool, {
     name: "browser",
     description:
       "Playwright browser automation in an isolated dedicated profile (never the user's own browser). " +
+      "Default saved-account workflow: native persistent mode (one-time headed login via `node scripts/browser-login.mjs`, then reuse via launch {mode:\"persistent\",profile?}). " +
       "Prefer snapshot + ref/selector ({role,name}|{label}|{placeholder}|{text}|{testId}|{css}, optional frame) over coordinates. " +
       "Lifecycle: launch {mode?:persistent|ephemeral,profile?,channel?:chrome|msedge,headless?} -> sessionId; " +
-      "connect {endpointId,timeoutMs?} (explicitly configured loopback CDP endpoint only; disconnect never kills external browser or closes user tabs); " +
+      "connect {endpointId,timeoutMs?} (optional fallback for explicitly configured loopback CDP endpoints only; disconnect never kills external browser or closes user tabs); " +
       "new-tab {sessionId,url?,taskId?} -> tabId; tabs/status/switch-tab/close-tab/handoff-tab {tabId,targetTaskId?}/close {sessionId}. " +
       "Page ops require explicit tabId: navigate/back/forward/reload, snapshot, find, extract, click, fill, type, press, select, hover, scroll, wait, check, uncheck, batch (<=12 same-tab steps). " +
       "Artifact ops require explicit tabId: screenshot (image/resource + JSON metadata), upload {paths}, download {ref|selector,destination?}, console, network, evaluate, trace-start, trace-stop. " +
