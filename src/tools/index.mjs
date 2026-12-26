@@ -28,8 +28,8 @@ export function registerAllTools(
   });
   const shellRunner = new ShellRunner(workspace);
   const dangerGuard = getSharedGuard({
-    enabled: config.dangerous_confirm !== false,
-    popupEnabled: config.dangerous_confirm_popup !== false,
+    enabled: config.dangerous_confirm === true,
+    popupEnabled: config.dangerous_confirm_popup === true,
     audit,
   });
 

@@ -3,9 +3,26 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { classifyDangerous, DangerousCommandGuard } from "../src/tools/confirm.mjs";
+import { DEFAULT_CONFIG, loadConfig } from "../src/config.mjs";
 
 const tick = () => new Promise((r) => setImmediate(r));
+
+test("config: dangerous confirmation defaults off without server.json", () => {
+  assert.equal(DEFAULT_CONFIG.dangerous_confirm, false);
+  assert.equal(DEFAULT_CONFIG.dangerous_confirm_popup, false);
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-config-"));
+  try {
+    const config = loadConfig({ rootDir, argv: [], env: {} });
+    assert.equal(config.dangerous_confirm, false);
+    assert.equal(config.dangerous_confirm_popup, false);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
 
 test("classify: dangerous commands are caught", () => {
   const dangerous = [
@@ -62,6 +79,7 @@ test("classify: read-only and mere mentions pass", () => {
 test("guard: first call blocked, confirm code executes exactly once", () => {
   const events = [];
   const guard = new DangerousCommandGuard({
+    enabled: true,
     popupEnabled: false,
     audit: { log: (e) => events.push(e) },
   });
@@ -91,6 +109,7 @@ test("guard: first call blocked, confirm code executes exactly once", () => {
 test("guard: popup approval allows re-call without code; popup deny voids", async () => {
   let approve = true;
   const guard = new DangerousCommandGuard({
+    enabled: true,
     popupEnabled: true,
     popupFn: async () => approve,
   });
@@ -112,6 +131,7 @@ test("guard: popup approval allows re-call without code; popup deny voids", asyn
 test("guard: expiry and disabled switch", () => {
   let t = 1_000_000;
   const guard = new DangerousCommandGuard({
+    enabled: true,
     popupEnabled: false,
     ttlMs: 60_000,
     now: () => t,
@@ -127,7 +147,7 @@ test("guard: expiry and disabled switch", () => {
 });
 
 test("guard: pending record is bound to client and exact command", () => {
-  const guard = new DangerousCommandGuard({ popupEnabled: false });
+  const guard = new DangerousCommandGuard({ enabled: true, popupEnabled: false });
   const cmd = "Remove-Item C:\\temp\\a.txt";
   const first = guard.check({ clientId: "c1", command: cmd });
   const code = first.text.match(/确认码：([A-Z2-9]{8})/)[1];
@@ -145,6 +165,7 @@ test("guard: pending record is bound to client and exact command", () => {
 test("guard: code approval closes only its own popup", async () => {
   const popups = [];
   const guard = new DangerousCommandGuard({
+    enabled: true,
     popupEnabled: true,
     popupFn: ({ onSpawn }) => {
       const rec = { pid: 1000 + popups.length, cancelled: 0 };
@@ -167,6 +188,7 @@ test("guard: code approval closes only its own popup", async () => {
 
 test("guard: popup approval voids the confirm code", async () => {
   const guard = new DangerousCommandGuard({
+    enabled: true,
     popupEnabled: true,
     popupFn: async () => true,
   });
@@ -184,6 +206,7 @@ test("guard: expiry closes the popup", async () => {
   let t = 2_000_000;
   let cancelled = 0;
   const guard = new DangerousCommandGuard({
+    enabled: true,
     popupEnabled: true,
     ttlMs: 60_000,
     now: () => t,

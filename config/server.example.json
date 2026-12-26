@@ -27,6 +27,6 @@
   "transfer_ttl_max_s": 7200,
   "transfer_ttl_margin": 1.5,
   "computer_controller": "",
-  "dangerous_confirm": true,
-  "dangerous_confirm_popup": true
+  "dangerous_confirm": false,
+  "dangerous_confirm_popup": false
 }

@@ -1,5 +1,10 @@
 # Personal Agent MCP 交接记录
 
+## 2026-12-25 | Dangerous confirmation defaults off
+
+- Owner decision stands: no dangerous-command confirmation. Online config/server.json already had dangerous_confirm/dangerous_confirm_popup=false, but code defaults were still true, so isolated test instances without server.json (e.g. worktree collab-security EncodedCommand fixture) popped real desktop confirm dialogs.
+- Fix: src/config.mjs DEFAULT_CONFIG and parseBool fallbacks now false; config/server.example.json now false; src/tools/index.mjs enables guard/popup only when config value === true. Re-enable explicitly via config/env true if ever wanted.
+- Tests: dangerous-confirm guard tests pass enabled:true explicitly (popup mocked/off, never a real desktop dialog); new regression test asserts defaults off without server.json.
 ## 2026-12-25 | 远程重启脚本 scripts/Restart-Mcp.ps1
 
 - **用途**：供 Muse / ChatGPT / Gemini 在还能连上 MCP 时远程触发重启。脚本以隐藏独立进程脱离 MCP 进程树运行，服务停掉、连接断开后仍能自动把服务拉回来；触发方只需在 shell 工具执行一行：
