@@ -1,10 +1,11 @@
 // Dangerous shell-command confirmation guard.
 //
-// A dangerous command is not executed on first call. The guard creates a
-// one-time pending record (bound to client_id + command hash, 5 minute TTL)
-// and returns a confirmation code the AI must show the user; re-calling with
+// When explicitly enabled, the guard blocks the first call to a matching
+// command and creates a one-time pending record (client, grant family,
+// resolved working directory and exact command, 5 minute TTL).
+// It returns a confirmation code the AI must show the user; re-calling with
 // confirm_code after user approval executes exactly once. In parallel a
-// desktop popup (Windows Forms, topmost, 120s auto-deny) lets the local user
+// legacy desktop popup (separately opted in on Windows) lets the local user
 // approve; after popup approval, re-calling the same command executes once.
 // Either channel approves. Audit events record only category + client_id,
 // never the command text.
@@ -128,8 +129,10 @@ export function classifyDangerous(command) {
   return null;
 }
 
-function hashCommand(clientId, command) {
-  return crypto.createHash("sha256").update(clientId + "\0" + command).digest("hex");
+function hashCommand(clientId, family, workdir, command) {
+  return crypto.createHash("sha256")
+    .update(JSON.stringify([clientId, family, workdir, command]))
+    .digest("hex");
 }
 
 function makeCode() {
@@ -255,26 +258,20 @@ export function showConfirmPopup({ summary, label, clientId, onSpawn = null }) {
 
 export class DangerousCommandGuard {
   constructor({
-    enabled = true,
-    popupEnabled = true,
+    enabled = false,
+    popupEnabled = false,
     ttlMs = CONFIRM_TTL_MS,
     audit = null,
     popupFn = showConfirmPopup,
     now = () => Date.now(),
   } = {}) {
     this.enabled = enabled;
-    this.popupEnabled = popupEnabled;
+    this.popupEnabled = enabled && popupEnabled;
     this.ttlMs = ttlMs;
     this.audit = audit;
     this.popupFn = popupFn;
     this.now = now;
     this.pending = new Map();
-  }
-
-  configure({ enabled, popupEnabled, audit } = {}) {
-    if (enabled !== undefined) this.enabled = enabled;
-    if (popupEnabled !== undefined) this.popupEnabled = popupEnabled;
-    if (audit !== undefined) this.audit = audit;
   }
 
   log(event, category, clientId) {
@@ -307,16 +304,16 @@ export class DangerousCommandGuard {
     }
   }
 
-  blockText(rec, command) {
+  blockText(rec, summary) {
     return [
       "⚠️ 危险操作已拦截，尚未执行。",
       `原因：${rec.label}（${rec.category}）`,
-      `命令摘要：${summarize(command)}`,
+      `命令摘要：${summary}`,
       `一次性确认码：${rec.code}（${Math.round(this.ttlMs / 60000)} 分钟内有效，只能用一次）`,
       "AI 必须先向用户展示上面的命令摘要和原因，取得用户明确批准后，",
-      "再带 confirm_code 参数重新调用同一条命令。不得自行批准。",
+      "再带 confirm_code 参数，在同一工作目录重新调用同一条命令。不得自行批准。",
       this.popupEnabled
-        ? "同时已在电脑桌面弹出确认框；用户在弹窗点「是」后，重新调用同一命令（可不带码）也会执行。"
+        ? "也可使用已启用的桌面确认框；用户在弹窗点「是」后，重新调用同一命令（可不带码）也会执行。"
         : "桌面弹窗确认当前已关闭，只能用确认码批准。",
     ].join("\n");
   }
@@ -324,14 +321,15 @@ export class DangerousCommandGuard {
   /**
    * Returns { allow: true } or { allow: false, text }.
    */
-  check({ clientId = "unknown", command, confirmCode = null }) {
+  check({ clientId = "unknown", family = null, workdir = null, command, confirmCode = null }) {
     if (!this.enabled) return { allow: true };
     const hit = classifyDangerous(command);
     if (!hit) return { allow: true };
 
     this.prune();
-    const key = hashCommand(clientId, command);
+    const key = hashCommand(clientId, family, workdir, command);
     const rec = this.pending.get(key);
+    const summary = workdir ? `${summarize(command)}\n工作目录：${summarize(workdir)}` : summarize(command);
 
     if (rec) {
       if (rec.approved) {
@@ -342,10 +340,10 @@ export class DangerousCommandGuard {
         return { allow: true };
       }
       if (confirmCode) {
-        const given = String(confirmCode).trim().toUpperCase();
+        const given = Buffer.from(String(confirmCode).trim().toUpperCase());
         const ok =
           given.length === rec.code.length &&
-          crypto.timingSafeEqual(Buffer.from(given), Buffer.from(rec.code));
+          crypto.timingSafeEqual(given, Buffer.from(rec.code));
         if (ok) {
           this.pending.delete(key);
           // Verbal/code approval: close the desktop popup still on screen.
@@ -369,7 +367,7 @@ export class DangerousCommandGuard {
         };
       }
       // Still pending (popup may be on screen): re-show the same code.
-      return { allow: false, text: this.blockText(rec, command) };
+      return { allow: false, text: this.blockText(rec, summary) };
     }
 
     if (confirmCode) {
@@ -399,7 +397,7 @@ export class DangerousCommandGuard {
     if (this.popupEnabled) {
       Promise.resolve(
         this.popupFn({
-          summary: summarize(command),
+          summary,
           label: hit.label,
           clientId,
           onSpawn: ({ pid, startedAt, cancel }) => {
@@ -430,18 +428,14 @@ export class DangerousCommandGuard {
         .catch(() => {});
     }
 
-    return { allow: false, text: this.blockText(fresh, command) };
+    return { allow: false, text: this.blockText(fresh, summary) };
   }
 }
 
-// Module-level singleton: the MCP server is rebuilt per request in stateless
-// mode, so pending confirmations must live outside registerAllTools.
-let sharedGuard = null;
-export function getSharedGuard(options = {}) {
-  if (!sharedGuard) {
-    sharedGuard = new DangerousCommandGuard(options);
-  } else {
-    sharedGuard.configure(options);
-  }
-  return sharedGuard;
+export function createDangerousCommandGuard(config, audit) {
+  return new DangerousCommandGuard({
+    enabled: config.dangerous_confirm === true,
+    popupEnabled: IS_WIN && config.dangerous_confirm_popup === true,
+    audit,
+  });
 }

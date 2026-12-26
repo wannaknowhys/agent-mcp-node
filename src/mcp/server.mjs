@@ -72,6 +72,7 @@ export function createMcpServer({
   controllerManager = null,
   board = null,
   browserRuntime = null,
+  dangerGuard = null,
 }) {
   const server = new McpServer(
     {
@@ -136,6 +137,7 @@ export function createMcpServer({
     controllerManager,
     board,
     browserRuntime,
+    dangerGuard,
   });
   server.browserRuntime = registered?.browserRuntime ?? browserRuntime;
 

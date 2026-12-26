@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { classifyDangerous, DangerousCommandGuard } from "../src/tools/confirm.mjs";
+import { classifyDangerous, createDangerousCommandGuard, DangerousCommandGuard } from "../src/tools/confirm.mjs";
 import { DEFAULT_CONFIG, loadConfig } from "../src/config.mjs";
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -91,6 +91,8 @@ test("guard: first call blocked, confirm code executes exactly once", () => {
   // Wrong code rejected, still pending.
   const wrong = guard.check({ clientId: "c1", command: cmd, confirmCode: "WRONG123" });
   assert.equal(wrong.allow, false);
+  const wrongUnicode = guard.check({ clientId: "c1", command: cmd, confirmCode: "Ａ".repeat(8) });
+  assert.equal(wrongUnicode.allow, false);
 
   // Correct code (case-insensitive) allows once.
   assert.equal(guard.check({ clientId: "c1", command: cmd, confirmCode: code.toLowerCase() }).allow, true);
@@ -146,20 +148,55 @@ test("guard: expiry and disabled switch", () => {
   assert.equal(off.check({ clientId: "c1", command: cmd }).allow, true);
 });
 
-test("guard: pending record is bound to client and exact command", () => {
+test("guard: pending record is bound to client, grant family, working directory and exact command", () => {
   const guard = new DangerousCommandGuard({ enabled: true, popupEnabled: false });
-  const cmd = "Remove-Item C:\\temp\\a.txt";
-  const first = guard.check({ clientId: "c1", command: cmd });
+  const call = { clientId: "c1", family: "grant-a", workdir: "/work/a", command: "Remove-Item a.txt" };
+  const first = guard.check(call);
   const code = first.text.match(/确认码：([A-Z2-9]{8})/)[1];
-  // Different client cannot spend c1's code.
-  assert.equal(guard.check({ clientId: "c2", command: cmd, confirmCode: code }).allow, false);
-  // Different command cannot spend it either.
-  assert.equal(
-    guard.check({ clientId: "c1", command: "Remove-Item C:\\temp\\b.txt", confirmCode: code }).allow,
-    false,
-  );
-  // Original still works.
-  assert.equal(guard.check({ clientId: "c1", command: cmd, confirmCode: code }).allow, true);
+  for (const changed of [
+    { clientId: "c2" },
+    { family: "grant-b" },
+    { family: null },
+    { workdir: "/work/b" },
+    { command: "Remove-Item b.txt" },
+  ]) {
+    const rejected = guard.check({ ...call, ...changed, confirmCode: code });
+    assert.match(rejected.text, /没有对应的待确认记录/);
+  }
+  assert.equal(guard.check({ ...call, confirmCode: code }).allow, true);
+});
+
+test("guard defaults to unrestricted execution even with the popup flag alone", () => {
+  const command = "Remove-Item case.txt";
+  const defaultGuard = new DangerousCommandGuard();
+  const popupOnly = createDangerousCommandGuard({ dangerous_confirm_popup: true });
+  for (const guard of [defaultGuard, popupOnly]) {
+    assert.equal(guard.enabled, false);
+    assert.equal(guard.popupEnabled, false);
+    assert.deepEqual(guard.check({ command }), { allow: true });
+    assert.equal(guard.pending.size, 0);
+  }
+});
+
+test("guard factory isolates policy, pending records and audit per instance", () => {
+  const events = [[], [], []];
+  const makeGuard = (config, index) => createDangerousCommandGuard(config, {
+    log: (event) => events[index].push(event.event),
+  });
+  const config = { dangerous_confirm: true };
+  const first = makeGuard(config, 0);
+  const second = makeGuard(config, 1);
+  const disabled = makeGuard({}, 2);
+  const call = { clientId: "c1", family: "grant-a", workdir: "/work", command: "Remove-Item a.txt" };
+  const [, code] = first.check(call).text.match(/确认码：([A-Z2-9]{8})/);
+  assert.equal(second.check({ ...call, confirmCode: code }).allow, false);
+  assert.equal(disabled.check(call).allow, true);
+  assert.equal(first.check({ ...call, confirmCode: code }).allow, true);
+  assert.deepEqual(events, [
+    ["dangerous_blocked", "dangerous_approved_code"],
+    ["dangerous_rejected_no_record"],
+    [],
+  ]);
 });
 
 test("guard: code approval closes only its own popup", async () => {

@@ -14,6 +14,7 @@ import { createReadinessReporter } from "../readiness.mjs";
 import { createShutdownCoordinator } from "../shutdown.mjs";
 import { handleWebUiRequest } from "../webui/routes.mjs";
 import { createBrowserRuntime } from "../tools/browser.mjs";
+import { createDangerousCommandGuard } from "../tools/confirm.mjs";
 
 function buildAllowedHosts(config) {
   const hosts = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -126,9 +127,10 @@ export function createHttpServer({
   browserRuntime = undefined,
 }) {
   const allowedHosts = buildAllowedHosts(config);
-  // Shared across stateless transports, scoped to this HTTP server.
   if (!config.public_url || config.public_url !== authStore.issuer) throw new Error("Invalid OAuth issuer");
   const workspace = new Workspace(config.work_dir, config.allow_outside_root);
+  // Keep pending confirmations across stateless calls to this server.
+  const dangerGuard = createDangerousCommandGuard(config, audit);
   // One shared guard instance binds uploads at issue time, registers them
   // in-flight, and revalidates lease generation synchronously at commit.
   const stagingRoot = path.join(config.dataDir, "transfer-staging");
@@ -331,6 +333,7 @@ export function createHttpServer({
             controllerManager: activeController,
             board,
             browserRuntime: activeBrowserRuntime,
+            dangerGuard,
           });
           const transport = new NodeStreamableHTTPServerTransport({
             sessionIdGenerator: undefined,

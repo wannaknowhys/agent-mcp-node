@@ -8,7 +8,7 @@ import { Workspace } from "./workspace.mjs";
 import { editTool, patchTool, readTool, writeTool } from "./files.mjs";
 import { globTool, grepTool } from "./search.mjs";
 import { ShellRunner } from "./shell.mjs";
-import { getSharedGuard } from "./confirm.mjs";
+import { createDangerousCommandGuard } from "./confirm.mjs";
 import { COMPUTER_OPS, runComputerOp } from "./computer.mjs";
 import { webfetchTool, websearchTool } from "./web.mjs";
 import { createBrowserRuntime, registerBrowserTool } from "./browser.mjs";
@@ -24,7 +24,7 @@ export function registerAllTools(
   registerAuditedTool,
   {
     config, audit, authContext = null, transferStore = null,
-    controllerManager = null, board = null, browserRuntime = null,
+    controllerManager = null, board = null, browserRuntime = null, dangerGuard = null,
   },
 ) {
   const activeBoard = board ?? authContext?.board ?? null;
@@ -42,11 +42,7 @@ export function registerAllTools(
   });
   runtime.bindDeps({ board: activeBoard, workspace, writeGuard, transferStore });
   const shellRunner = new ShellRunner(workspace, { inflightTracker: writeGuard });
-  const dangerGuard = getSharedGuard({
-    enabled: config.dangerous_confirm === true,
-    popupEnabled: config.dangerous_confirm_popup === true,
-    audit,
-  });
+  const commandGuard = dangerGuard ?? createDangerousCommandGuard(config, audit);
 
   const resolveCallAuth = (extra) => ({
     mode:
@@ -139,12 +135,20 @@ export function registerAllTools(
     name: "shell",
     description:
       "Execute a shell command in the workspace with timeout process-tree termination or detached background log mode. " +
-      "Dangerous commands (delete, format, shutdown, kill, registry, scheduled tasks, encoded/download execution, etc.) " +
-      "are blocked on first call and return a one-time confirm_code plus a desktop popup; show the summary to the user, " +
-      "get explicit approval, then re-call with confirm_code (or after popup approval) to execute exactly once.",
+      (commandGuard.enabled
+        ? "Commands matching the dangerous-command guard (such as delete, shutdown or format) are blocked on first call. " +
+          "Show the summary to the user, get explicit approval, then retry the same command in the same working directory with the one-time confirm_code." +
+          (commandGuard.popupEnabled
+            ? " Desktop confirmation is also enabled. After the user approves in the popup, retry without a code."
+            : "")
+        : "Dangerous-command confirmation is disabled."),
     inputSchema: {
       command: z.string().describe("Shell command to execute."),
-      workdir: z.string().optional().describe("Optional working directory inside workspace."),
+      workdir: z.string().optional().describe(
+        config.allow_outside_root
+          ? "Optional working directory. Relative paths start at the workspace root. Absolute paths outside the workspace are allowed."
+          : "Optional working directory inside the workspace.",
+      ),
       timeout: z
         .number()
         .int()
@@ -160,22 +164,28 @@ export function registerAllTools(
         .string()
         .optional()
         .describe(
-          "One-time confirmation code returned when a dangerous command was blocked. Only pass after the user explicitly approved the exact command.",
+          commandGuard.enabled
+            ? "One-time code returned by the guard. Pass it only after explicit user approval of the exact command and working directory."
+            : "Ignored while dangerous-command confirmation is disabled.",
         ),
     },
     authContext,
     handler: async (args, extra) => {
       const auth = resolveCallAuth(extra);
-      const clientId = auth.clientId;
-      const decision = dangerGuard.check({
-        clientId,
+      if (!commandGuard.enabled) return shellRunner.run(args, { auth });
+
+      const workdir = shellRunner.resolveWorkdir(args.workdir);
+      const decision = commandGuard.check({
+        clientId: auth.clientId,
+        family: auth.family,
+        workdir,
         command: args.command,
         confirmCode: args.confirm_code ?? null,
       });
       if (!decision.allow) {
         return { isError: true, content: [{ type: "text", text: decision.text }] };
       }
-      return shellRunner.run(args, { auth });
+      return shellRunner.run({ ...args, workdir }, { auth });
     },
   });
 
