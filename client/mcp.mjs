@@ -658,7 +658,7 @@ async function handleDownloadDir(target, remoteDir, localDir, opts) {
     "tools/call",
     {
       name: "glob",
-      arguments: { path: remoteDir, pattern: "**/*", hidden: true, limit: 1000 },
+      arguments: { path: remoteDir, pattern: "**/*", hidden: true, includeIgnored: true, limit: 1000 },
     },
     opts.timeoutMs,
   );
@@ -688,16 +688,35 @@ async function handleDownloadDir(target, remoteDir, localDir, opts) {
   }
 
   const seenDest = new Set();
-  const items = matched.map((m) => {
+  const excludePatterns = opts.exclude || [];
+  const items = [];
+  for (const m of matched) {
     const rel = resolveRelativeFromRemoteDir(remoteDir, m);
+    const baseName = rel.split("/").pop() || rel;
+    if (isExcluded(baseName, rel, excludePatterns)) continue;
     const dest = path.join(localDir, ...rel.split("/"));
     const normKey = path.resolve(dest).toLowerCase();
     if (seenDest.has(normKey)) {
       throw new Error(`Destination path collision while mapping '${m}' -> '${dest}'.`);
     }
     seenDest.add(normKey);
-    return { remotePath: m, localPath: dest };
-  });
+    items.push({ remotePath: m, localPath: dest });
+  }
+
+  if (items.length === 0) {
+    fs.mkdirSync(localDir, { recursive: true });
+    reportTransferOutcome({
+      direction: "download",
+      kind: "directory",
+      totalFiles: 0,
+      succeeded: 0,
+      totalBytes: 0,
+      failures: [],
+      localPath: localDir,
+      remotePath: remoteDir,
+    });
+    return;
+  }
 
   let succeeded = 0;
   let totalBytes = 0;
@@ -796,7 +815,7 @@ Usage:
   node mcp.mjs <target> <tool> [k=v ...] [k==rawstr ...] [k:=json ...] [k=@file ...] [--json '{...}']
   node mcp.mjs <target> computer <op> [k=v ...] [--out shot.png]
   node mcp.mjs <target> upload <localFileOrDir> <remotePath> [--exclude .git,node_modules] [--concurrency 4]
-  node mcp.mjs <target> download <remoteFileOrDir> <localPath> [--dir] [--concurrency 4]
+  node mcp.mjs <target> download <remoteFileOrDir> <localPath> [--dir] [--exclude .git,node_modules] [--concurrency 4]
 
 Options:
   --config <path>      Explicit mcp_config.json path (else MCP_CONFIG / ./mcp_config.json)
@@ -808,7 +827,7 @@ Options:
   --raw                Print raw MCP result JSON
   --schema             With 'tools', print full JSON inputSchema
   --dir                Force directory mode for 'download' (auto-detected if omitted)
-  --exclude <list>     Comma-separated names or relative paths to skip during directory upload`);
+  --exclude <list>     Comma-separated names or relative paths to skip during directory upload/download`);
 }
 
 async function main() {
@@ -884,7 +903,7 @@ async function main() {
 
   if (cmd === "download") {
     if (rest.length !== 2) throw new Error(`Usage: node mcp.mjs ${targetName} download <remotePath> <localPath>`);
-    await handleDownload(target, rest[0], rest[1], { isDir, timeoutMs, transferTimeoutMs, concurrency });
+    await handleDownload(target, rest[0], rest[1], { isDir, exclude, timeoutMs, transferTimeoutMs, concurrency });
     return;
   }
 

@@ -182,7 +182,7 @@ function isHiddenName(name) {
  */
 export function globTool(
   workspace,
-  { pattern, path: rawPath, hidden = false, limit },
+  { pattern, path: rawPath, hidden = false, includeIgnored = false, limit },
   { maxEntries = MAX_GLOB_ENTRIES } = {},
 ) {
   if (typeof pattern !== "string" || pattern.trim() === "") {
@@ -242,7 +242,7 @@ export function globTool(
       const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
 
       if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
+        if (!includeIgnored && IGNORED_DIRS.has(entry.name)) continue;
         stack.push({ dir: fullPath, rel: entryRel });
       } else if (entry.isFile()) {
         if (matchers.some((re) => re.test(entryRel))) {

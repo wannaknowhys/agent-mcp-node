@@ -60,6 +60,12 @@ test("globTool skips IGNORED_DIRS like node_modules and dist", () => {
     assert.ok(text.includes("src/app.mjs"));
     assert.equal(text.includes("node_modules"), false);
     assert.equal(text.includes("dist/bundle.mjs"), false);
+
+    const resAll = globTool(ws, { pattern: "**/*.mjs", includeIgnored: true });
+    const textAll = resAll.content[0].text;
+    assert.ok(textAll.includes("src/app.mjs"));
+    assert.ok(textAll.includes("node_modules/pkg/dep.mjs"));
+    assert.ok(textAll.includes("dist/bundle.mjs"));
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }

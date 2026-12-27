@@ -80,6 +80,10 @@ export function registerAllTools(
       pattern: z.string().describe("Glob pattern (e.g. 'src/**/*.mjs')."),
       path: z.string().optional().describe("Optional base directory to search."),
       hidden: z.boolean().optional().describe("Include hidden dotfiles and dot-directories (default false)."),
+      includeIgnored: z
+        .boolean()
+        .optional()
+        .describe("Include normally ignored directories such as .git, node_modules, dist, build, temp (default false)."),
       limit: z.number().int().min(1).max(1000).optional().describe("Maximum matches to return (default 100)."),
     },
     authContext,

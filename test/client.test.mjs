@@ -173,13 +173,18 @@ describe("unified JS MCP client (client/mcp.mjs)", () => {
     const stagingRoot = path.join(tmp, "staging");
     const srcDir = path.join(tmp, "src-dir");
     const dstAbsDir = path.join(tmp, "dst-abs-dir");
+    const dstExclDir = path.join(tmp, "dst-excl-dir");
     const dstFailDir = path.join(tmp, "dst-fail-dir");
     fs.mkdirSync(remoteRoot, { recursive: true });
     fs.mkdirSync(stagingRoot, { recursive: true });
     fs.mkdirSync(path.join(srcDir, "nested", "deep"), { recursive: true });
+    fs.mkdirSync(path.join(srcDir, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(srcDir, "node_modules", "pkg"), { recursive: true });
     fs.writeFileSync(path.join(srcDir, "root.txt"), "root-content-123", "utf8");
     fs.writeFileSync(path.join(srcDir, "empty.txt"), "", "utf8");
     fs.writeFileSync(path.join(srcDir, "nested", "deep", "bin.dat"), Buffer.from([0, 1, 2, 3, 255, 128]));
+    fs.writeFileSync(path.join(srcDir, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n", "utf8");
+    fs.writeFileSync(path.join(srcDir, "node_modules", "pkg", "index.js"), "module.exports = 42;\n", "utf8");
 
     const ws = new Workspace(remoteRoot);
     const store = new TransferStore(ws, stagingRoot);
@@ -249,7 +254,7 @@ describe("unified JS MCP client (client/mcp.mjs)", () => {
       const upJson = JSON.parse(upOut.trim());
       assert.equal(upJson.ok, true);
       assert.equal(upJson.kind, "directory");
-      assert.equal(upJson.files, 3);
+      assert.equal(upJson.files, 5);
 
       // Download using ABSOLUTE remote path to verify nested structure is NOT flattened
       const absRemoteDir = path.join(remoteRoot, "synced");
@@ -261,13 +266,46 @@ describe("unified JS MCP client (client/mcp.mjs)", () => {
       const downJson = JSON.parse(downOut.trim());
       assert.equal(downJson.ok, true);
       assert.equal(downJson.kind, "directory");
-      assert.equal(downJson.files, 3);
+      assert.equal(downJson.files, 5);
       assert.equal(fs.readFileSync(path.join(dstAbsDir, "root.txt"), "utf8"), "root-content-123");
       assert.equal(fs.readFileSync(path.join(dstAbsDir, "empty.txt"), "utf8"), "");
       assert.deepEqual(
         fs.readFileSync(path.join(dstAbsDir, "nested", "deep", "bin.dat")),
         Buffer.from([0, 1, 2, 3, 255, 128]),
       );
+      assert.equal(
+        fs.readFileSync(path.join(dstAbsDir, ".git", "config"), "utf8"),
+        "[core]\n\trepositoryformatversion = 0\n",
+      );
+      assert.equal(
+        fs.readFileSync(path.join(dstAbsDir, "node_modules", "pkg", "index.js"), "utf8"),
+        "module.exports = 42;\n",
+      );
+
+      // Explicit --exclude on download skips .git and node_modules while preserving the rest
+      const { stdout: exclOut } = await execFileAsync(
+        process.execPath,
+        [
+          CLIENT_PATH,
+          "--config",
+          cfgPath,
+          "--concurrency",
+          "4",
+          "--dir",
+          "--exclude",
+          ".git,node_modules",
+          "dev",
+          "download",
+          absRemoteDir,
+          dstExclDir,
+        ],
+        { encoding: "utf8" },
+      );
+      const exclJson = JSON.parse(exclOut.trim());
+      assert.equal(exclJson.ok, true);
+      assert.equal(exclJson.files, 3);
+      assert.equal(fs.existsSync(path.join(dstExclDir, ".git")), false);
+      assert.equal(fs.existsSync(path.join(dstExclDir, "node_modules")), false);
 
       // Inject partial failure during concurrent download -> MUST exit non-zero and name the failed file
       failBinDownload = true;
@@ -283,7 +321,7 @@ describe("unified JS MCP client (client/mcp.mjs)", () => {
           const report = JSON.parse(err.stderr.trim());
           assert.equal(report.ok, false);
           assert.equal(report.failed, 1);
-          assert.equal(report.succeeded, 2);
+          assert.equal(report.succeeded, 4);
           assert.match(report.failures[0].path, /bin\.dat$/);
           assert.match(report.failures[0].error, /500/);
           return true;
