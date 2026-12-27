@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 import {
+  formatFetchError,
   loadTargetConfig,
   normalizeHeaders,
   parseGlobOutput,
@@ -106,6 +107,21 @@ describe("unified JS MCP client (client/mcp.mjs)", () => {
     assert.equal(out.truncated, true);
     assert.match(out.reason, /limited to 1000/);
     assert.deepEqual(out.files, ["a.txt", "b.txt"]);
+  });
+
+  it("includes target name, sanitized URL, cause code, and local-proxy hint on fetch failure", () => {
+    const err = new TypeError("fetch failed");
+    err.cause = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:18765"), { code: "ECONNREFUSED" });
+    const localOut = formatFetchError(err, "mcp-dev", "http://127.0.0.1:18765/mcp?foo=1");
+    assert.match(localOut.message, /mcp-dev/);
+    assert.match(localOut.message, /http:\/\/127\.0\.0\.1:18765\/mcp/);
+    assert.equal(localOut.message.includes("foo=1"), false);
+    assert.match(localOut.message, /ECONNREFUSED/);
+    assert.match(localOut.message, /local proxy\/server/);
+
+    const remoteOut = formatFetchError(err, "mcp-dev", "https://mcp-dev.example.com/mcp");
+    assert.match(remoteOut.message, /https:\/\/mcp-dev\.example\.com\/mcp/);
+    assert.equal(remoteOut.message.includes("local proxy"), false);
   });
 
   it("does not hang on open non-TTY stdin pipes for non-stdin tools and fails fast for omitted shell command", async () => {

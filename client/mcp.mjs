@@ -22,7 +22,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const DEFAULT_TIMEOUT_MS = 45_000;
 const DEFAULT_TRANSFER_TIMEOUT_MS = 120_000;
 const STDIN_FIRST_BYTE_TIMEOUT_MS = 200;
@@ -58,8 +58,8 @@ export function loadTargetConfig(targetName, explicitConfigPath) {
   const candidates = [
     explicitConfigPath,
     process.env.MCP_CONFIG,
-    path.join(process.cwd(), "mcp_config.json"),
     path.join(__dirname, "mcp_config.json"),
+    path.join(process.cwd(), "mcp_config.json"),
   ].filter(Boolean);
 
   for (const file of candidates) {
@@ -215,22 +215,50 @@ export function parseKvTokens(tokens) {
   return obj;
 }
 
+export function formatFetchError(err, targetLabel, rawUrl) {
+  let safeUrl = rawUrl || "(unknown url)";
+  let isLoopback = false;
+  try {
+    const u = new URL(rawUrl);
+    safeUrl = `${u.origin}${u.pathname}`;
+    const h = u.hostname.toLowerCase();
+    isLoopback = h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+  } catch {
+    // Keep rawUrl fallback when unparseable.
+  }
+  const baseMsg = err?.message ?? String(err);
+  const causeCode = err?.cause?.code;
+  const causeMsg = err?.cause?.message;
+  const causeDetail = causeCode
+    ? ` (${causeCode})`
+    : causeMsg && causeMsg !== baseMsg
+      ? ` (${causeMsg})`
+      : "";
+  const hint = isLoopback ? " — check whether the local proxy/server is running" : "";
+  return new Error(`Request failed for '${targetLabel}' (${safeUrl}): ${baseMsg}${causeDetail}${hint}`);
+}
+
 export async function mcpRpc(target, method, params = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(target.url, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-        "User-Agent": DEFAULT_UA,
-        ...target.headers,
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: controller.signal,
-    });
+    let res;
+    try {
+      res = await fetch(target.url, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "User-Agent": DEFAULT_UA,
+          ...target.headers,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw formatFetchError(err, target.name || "mcp", target.url);
+    }
 
     const ct = (res.headers.get("content-type") || "").toLowerCase();
     const text = await res.text();
@@ -424,7 +452,12 @@ async function streamUploadFile(transferUrl, bearer, localPath, size, timeoutMs)
     };
     if (size > 0) fetchOpts.duplex = "half";
 
-    const postRes = await fetch(transferUrl, fetchOpts);
+    let postRes;
+    try {
+      postRes = await fetch(transferUrl, fetchOpts);
+    } catch (err) {
+      throw formatFetchError(err, "transfer-upload", transferUrl);
+    }
     if (!postRes.ok) {
       const errBody = await postRes.text().catch(() => "");
       throw new Error(`HTTP ${postRes.status}: ${errBody.slice(0, 300)}`);
@@ -443,15 +476,20 @@ async function streamDownloadFile(transferUrl, bearer, localPath, expectedSha256
   fs.mkdirSync(path.dirname(resolvedDest), { recursive: true });
   const partPath = `${resolvedDest}.part.${crypto.randomBytes(6).toString("hex")}`;
   try {
-    const getRes = await fetch(transferUrl, {
-      method: "GET",
-      redirect: "error",
-      headers: {
-        Authorization: `Bearer ${bearer}`,
-        "User-Agent": DEFAULT_UA,
-      },
-      signal: controller.signal,
-    });
+    let getRes;
+    try {
+      getRes = await fetch(transferUrl, {
+        method: "GET",
+        redirect: "error",
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          "User-Agent": DEFAULT_UA,
+        },
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw formatFetchError(err, "transfer-download", transferUrl);
+    }
     if (!getRes.ok) {
       const errBody = await getRes.text().catch(() => "");
       throw new Error(`HTTP ${getRes.status}: ${errBody.slice(0, 300)}`);
