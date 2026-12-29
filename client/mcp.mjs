@@ -856,7 +856,7 @@ Usage:
   node mcp.mjs <target> download <remoteFileOrDir> <localPath> [--dir] [--exclude .git,node_modules] [--concurrency 4]
 
 Options:
-  --config <path>      Explicit mcp_config.json path (else MCP_CONFIG / ./mcp_config.json)
+  --config <path>      Explicit mcp_config.json path (else MCP_CONFIG, then next to mcp.mjs, then ./mcp_config.json)
   --timeout <sec>      HTTP timeout in seconds (default: 45 for RPC, 120 for transfer; no auto-retry)
   --concurrency <n>    Max parallel file transfers for directory upload/download (default: 4, max: 16)
   --out <path>         Local file path for image responses (e.g. computer screenshot)
