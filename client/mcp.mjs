@@ -989,7 +989,22 @@ async function main() {
   renderResult(result, { raw, out });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+export function isDirectExecution(argv1, moduleUrl = import.meta.url) {
+  if (!argv1) return false;
+  const selfPath = fs.realpathSync(fileURLToPath(moduleUrl));
+  let entryPath;
+  try {
+    entryPath = fs.realpathSync(argv1);
+  } catch {
+    entryPath = path.resolve(argv1);
+  }
+  if (process.platform === "win32") {
+    return entryPath.toLowerCase() === selfPath.toLowerCase();
+  }
+  return entryPath === selfPath;
+}
+
+if (isDirectExecution(process.argv[1], import.meta.url)) {
   main().catch((err) => {
     console.error(`error: ${err?.message ?? String(err)}`);
     process.exit(1);

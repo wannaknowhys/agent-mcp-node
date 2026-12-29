@@ -63,7 +63,3 @@ node mcp.mjs dev download work/remote-dir ./local-dir --dir
 - `--stdin-json` — read stdin and parse it as the JSON arguments object
 - `--raw` — print raw MCP result JSON
 - `--schema` — with `tools`, print full inputSchema
-
-## Known issues
-
-- Invoking through a symlink silently exits 0 with no output: the entry guard compares `path.resolve(process.argv[1])` with the module URL without realpathing argv[1], so `main` never runs. Invoke the real path until this is fixed.

@@ -12,6 +12,7 @@ const execFileAsync = promisify(execFile);
 
 import {
   formatFetchError,
+  isDirectExecution,
   loadTargetConfig,
   normalizeHeaders,
   parseGlobOutput,
@@ -346,6 +347,35 @@ describe("unified JS MCP client (client/mcp.mjs)", () => {
     } finally {
       store.close();
       await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("recognizes direct execution through real paths and symlinks", async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-symlink-"));
+    try {
+      assert.equal(isDirectExecution(CLIENT_PATH), true);
+      assert.equal(isDirectExecution(null), false);
+      assert.equal(isDirectExecution(""), false);
+      assert.equal(isDirectExecution(path.join(tmp, "other.mjs")), false);
+
+      const linkPath = path.join(tmp, "mcp-link.mjs");
+      try {
+        fs.symlinkSync(CLIENT_PATH, linkPath, "file");
+      } catch (err) {
+        if (err && (err.code === "EPERM" || err.code === "EACCES")) {
+          t.diagnostic("Skipping OS symlink test: insufficient privileges to create file symlinks");
+          return;
+        }
+        throw err;
+      }
+
+      assert.equal(isDirectExecution(linkPath), true);
+      const { stdout } = await execFileAsync(process.execPath, [linkPath, "--help"], {
+        encoding: "utf8",
+      });
+      assert.match(stdout, /Unified zero-dependency MCP CLI client/);
+    } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

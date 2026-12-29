@@ -58,7 +58,3 @@ node mcp.mjs dev download work/remote-dir ./local-dir --dir
 - `--stdin-json` — 从 stdin 读取并解析为 JSON 参数对象
 - `--raw` — 输出原始 MCP 结果 JSON
 - `--schema` — 与 `tools` 连用，输出完整 inputSchema
-
-## 已知问题
-
-- 通过 symlink 调用会静默 exit 0、无任何输出：入口 guard 用 `path.resolve(process.argv[1])` 与模块 URL 比较，未对 argv[1] 做 realpath，main 不执行。修复前请用真实路径调用。
